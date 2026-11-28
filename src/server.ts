@@ -75,6 +75,10 @@ import type { Embedder } from "./embeddings.ts";
 import { nowNote, ZONE } from "./time.ts";
 import { PERSONA, personaPage, personaText } from "./persona.ts";
 import type { ChannelTurn } from "./discord.ts";
+import { calendarTools } from "./calendar-tools.ts";
+import { checkCalendarUrl, maskCalendarUrl } from "./calendar.ts";
+import type { CalendarReader } from "./calendar.ts";
+import type { IntegrationStore } from "./integrations.ts";
 import type { AttachmentRef, Attachments } from "./attachments.ts";
 import { JPEG_MAX_BYTES, normalizeJpeg } from "./jpeg.ts";
 import type { CheckRecord, SmokeRunner } from "./smoke.ts";
@@ -103,6 +107,7 @@ const ZONE_META = /<meta name="orbit-time-zone" content="[^"]*">/;
 export const pageHtml = (html: string, zone: string): string => html.replace(ZONE_META, `<meta name="orbit-time-zone" content="${zone.replace(/[^A-Za-z0-9_+\-/]/g, "")}">`);
 const page = personaPage(pageHtml(readFileSync(new URL("./web/index.html", import.meta.url), "utf8"), ZONE));
 const avatar = PERSONA.avatar ?? readFileSync(new URL("./web/avatar.png", import.meta.url));
+const integrationsPage = personaPage(readFileSync(new URL("./web/integrations.html", import.meta.url), "utf8"));
 const photosJs = personaText(readFileSync(new URL("./web/photos.js", import.meta.url), "utf8"));
 const filesJs = personaText(readFileSync(new URL("./web/files.js", import.meta.url), "utf8"));
 const galleryJs = personaText(readFileSync(new URL("./web/gallery.js", import.meta.url), "utf8"));
@@ -219,6 +224,8 @@ export type Deps = {
   // Chat channels other than the web page (src/discord.ts). `onTurn` receives the function that runs one owner turn in the Assistant
   // conversation, exactly as the page's send does (same tools, policy, confirmations and storage; no photos). `describe` is the
   // channel line /status shows.
+  // The Integrations page and the integrations behind it (docs/integrations.md): the owner's own secrets store and the calendar.
+  integrations?: { store: IntegrationStore; calendar: CalendarReader };
   channels?: {
     onTurn?: (turn: ChannelTurn) => void;
     describe?: string;
@@ -242,7 +249,7 @@ export function withStaleness(status: PortStatus, now: Date): PortStatus {
 // one is not unhealthy, and each reports its own degradation from real errors (failed calls, failed login checks or renewals, an
 // expired token, a refused or failed embeddings request). photo-embeddings is not live until a request has succeeded in this process
 // (src/embeddings.ts); its smoke record (`check`) says how old that evidence is. Every other port keeps the 5-minute rule.
-export const ON_DEMAND_PORTS: ReadonlySet<string> = new Set(["model", "photo-embeddings"]);
+export const ON_DEMAND_PORTS: ReadonlySet<string> = new Set(["model", "photo-embeddings", "calendar"]);
 export function withFreshness(status: PortStatus, now: Date): PortStatus {
   return ON_DEMAND_PORTS.has(status.port) ? status : withStaleness(status, now);
 }
@@ -330,6 +337,7 @@ export function buildServer({
   taskFollowUps,
   supervisorWake: supervisorWakeArg,
   channels,
+  integrations,
   now,
   toolDeadlineMs,
   abortGraceMs,
@@ -347,7 +355,7 @@ export function buildServer({
     return [
       fixed("policy", "fail-closed", "Allows reads and chat replies; memory, vault writes, the config view, notify, schedule, runs, tools, devices and jobs for the owner only; refuses everything else."),
       fixed("channel", "web", channels?.describe ?? "Web chat at /. Discord is not configured; CLI is not built."),
-      ...[model.status(), memory.status(), notify.status(), schedule.status(), runs.status(), tools.status(), nodes.status(), ...(jobs ? [launcherStatus(jobs.status())] : []), ...ports.map((p) => p.status()), ...(photoSemantic ? [photoSemantic.status()] : []), ...(watch ? [watch.status()] : [])].map((s) => withFreshness(s, now)),
+      ...[model.status(), memory.status(), notify.status(), schedule.status(), runs.status(), tools.status(), nodes.status(), ...(jobs ? [launcherStatus(jobs.status())] : []), ...ports.map((p) => p.status()), ...(integrations ? [integrations.calendar.status()] : []), ...(photoSemantic ? [photoSemantic.status()] : []), ...(watch ? [watch.status()] : [])].map((s) => withFreshness(s, now)),
     ].map((s) => withAvailability(withCheck(s, smoke?.forPort(s.port, now))));
   };
   watch?.attach(() => statuses().filter((st) => st.port !== "watch"));
@@ -709,7 +717,7 @@ export function buildServer({
     notes = notes ? `${nowNote(clock())}\n\n${notes}` : nowNote(clock());
     const current = limits(isOwner);
     const offered = isOwner && model.step
-      ? [...refuseLegacyContext(withDuplicateWarning([...withLaneGuard(chatTools({ memory, toolbox: tools, ops, admin: adminOps, sys: sysOps, vault: vaultEdits, config: configView ? () => configView(statuses()) : undefined, jobs, notify, proposals, launchable }), () => researchLane().names, () => [...routines.keys()]), ...textReaderTools({ memory, jobs }), ...laneTools()], proposals, (brief) => (jobs ? findDuplicates(brief, jobs.all(), (j) => jobs.health(j)) : []))), ...(prInspect ?? []), ...(hostInventory ?? []), ...(workspace?.tools ?? []), ...(workspaceAdmin?.tools ?? []), ...(scope === "assistant" ? sessionTools(sessions, { caller: assistantSessionId(), isOwner }) : []), ...(conversation ? [...photoTools({ attachments, sources: photoSources, caller: conversation, isOwner, now: clock, zone: ZONE }), ...observationTools({ store: photoObservations, attachments, sources: observationSources, caller: conversation, isOwner, now: clock, zone: ZONE, onChange: semantic ? (ref) => semantic.invalidate(ref) : undefined }), ...(semantic ? [photoSearchTool({ semantic, attachments, caller: conversation, isOwner, zone: ZONE })] : [])] : [])]
+      ? [...refuseLegacyContext(withDuplicateWarning([...withLaneGuard(chatTools({ memory, toolbox: tools, ops, admin: adminOps, sys: sysOps, vault: vaultEdits, config: configView ? () => configView(statuses()) : undefined, jobs, notify, proposals, launchable }), () => researchLane().names, () => [...routines.keys()]), ...textReaderTools({ memory, jobs }), ...laneTools()], proposals, (brief) => (jobs ? findDuplicates(brief, jobs.all(), (j) => jobs.health(j)) : []))), ...(prInspect ?? []), ...(hostInventory ?? []), ...(workspace?.tools ?? []), ...(workspaceAdmin?.tools ?? []), ...(integrations ? calendarTools(integrations.calendar, { now: clock, zone: ZONE }) : []), ...(scope === "assistant" ? sessionTools(sessions, { caller: assistantSessionId(), isOwner }) : []), ...(conversation ? [...photoTools({ attachments, sources: photoSources, caller: conversation, isOwner, now: clock, zone: ZONE }), ...observationTools({ store: photoObservations, attachments, sources: observationSources, caller: conversation, isOwner, now: clock, zone: ZONE, onChange: semantic ? (ref) => semantic.invalidate(ref) : undefined }), ...(semantic ? [photoSearchTool({ semantic, attachments, caller: conversation, isOwner, zone: ZONE })] : [])] : [])]
       : [];
     if (o.taskSession) offered.splice(0, offered.length, ...taskScopedTools(offered));
     if (!offered.length) {
@@ -886,6 +894,32 @@ export function buildServer({
   };
   channels?.onTurn?.(channelTurn);
 
+  // What the Integrations page shows (docs/integrations.md): each integration's state, what it lets the bot do and what it never
+  // does, who manages it, and for a self-managed secret when it was set and a short hint. Never a secret.
+  type IntegrationView = { id: string; title: string; state: "connected" | "not-connected" | "error" | "planned"; managed: "server" | "self" | "none"; configurable: boolean; detail?: string; does?: string; never?: string; setAt?: string; hint?: string; link?: { href: string; text: string } };
+  const integrationList = (): IntegrationView[] => {
+    if (!integrations) return [];
+    const all = statuses();
+    const port = (name: string) => all.find((p) => p.port === name);
+    const stateOf = (p: PortStatus | undefined): IntegrationView["state"] => (!p ? "not-connected" : p.state === "live" ? "connected" : p.state === "mock" ? "not-connected" : "error");
+    const cal = integrations.store.resolve("calendar", "calendar-ics", "url");
+    const calMeta = cal?.managed === "self" ? integrations.store.meta("calendar") : undefined;
+    const discord = port("discord");
+    const model = port("model");
+    const memory = port("memory");
+    const notifyPort = port("notify");
+    return [
+      { id: "calendar", title: "Calendar", state: cal ? stateOf(port("calendar")) : "not-connected", managed: cal?.managed ?? "none", configurable: cal?.managed !== "server", detail: cal ? port("calendar")?.detail : "Not connected yet. Paste your calendar's secret address below to let the bot read it.", does: `read your calendar's events (titles, times, places, notes) to answer questions, plan and brief you`, never: "add, change or delete events, or share the calendar's address", ...(calMeta ? { setAt: calMeta.setAt, hint: calMeta.hint } : {}) },
+      { id: "email", title: "Email", state: "planned", managed: "none", configurable: false, detail: "Gmail with an app password: read, search and prioritize your inbox, and save replies as drafts.", never: "send email (replies are saved as drafts for you to send)" },
+      { id: "clients", title: "Client list", state: "planned", managed: "none", configurable: false, detail: "Upload a CSV export (Pixieset Studio Manager: Contacts > Actions > Export Contacts). Kept on the server only, never in the vault or GitHub.", never: "contact clients" },
+      { id: "chat-model", title: "AI model (ChatGPT)", state: stateOf(model), managed: model?.impl === "mock-echo" ? "none" : "self", configurable: false, detail: model?.detail, does: "answer you, using live web search when it is offered", link: { href: "/", text: "Sign in or out on the main page" } },
+      { id: "discord", title: "Discord", state: discord ? stateOf(discord) : "not-connected", managed: discord ? "server" : "none", configurable: false, detail: discord?.detail ?? "Not set up. The bot token, channel and owner are set on the server for now.", does: "chat with you in your channel, the same conversation as the Assistant tab, and post alerts there", never: "answer anyone but you" },
+      { id: "memory", title: "Memory (vault)", state: stateOf(memory), managed: memory?.impl === "none" ? "none" : "server", configurable: false, detail: memory?.detail, does: "search, read and save notes in your private vault", never: "change protected notes without your confirmation" },
+      { id: "alerts", title: "Alerts", state: stateOf(notifyPort), managed: "server", configurable: false, detail: notifyPort?.detail },
+      { id: "location", title: "Home area", state: PERSONA.homeArea ? "connected" : "not-connected", managed: PERSONA.homeArea ? "server" : "none", configurable: false, detail: PERSONA.homeArea ? `${PERSONA.homeArea}, used for "near me" when you have not said where you are.` : "Not set.", never: "track where you are" },
+    ];
+  };
+
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://orbit");
 
@@ -1019,6 +1053,56 @@ export function buildServer({
         return undefined;
       }
     };
+
+    // ---- The Integrations page (docs/integrations.md). The page itself is served to anyone (it holds no data); everything it
+    // shows comes from /integrations.json and every change goes through the owner-only routes below. No route returns a secret.
+    if (req.method === "GET" && /^\/integrations(?:\/[a-z0-9-]{1,40})?\/?$/.test(url.pathname)) {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      return res.end(integrationsPage);
+    }
+    if (url.pathname === "/integrations.json" || /^\/integrations\/[a-z0-9-]{1,40}\/(test|connect|disconnect)$/.test(url.pathname)) {
+      if (!integrations) return send(res, 404, { error: "Integrations are not available in this process." });
+      if (url.pathname === "/integrations.json") {
+        if (req.method !== "GET") return send(res, 405, { error: "Use GET for this route." });
+        if (!(await owned("integrations", "view"))) return;
+        return send(res, 200, { integrations: integrationList() });
+      }
+      const [, name, action] = url.pathname.match(/^\/integrations\/([a-z0-9-]{1,40})\/(test|connect|disconnect)$/)!;
+      if (req.method !== "POST") return send(res, 405, { error: "Use POST for this route." });
+      if (name !== "calendar") return send(res, 404, { error: `${name} cannot be set up here yet.` });
+      if (!(await owned("integrations", action === "test" ? "test" : "change"))) return;
+      const current = integrations.store.resolve("calendar", "calendar-ics", "url");
+      if (current?.managed === "server" && action !== "test") return send(res, 409, { error: "The calendar is set up on the server by its administrator; it can only be changed there." });
+      if (action === "disconnect") {
+        const removed = integrations.store.remove("calendar");
+        integrations.calendar.forget();
+        console.log(JSON.stringify({ at: clock().toISOString(), event: "integration_disconnected", integration: "calendar", removed }));
+        if (removed) notify.send(`Integrations: the calendar was disconnected from ${PERSONA.name}.`);
+        return send(res, 200, { ok: true, removed });
+      }
+      const input = await body();
+      if (!input) return;
+      let address: string;
+      try {
+        address = checkCalendarUrl(input.url);
+      } catch (err) {
+        return send(res, 400, { error: err instanceof Error ? err.message : "That address cannot be used." });
+      }
+      let checked: Awaited<ReturnType<CalendarReader["test"]>>;
+      try {
+        checked = await integrations.calendar.test(address);
+      } catch (err) {
+        return send(res, 422, { error: err instanceof Error ? err.message : "The calendar could not be read." });
+      }
+      if (action === "connect") {
+        integrations.store.set("calendar", { url: address }, maskCalendarUrl(address));
+        integrations.calendar.forget();
+        console.log(JSON.stringify({ at: clock().toISOString(), event: "integration_connected", integration: "calendar", hint: maskCalendarUrl(address) }));
+        notify.send(`Integrations: a calendar${checked.name ? ` ("${String(checked.name).slice(0, 60)}")` : ""} was connected to ${PERSONA.name} (read-only).`);
+      }
+      return send(res, 200, { ok: true, saved: action === "connect", ...(checked.name ? { name: checked.name } : {}), count: checked.count, next: checked.next, notes: checked.notes });
+    }
+
 
     // ---- Photo attachments (owner only, every route; docs/photos.md). Uploads are raw processed JPEG bodies into one conversation;
     // reads are served only within the conversation that owns the photo. Neither route trusts a filename, MIME type or client metadata.
