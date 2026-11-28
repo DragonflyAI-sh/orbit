@@ -79,6 +79,10 @@ import { calendarTools } from "./calendar-tools.ts";
 import { checkCalendarUrl, maskCalendarUrl } from "./calendar.ts";
 import type { CalendarReader } from "./calendar.ts";
 import type { IntegrationStore } from "./integrations.ts";
+import { resolveCalendars, resolveEmail, saveCalendars, storedCalendars } from "./integrations.ts";
+import { checkAccount, maskAddress } from "./email.ts";
+import type { EmailService } from "./email.ts";
+import { emailTools } from "./email-tools.ts";
 import type { AttachmentRef, Attachments } from "./attachments.ts";
 import { JPEG_MAX_BYTES, normalizeJpeg } from "./jpeg.ts";
 import type { CheckRecord, SmokeRunner } from "./smoke.ts";
@@ -107,6 +111,8 @@ const ZONE_META = /<meta name="orbit-time-zone" content="[^"]*">/;
 export const pageHtml = (html: string, zone: string): string => html.replace(ZONE_META, `<meta name="orbit-time-zone" content="${zone.replace(/[^A-Za-z0-9_+\-/]/g, "")}">`);
 const page = personaPage(pageHtml(readFileSync(new URL("./web/index.html", import.meta.url), "utf8"), ZONE));
 const avatar = PERSONA.avatar ?? readFileSync(new URL("./web/avatar.png", import.meta.url));
+// Help pictures on the Integrations page (cropped Google Calendar settings, no personal details).
+const helpImages = new Map(["gcal-1-integrate.png", "gcal-2-secret.png"].map((f) => [f, readFileSync(new URL(`./web/${f}`, import.meta.url))]));
 const integrationsPage = personaPage(readFileSync(new URL("./web/integrations.html", import.meta.url), "utf8"));
 const photosJs = personaText(readFileSync(new URL("./web/photos.js", import.meta.url), "utf8"));
 const filesJs = personaText(readFileSync(new URL("./web/files.js", import.meta.url), "utf8"));
@@ -225,7 +231,7 @@ export type Deps = {
   // conversation, exactly as the page's send does (same tools, policy, confirmations and storage; no photos). `describe` is the
   // channel line /status shows.
   // The Integrations page and the integrations behind it (docs/integrations.md): the owner's own secrets store and the calendar.
-  integrations?: { store: IntegrationStore; calendar: CalendarReader };
+  integrations?: { store: IntegrationStore; calendar: CalendarReader; email: EmailService };
   channels?: {
     onTurn?: (turn: ChannelTurn) => void;
     describe?: string;
@@ -249,7 +255,7 @@ export function withStaleness(status: PortStatus, now: Date): PortStatus {
 // one is not unhealthy, and each reports its own degradation from real errors (failed calls, failed login checks or renewals, an
 // expired token, a refused or failed embeddings request). photo-embeddings is not live until a request has succeeded in this process
 // (src/embeddings.ts); its smoke record (`check`) says how old that evidence is. Every other port keeps the 5-minute rule.
-export const ON_DEMAND_PORTS: ReadonlySet<string> = new Set(["model", "photo-embeddings", "calendar"]);
+export const ON_DEMAND_PORTS: ReadonlySet<string> = new Set(["model", "photo-embeddings", "calendar", "email"]);
 export function withFreshness(status: PortStatus, now: Date): PortStatus {
   return ON_DEMAND_PORTS.has(status.port) ? status : withStaleness(status, now);
 }
@@ -355,7 +361,7 @@ export function buildServer({
     return [
       fixed("policy", "fail-closed", "Allows reads and chat replies; memory, vault writes, the config view, notify, schedule, runs, tools, devices and jobs for the owner only; refuses everything else."),
       fixed("channel", "web", channels?.describe ?? "Web chat at /. Discord is not configured; CLI is not built."),
-      ...[model.status(), memory.status(), notify.status(), schedule.status(), runs.status(), tools.status(), nodes.status(), ...(jobs ? [launcherStatus(jobs.status())] : []), ...ports.map((p) => p.status()), ...(integrations ? [integrations.calendar.status()] : []), ...(photoSemantic ? [photoSemantic.status()] : []), ...(watch ? [watch.status()] : [])].map((s) => withFreshness(s, now)),
+      ...[model.status(), memory.status(), notify.status(), schedule.status(), runs.status(), tools.status(), nodes.status(), ...(jobs ? [launcherStatus(jobs.status())] : []), ...ports.map((p) => p.status()), ...(integrations ? [integrations.calendar.status(), integrations.email.status()] : []), ...(photoSemantic ? [photoSemantic.status()] : []), ...(watch ? [watch.status()] : [])].map((s) => withFreshness(s, now)),
     ].map((s) => withAvailability(withCheck(s, smoke?.forPort(s.port, now))));
   };
   watch?.attach(() => statuses().filter((st) => st.port !== "watch"));
@@ -717,7 +723,7 @@ export function buildServer({
     notes = notes ? `${nowNote(clock())}\n\n${notes}` : nowNote(clock());
     const current = limits(isOwner);
     const offered = isOwner && model.step
-      ? [...refuseLegacyContext(withDuplicateWarning([...withLaneGuard(chatTools({ memory, toolbox: tools, ops, admin: adminOps, sys: sysOps, vault: vaultEdits, config: configView ? () => configView(statuses()) : undefined, jobs, notify, proposals, launchable }), () => researchLane().names, () => [...routines.keys()]), ...textReaderTools({ memory, jobs }), ...laneTools()], proposals, (brief) => (jobs ? findDuplicates(brief, jobs.all(), (j) => jobs.health(j)) : []))), ...(prInspect ?? []), ...(hostInventory ?? []), ...(workspace?.tools ?? []), ...(workspaceAdmin?.tools ?? []), ...(integrations ? calendarTools(integrations.calendar, { now: clock, zone: ZONE }) : []), ...(scope === "assistant" ? sessionTools(sessions, { caller: assistantSessionId(), isOwner }) : []), ...(conversation ? [...photoTools({ attachments, sources: photoSources, caller: conversation, isOwner, now: clock, zone: ZONE }), ...observationTools({ store: photoObservations, attachments, sources: observationSources, caller: conversation, isOwner, now: clock, zone: ZONE, onChange: semantic ? (ref) => semantic.invalidate(ref) : undefined }), ...(semantic ? [photoSearchTool({ semantic, attachments, caller: conversation, isOwner, zone: ZONE })] : [])] : [])]
+      ? [...refuseLegacyContext(withDuplicateWarning([...withLaneGuard(chatTools({ memory, toolbox: tools, ops, admin: adminOps, sys: sysOps, vault: vaultEdits, config: configView ? () => configView(statuses()) : undefined, jobs, notify, proposals, launchable }), () => researchLane().names, () => [...routines.keys()]), ...textReaderTools({ memory, jobs }), ...laneTools()], proposals, (brief) => (jobs ? findDuplicates(brief, jobs.all(), (j) => jobs.health(j)) : []))), ...(prInspect ?? []), ...(hostInventory ?? []), ...(workspace?.tools ?? []), ...(workspaceAdmin?.tools ?? []), ...(integrations ? [...calendarTools(integrations.calendar, { now: clock, zone: ZONE }), ...emailTools(integrations.email, { zone: ZONE })] : []), ...(scope === "assistant" ? sessionTools(sessions, { caller: assistantSessionId(), isOwner }) : []), ...(conversation ? [...photoTools({ attachments, sources: photoSources, caller: conversation, isOwner, now: clock, zone: ZONE }), ...observationTools({ store: photoObservations, attachments, sources: observationSources, caller: conversation, isOwner, now: clock, zone: ZONE, onChange: semantic ? (ref) => semantic.invalidate(ref) : undefined }), ...(semantic ? [photoSearchTool({ semantic, attachments, caller: conversation, isOwner, zone: ZONE })] : [])] : [])]
       : [];
     if (o.taskSession) offered.splice(0, offered.length, ...taskScopedTools(offered));
     if (!offered.length) {
@@ -896,21 +902,25 @@ export function buildServer({
 
   // What the Integrations page shows (docs/integrations.md): each integration's state, what it lets the bot do and what it never
   // does, who manages it, and for a self-managed secret when it was set and a short hint. Never a secret.
-  type IntegrationView = { id: string; title: string; state: "connected" | "not-connected" | "error" | "planned"; managed: "server" | "self" | "none"; configurable: boolean; detail?: string; does?: string; never?: string; setAt?: string; hint?: string; link?: { href: string; text: string } };
+  type IntegrationView = { id: string; title: string; state: "connected" | "not-connected" | "error" | "planned"; managed: "server" | "self" | "none"; configurable: boolean; detail?: string; does?: string; never?: string; setAt?: string; hint?: string; link?: { href: string; text: string }; calendars?: CalendarView[] };
+  type CalendarView = { id: string; label: string; managed: "server" | "self"; isDefault: boolean; setAt?: string; hint: string; problem?: string };
   const integrationList = (): IntegrationView[] => {
     if (!integrations) return [];
     const all = statuses();
     const port = (name: string) => all.find((p) => p.port === name);
     const stateOf = (p: PortStatus | undefined): IntegrationView["state"] => (!p ? "not-connected" : p.state === "live" ? "connected" : p.state === "mock" ? "not-connected" : "error");
-    const cal = integrations.store.resolve("calendar", "calendar-ics", "url");
-    const calMeta = cal?.managed === "self" ? integrations.store.meta("calendar") : undefined;
+    const cals = resolveCalendars(integrations.store);
+    const problems = integrations.calendar.problems();
+    const calendarViews: CalendarView[] = cals.map((c) => ({ id: c.id, label: c.label, managed: c.managed, isDefault: c.isDefault, hint: maskCalendarUrl(c.url), ...(c.setAt ? { setAt: c.setAt } : {}), ...(problems.has(c.id) ? { problem: problems.get(c.id)!.detail } : {}) }));
+    const mail = resolveEmail(integrations.store);
+    const mailMeta = mail?.managed === "self" ? integrations.store.meta("email") : undefined;
     const discord = port("discord");
     const model = port("model");
     const memory = port("memory");
     const notifyPort = port("notify");
     return [
-      { id: "calendar", title: "Calendar", state: cal ? stateOf(port("calendar")) : "not-connected", managed: cal?.managed ?? "none", configurable: cal?.managed !== "server", detail: cal ? port("calendar")?.detail : "Not connected yet. Paste your calendar's secret address below to let the bot read it.", does: `read your calendar's events (titles, times, places, notes) to answer questions, plan and brief you`, never: "add, change or delete events, or share the calendar's address", ...(calMeta ? { setAt: calMeta.setAt, hint: calMeta.hint } : {}) },
-      { id: "email", title: "Email", state: "planned", managed: "none", configurable: false, detail: "Gmail with an app password: read, search and prioritize your inbox, and save replies as drafts.", never: "send email (replies are saved as drafts for you to send)" },
+      { id: "calendar", title: "Calendars", state: cals.length ? stateOf(port("calendar")) : "not-connected", managed: !cals.length ? "none" : cals.every((c) => c.managed === "server") ? "server" : "self", configurable: true, detail: cals.length ? port("calendar")?.detail : "Not connected yet. Paste a calendar's secret address below to let the bot read it. You can add several (work, family, …) and choose a default.", does: `read your calendars' events (titles, times, places, notes) to answer questions, plan and brief you; the default calendar is the one meant by "my calendar" when you name no other`, never: "add, change or delete events, or share a calendar's address", calendars: calendarViews },
+      { id: "email", title: "Email (Gmail)", state: mail ? stateOf(port("email")) : "not-connected", managed: mail?.managed ?? "none", configurable: mail?.managed !== "server", detail: mail ? port("email")?.detail : "Not connected yet. Enter your Gmail address and an app password below.", does: "read, search and prioritize your email, and save replies or new messages as drafts in your Gmail Drafts", never: "send email (you review and send drafts yourself), delete mail, or mark it as read", ...(mailMeta ? { setAt: mailMeta.setAt, hint: mailMeta.hint } : {}) },
       { id: "clients", title: "Client list", state: "planned", managed: "none", configurable: false, detail: "Upload a CSV export (Pixieset Studio Manager: Contacts > Actions > Export Contacts). Kept on the server only, never in the vault or GitHub.", never: "contact clients" },
       { id: "chat-model", title: "AI model (ChatGPT)", state: stateOf(model), managed: model?.impl === "mock-echo" ? "none" : "self", configurable: false, detail: model?.detail, does: "answer you, using live web search when it is offered", link: { href: "/", text: "Sign in or out on the main page" } },
       { id: "discord", title: "Discord", state: discord ? stateOf(discord) : "not-connected", managed: discord ? "server" : "none", configurable: false, detail: discord?.detail ?? "Not set up. The bot token, channel and owner are set on the server for now.", does: "chat with you in your channel, the same conversation as the Assistant tab, and post alerts there", never: "answer anyone but you" },
@@ -984,6 +994,10 @@ export function buildServer({
       return res.end(picoCss);
     }
 
+    if (req.method === "GET" && url.pathname.startsWith("/integrations-help/") && helpImages.has(url.pathname.slice(19))) {
+      res.writeHead(200, { "content-type": "image/png", "cache-control": "public, max-age=86400" });
+      return res.end(helpImages.get(url.pathname.slice(19)));
+    }
     if (req.method === "GET" && url.pathname === "/avatar.png") {
       res.writeHead(200, { "content-type": "image/png", "cache-control": "public, max-age=86400" });
       return res.end(avatar);
@@ -1054,53 +1068,130 @@ export function buildServer({
       }
     };
 
-    // ---- The Integrations page (docs/integrations.md). The page itself is served to anyone (it holds no data); everything it
-    // shows comes from /integrations.json and every change goes through the owner-only routes below. No route returns a secret.
-    if (req.method === "GET" && /^\/integrations(?:\/[a-z0-9-]{1,40})?\/?$/.test(url.pathname)) {
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-      return res.end(integrationsPage);
-    }
-    if (url.pathname === "/integrations.json" || /^\/integrations\/[a-z0-9-]{1,40}\/(test|connect|disconnect)$/.test(url.pathname)) {
-      if (!integrations) return send(res, 404, { error: "Integrations are not available in this process." });
-      if (url.pathname === "/integrations.json") {
-        if (req.method !== "GET") return send(res, 405, { error: "Use GET for this route." });
-        if (!(await owned("integrations", "view"))) return;
-        return send(res, 200, { integrations: integrationList() });
-      }
-      const [, name, action] = url.pathname.match(/^\/integrations\/([a-z0-9-]{1,40})\/(test|connect|disconnect)$/)!;
-      if (req.method !== "POST") return send(res, 405, { error: "Use POST for this route." });
-      if (name !== "calendar") return send(res, 404, { error: `${name} cannot be set up here yet.` });
-      if (!(await owned("integrations", action === "test" ? "test" : "change"))) return;
-      const current = integrations.store.resolve("calendar", "calendar-ics", "url");
-      if (current?.managed === "server" && action !== "test") return send(res, 409, { error: "The calendar is set up on the server by its administrator; it can only be changed there." });
-      if (action === "disconnect") {
-        const removed = integrations.store.remove("calendar");
-        integrations.calendar.forget();
-        console.log(JSON.stringify({ at: clock().toISOString(), event: "integration_disconnected", integration: "calendar", removed }));
-        if (removed) notify.send(`Integrations: the calendar was disconnected from ${PERSONA.name}.`);
-        return send(res, 200, { ok: true, removed });
-      }
+    // Calendars (docs/integrations.md): test an address; connect adds one ({url, label?}); disconnect removes one ({id});
+    // default makes one the default ({id}). Calendars set on the server are listed but only the administrator changes them.
+    const calendarRoute = async (action: "test" | "connect" | "disconnect" | "default") => {
+      const store = integrations!.store;
+      const reader = integrations!.calendar;
       const input = await body();
       if (!input) return;
+      const all = resolveCalendars(store);
+      const own = storedCalendars(store);
+      const ownDefault = all.find((c) => c.isDefault)?.id;
+      if (action === "disconnect" || action === "default") {
+        const id = typeof input.id === "string" ? input.id : "";
+        const target = all.find((c) => c.id === id);
+        if (!target) return send(res, 404, { error: "There is no calendar with that id. Reload the page." });
+        if (action === "default") {
+          saveCalendars(store, own.list, target.id);
+          console.log(JSON.stringify({ at: clock().toISOString(), event: "calendar_default", id: target.id }));
+          return send(res, 200, { ok: true, default: target.id });
+        }
+        if (target.managed === "server") return send(res, 409, { error: `“${target.label}” is set up on the server by its administrator; it can only be removed there.` });
+        const list = own.list.filter((c) => c.id !== target.id);
+        const rest = all.filter((c) => c.id !== target.id);
+        // Removing the default moves it to the first calendar left.
+        const nextDefault = ownDefault === target.id ? rest[0]?.id : ownDefault;
+        saveCalendars(store, list, list.length || rest.length ? nextDefault : undefined);
+        reader.forget();
+        console.log(JSON.stringify({ at: clock().toISOString(), event: "integration_disconnected", integration: "calendar", id: target.id }));
+        notify.send(`Integrations: the calendar “${target.label}” was disconnected from ${PERSONA.name}.`);
+        return send(res, 200, { ok: true, removed: true, ...(nextDefault ? { default: nextDefault } : {}) });
+      }
       let address: string;
       try {
         address = checkCalendarUrl(input.url);
       } catch (err) {
         return send(res, 400, { error: err instanceof Error ? err.message : "That address cannot be used." });
       }
+      let wanted: string | undefined;
+      if (input.label !== undefined && input.label !== null && String(input.label).trim()) {
+        wanted = String(input.label).replace(/\s+/g, " ").trim();
+        if (wanted.length > 40 || /[\u0000-\u001f\u007f|]/.test(wanted)) return send(res, 400, { error: "A calendar name can be at most 40 characters, without | or control characters." });
+        if (wanted.toLowerCase() === "default" || wanted.toLowerCase() === "all") return send(res, 400, { error: `“${wanted}” is reserved; choose another name.` });
+      }
+      if (action === "connect") {
+        if (all.some((c) => c.url === address)) return send(res, 409, { error: "That calendar is already connected." });
+        if (all.length >= 12) return send(res, 409, { error: "At most 12 calendars can be connected. Remove one first." });
+        if (wanted && all.some((c) => c.label.toLowerCase() === wanted!.toLowerCase())) return send(res, 409, { error: `There is already a calendar called “${wanted}”. Choose another name.` });
+      }
       let checked: Awaited<ReturnType<CalendarReader["test"]>>;
       try {
-        checked = await integrations.calendar.test(address);
+        checked = await reader.test(address);
       } catch (err) {
         return send(res, 422, { error: err instanceof Error ? err.message : "The calendar could not be read." });
       }
-      if (action === "connect") {
-        integrations.store.set("calendar", { url: address }, maskCalendarUrl(address));
-        integrations.calendar.forget();
-        console.log(JSON.stringify({ at: clock().toISOString(), event: "integration_connected", integration: "calendar", hint: maskCalendarUrl(address) }));
-        notify.send(`Integrations: a calendar${checked.name ? ` ("${String(checked.name).slice(0, 60)}")` : ""} was connected to ${PERSONA.name} (read-only).`);
+      if (action === "test") return send(res, 200, { ok: true, saved: false, ...(checked.name ? { name: checked.name } : {}), count: checked.count, next: checked.next, notes: checked.notes });
+      // The name: the one given, else the calendar's own name, else "Calendar n"; made unique with a number.
+      const taken = new Set(all.map((c) => c.label.toLowerCase()));
+      const base = wanted ?? ((checked.name ? String(checked.name).replace(/[\u0000-\u001f\u007f|]/g, "").replace(/\s+/g, " ").trim().slice(0, 36) : "") || "Calendar");
+      let label = base;
+      for (let n = 2; taken.has(label.toLowerCase()); n++) label = `${base} ${n}`;
+      let n = own.list.length + 1;
+      while (all.some((c) => c.id === `c${n}`)) n++;
+      const id = `c${n}`;
+      const list = [...own.list, { id, label, url: address, setAt: clock().toISOString() }];
+      const def = ownDefault ?? id;
+      saveCalendars(store, list, def);
+      reader.forget();
+      console.log(JSON.stringify({ at: clock().toISOString(), event: "integration_connected", integration: "calendar", id, hint: maskCalendarUrl(address) }));
+      notify.send(`Integrations: the calendar “${label}” was connected to ${PERSONA.name} (read-only)${def === id ? " as the default" : ""}.`);
+      return send(res, 200, { ok: true, saved: true, id, label, default: def === id, ...(checked.name ? { name: checked.name } : {}), count: checked.count, next: checked.next, notes: checked.notes });
+    };
+
+    // ---- The Integrations page (docs/integrations.md). The page itself is served to anyone (it holds no data); everything it
+    // shows comes from /integrations.json and every change goes through the owner-only routes below. No route returns a secret.
+    if (req.method === "GET" && /^\/integrations(?:\/[a-z0-9-]{1,40})?\/?$/.test(url.pathname)) {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      return res.end(integrationsPage);
+    }
+    if (url.pathname === "/integrations.json" || /^\/integrations\/[a-z0-9-]{1,40}\/(test|connect|disconnect|default)$/.test(url.pathname)) {
+      if (!integrations) return send(res, 404, { error: "Integrations are not available in this process." });
+      if (url.pathname === "/integrations.json") {
+        if (req.method !== "GET") return send(res, 405, { error: "Use GET for this route." });
+        if (!(await owned("integrations", "view"))) return;
+        return send(res, 200, { integrations: integrationList() });
       }
-      return send(res, 200, { ok: true, saved: action === "connect", ...(checked.name ? { name: checked.name } : {}), count: checked.count, next: checked.next, notes: checked.notes });
+      const [, name, action] = url.pathname.match(/^\/integrations\/([a-z0-9-]{1,40})\/(test|connect|disconnect|default)$/)!;
+      if (req.method !== "POST") return send(res, 405, { error: "Use POST for this route." });
+      if (name !== "calendar" && name !== "email") return send(res, 404, { error: `${name} cannot be set up here yet.` });
+      if (!(await owned("integrations", action === "test" ? "test" : "change"))) return;
+      if (name === "calendar") return calendarRoute(action as "test" | "connect" | "disconnect" | "default");
+      if (action === "default") return send(res, 404, { error: "Only calendars have a default." });
+      const label = "email account";
+      const current = resolveEmail(integrations.store);
+      if (current?.managed === "server" && action !== "test") return send(res, 409, { error: `The ${label} is set up on the server by its administrator; it can only be changed there.` });
+      if (action === "disconnect") {
+        const removed = integrations.store.remove(name);
+        integrations.email.forget();
+        console.log(JSON.stringify({ at: clock().toISOString(), event: "integration_disconnected", integration: name, removed }));
+        if (removed) notify.send(`Integrations: the ${label} was disconnected from ${PERSONA.name}.`);
+        return send(res, 200, { ok: true, removed });
+      }
+      const input = await body();
+      if (!input) return;
+      if (name === "email") {
+        let acct: { address: string; password: string };
+        try {
+          acct = checkAccount(input.address, input.password);
+        } catch (err) {
+          return send(res, 400, { error: err instanceof Error ? err.message : "That account cannot be used." });
+        }
+        let checked: Awaited<ReturnType<EmailService["test"]>>;
+        try {
+          checked = await integrations.email.test(acct.address, acct.password);
+        } catch (err) {
+          return send(res, 422, { error: err instanceof Error ? err.message : "Gmail could not be reached." });
+        }
+        if (action === "connect") {
+          integrations.store.set("email", { address: acct.address, password: acct.password }, maskAddress(acct.address));
+          integrations.email.forget();
+          console.log(JSON.stringify({ at: clock().toISOString(), event: "integration_connected", integration: "email", hint: maskAddress(acct.address) }));
+          notify.send(`Integrations: Gmail ${maskAddress(acct.address)} was connected to ${PERSONA.name} (read, search and drafts; never sends).`);
+        }
+        return send(res, 200, { ok: true, saved: action === "connect", address: maskAddress(acct.address), inbox: checked.inbox, unread: checked.unread });
+      }
+      return send(res, 404, { error: `${name} cannot be set up here yet.` });
     }
 
 

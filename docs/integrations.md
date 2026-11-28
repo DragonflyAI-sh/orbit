@@ -1,6 +1,6 @@
 # Integrations page (self-service) — design
 
-Status: steps 1 and 2 are **built** (the page and the calendar, PR "Integrations page and calendar"); steps 3-5 are design. Agreed 2026-11-28. Both instances get it. Jackie will set up Nova's integrations herself from Nova's
+Status: steps 1-3 are **built** (the page, calendars and email); steps 4-5 are design. Agreed 2026-11-28. Both instances get it. Jackie will set up Nova's integrations herself from Nova's
 web page, and Rai ORBIT's from ORBIT's. Neither of them should need a shell on the host. Rai can send a link that opens one
 integration directly.
 
@@ -61,39 +61,61 @@ Each integration shows:
 - Sending email, SMS, social posts and calendar changes are Phase 3. Each will need an explicit "allow sending" switch here,
   plus per-action confirmation, as the brand plan's levels 2 and 3 describe.
 
-## As built (steps 1 and 2)
+## As built (steps 1-3)
 
 - **Routes.** `GET /integrations[/<name>]` serves the page, which contains no data. Owner only:
-  - `GET /integrations.json`: the list, never a secret;
-  - `POST /integrations/calendar/test`: checks the address and returns the next 3 events, saving nothing;
-  - `POST /integrations/calendar/connect`: the same check, then save;
-  - `POST /integrations/calendar/disconnect`.
-- **Refusals.** A calendar set up on the server (`<id>.calendar-ics`) refuses connect and disconnect with 409, and the page shows
-  it as read-only. Changes are logged with a hint only, and posted as a notification.
+  - `GET /integrations.json`: the list, never a secret. The calendar item lists each calendar (id, label, default, who manages it,
+    a masked hint, and any read problem).
+  - `POST /integrations/calendar/test {url}`: checks the address and returns the next 3 events, saving nothing;
+  - `POST /integrations/calendar/connect {url, label?}`: the same check, then adds the calendar. The label defaults to the
+    calendar's own name (made unique with a number). The same address twice, a duplicate name (any case), "default"/"all" as a
+    name, or more than 12 calendars are refused. The first calendar becomes the default;
+  - `POST /integrations/calendar/disconnect {id}`: removes one; removing the default moves it to the first calendar left;
+  - `POST /integrations/calendar/default {id}`: makes one the default;
+  - `POST /integrations/email/(test|connect|disconnect)`: `{address, password}`, a Gmail address and a 16-letter app password.
+- **Several calendars.** The bot reads all of them together; each event line starts with its calendar's label when there is
+  more than one. The default is the owner's main calendar: what "my calendar" means when no other is named, and, once events can
+  be added (Phase 3), where new events go. Stored as `{list, default}`; the earlier single `{url}` form is read as one calendar
+  called "Calendar".
+- **Server-managed.** `<id>.calendar-ics` may hold several addresses, one per line, optionally `Label | address`. Those are
+  listed on the page but can only be removed on the server (409); the owner can still add their own and choose any calendar as
+  the default. A server-managed email account refuses connect and disconnect with 409. Changes are logged with a hint only, and
+  posted as a notification.
+- **Help.** The calendar's "Where do I find it?" shows two cropped Google Calendar settings pictures (no personal details),
+  served at `/integrations-help/<name>.png`.
 - **Store.** `src/integrations.ts`: `<state>/integrations/<name>.json`, 0600 in a 0700 directory, written atomically. A server
   credential wins.
 - **Calendar.** `src/calendar.ts`.
   - **Addresses:** only https addresses on calendar.google.com (the `…/private-…/basic.ics` form), Outlook and iCloud hosts;
-    webcal:// is accepted. Never redirects, at most 5 MB, a 15 s timeout, and a 5-minute cache. A failed refresh serves the last
-    good copy, marked stale.
+    webcal:// is accepted. Never redirects, at most 5 MB, a 15 s timeout, and a 5-minute cache per calendar. A failed refresh
+    serves the last good copy, marked stale. One calendar failing is reported (`unreadable`) without hiding the others.
   - **Parser:** time zones, all-day events, and RRULE (DAILY, WEEKLY with BYDAY, MONTHLY with BYMONTHDAY, YEARLY, INTERVAL, COUNT,
     UNTIL) with EXDATE and RECURRENCE-ID overrides. Cancelled events are dropped. Unsupported rules (BYSETPOS, positional BYDAY
     such as "1TH", ...) show only the first occurrence, with a note.
-  - **Port:** `calendar` on /status. `mock` when not connected (no alerts). It is used on demand, so it is never marked stale.
-- **Tools.** `calendar_upcoming` (from a day, 1-60 days) and `calendar_search` (words, 30 days back to 120 ahead by default).
-  Both are read-only and offered to the owner, wake turns included. Times are in the owner's zone, and the event text is
-  marked untrusted.
+  - **Port:** `calendar` on /status. `mock` when not connected (no alerts); `degraded` when some calendars cannot be read. It is
+    used on demand, so it is never marked stale.
+- **Calendar tools.** `calendar_upcoming` (from a day, 1-60 days) and `calendar_search` (words, 30 days back to 120 ahead by
+  default), each with an optional `calendar` (a label, or "default"). Both are read-only and offered to the owner, wake turns
+  included. Times are in the owner's zone, and the event text is marked untrusted.
+- **Email.** `src/imap.ts` (a small IMAP client over TLS to imap.gmail.com:993), `src/mime.ts` (reading and composing messages),
+  `src/email.ts` (the service). Reads with EXAMINE and BODY.PEEK, so nothing is marked read; searches with Gmail's own syntax
+  (X-GM-RAW) in All Mail. Drafts are appended to Gmail's Drafts with In-Reply-To and References when replying. It never sends
+  and never deletes. Port `email`, `mock` when not connected.
+- **Email tools.** `email_list {query?, limit?}` and `email_read {id}` (read-only), and `email_draft {body, to?, cc?, subject?,
+  reply_to_id?}`, which saves a draft for the owner to review and send (not offered on wake turns). Message text is marked untrusted.
 - **Tests.**
-  - `test/calendar.test.ts`: parser, address rules, reader and tools.
-  - `test/integrations.test.ts`: store and routes; no route returns the secret.
-  - `test/integrations-browser.test.ts`: a real browser deep link, Test, Connect, Disconnect, and the view for anyone else.
+  - `test/calendar.test.ts`: parser, address rules, reader, tools and several calendars.
+  - `test/email.test.ts`: IMAP, MIME and the service against a fake Gmail (`test/helpers/fake-imap.ts`).
+  - `test/integrations.test.ts`: store and routes; no route returns a secret.
+  - `test/integrations-browser.test.ts`: a real browser: the help pictures, Test, Connect, a second calendar, Make default,
+    Remove; the email form; and the view for anyone else.
 
 ## Build order (one small step each)
 
 1. **Built.** Integrations page: a list built from `/status`, per-integration views and deep links. Shows the existing
    integrations read-only ("managed on the server").
 2. **Built.** Calendar: self-service connect and test, plus the reader and tools (`calendar_upcoming`, `calendar_search`).
-3. Email: Gmail IMAP read, search and drafts.
+3. **Built.** Email: Gmail IMAP read, search and drafts. Several calendars with a default.
 4. Clients: CSV upload and tools.
 5. Move ChatGPT sign-in, OpenRouter provisioning, Discord and the vault into the page.
 
