@@ -11,6 +11,8 @@
      Owner only: the data comes from /integrations.json, which refuses anyone else. Secrets are typed in and sent once; no route
      ever returns them. Every value from the server is set as text, never as HTML. -->
 <style>
+  .helpshot { display: block; max-width: 100%; height: auto; margin: .5rem 0 .75rem; border: 1px solid rgba(0,0,0,.15); border-radius: 8px; background: #fff; }
+  .helpshot.narrow { max-width: min(100%, 240px); }
   :root {
     color-scheme: light;
     --bg: #f4f2fb; --bg-glow: rgba(124, 92, 230, 0.12); --fg: #1c1838; --muted: #5d5880;
@@ -43,6 +45,9 @@
   .row h2 a { color: inherit; text-decoration: none; }
   .row h2 a:hover { text-decoration: underline; }
   .pill { font-size: 12px; font-weight: 600; padding: 2px 10px; border-radius: 999px; border: 1px solid currentColor; white-space: nowrap; }
+  .cals { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+  .cal { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 10px; border: 1px solid rgba(0,0,0,.12); border-radius: 8px; }
+  .cal .badge { margin-left: 8px; font-size: 12px; font-weight: 600; padding: 2px 10px; border-radius: 999px; border: 1px solid currentColor; color: var(--live); }
   .pill.connected { color: var(--live); } .pill.error { color: var(--down); } .pill.not-connected, .pill.planned { color: var(--muted); }
   .detail { margin: 0; font-size: 14px; color: var(--fg); overflow-wrap: anywhere; }
   .meta { margin: 0; font-size: 13px; color: var(--muted); }
@@ -50,7 +55,7 @@
   .does b { color: var(--fg); font-weight: 600; }
   form { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
   label { font-size: 13px; font-weight: 600; }
-  input[type=text] { width: 100%; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); font: 14px ui-monospace, monospace; }
+  input[type=text], input[type=email], input[type=password] { width: 100%; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); font: 14px ui-monospace, monospace; }
   .btns { display: flex; gap: 8px; flex-wrap: wrap; }
   button { padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--fg); font: inherit; font-size: 14px; cursor: pointer; }
   button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
@@ -87,12 +92,38 @@
 
   function calendarForm(it, card) {
     const out = el("div");
-    const input = el("input", { type: "text", id: "calurl", name: "calurl", autocomplete: "off", spellcheck: false, placeholder: "https://calendar.google.com/calendar/ical/…/private-…/basic.ics" });
-    input.setAttribute("autocapitalize", "off");
     const show = (ok, title, lines) => out.replaceChildren(el("div", { className: `result${ok ? "" : " bad"}`, role: ok ? "status" : "alert" }, el("strong", { textContent: title }), lines && lines.length ? el("ul", {}, ...lines.map((l) => el("li", { textContent: l }))) : null));
     const busy = (on) => { for (const b of card.querySelectorAll("button")) b.disabled = on; };
+    const cals = it.calendars || [];
+    // The connected calendars: the default marked, each with Make default and (for the owner's own) Remove.
+    const list = cals.length ? el("ul", { className: "cals" }, ...cals.map((c) => {
+      const row = el("li", { className: "cal", id: `cal-${c.id}` },
+        el("div", {}, el("strong", { className: "callabel", textContent: c.label }), c.isDefault ? el("span", { className: "badge", textContent: "Default" }) : null,
+          el("div", { className: "meta", textContent: [c.hint, c.managed === "server" ? "set up on the server" : c.setAt ? `added ${ago(c.setAt)}` : "", c.problem ? `not readable: ${c.problem}` : ""].filter(Boolean).join(" · ") })));
+      const btns = el("div", { className: "btns" });
+      if (!c.isDefault) {
+        const mk = el("button", { type: "button", textContent: "Make default" });
+        mk.onclick = async () => { busy(true); try { await post("/integrations/calendar/default", { id: c.id }); load(); } catch (e) { show(false, e.message); busy(false); } };
+        btns.append(mk);
+      }
+      if (c.managed === "self") {
+        const rm = el("button", { type: "button", className: "danger", textContent: "Remove" });
+        rm.onclick = async () => {
+          if (!window.confirm(`Remove the calendar “${c.label}”? ${name} will no longer see its events. Its secret address is deleted from ${name}.`)) return;
+          busy(true);
+          try { await post("/integrations/calendar/disconnect", { id: c.id }); load(); } catch (e) { show(false, e.message); busy(false); }
+        };
+        btns.append(rm);
+      }
+      row.append(btns);
+      return row;
+    })) : null;
+    const note = cals.length > 1 ? el("p", { className: "meta", textContent: `${name} reads all of these together. The default is the one meant by “my calendar” when you name no other.` }) : null;
+    const input = el("input", { type: "text", id: "calurl", name: "calurl", autocomplete: "off", spellcheck: false, placeholder: "https://calendar.google.com/calendar/ical/…/private-…/basic.ics" });
+    input.setAttribute("autocapitalize", "off");
+    const label = el("input", { type: "text", id: "callabel", name: "callabel", autocomplete: "off", maxLength: 40, placeholder: "e.g. Work, Family (optional: the calendar's own name is used)" });
     const test = el("button", { type: "button", textContent: "Test" });
-    const save = el("button", { type: "submit", className: "primary", textContent: it.managed === "self" ? "Save new address" : "Connect" });
+    const save = el("button", { type: "submit", className: "primary", textContent: cals.length ? "Add calendar" : "Connect" });
     test.onclick = async () => {
       busy(true); show(true, "Reading the calendar…");
       try {
@@ -102,32 +133,77 @@
       busy(false);
     };
     const form = el("form", { noValidate: true },
-      el("label", { htmlFor: "calurl", textContent: it.managed === "self" ? "Replace the calendar's secret address" : "Your calendar's secret address" }),
+      el("label", { htmlFor: "calurl", textContent: cals.length ? "Add another calendar: its secret address" : "Your calendar's secret address" }),
       input,
+      el("label", { htmlFor: "callabel", textContent: "Name" }),
+      label,
       el("div", { className: "btns" }, test, save));
     form.onsubmit = async (ev) => {
       ev.preventDefault();
       busy(true); show(true, "Checking and saving…");
       try {
-        const r = await post("/integrations/calendar/connect", { url: input.value });
-        input.value = "";
-        show(true, `Connected${r.name ? ` to “${r.name}”` : ""}. ${name} can now read your calendar. Next up:`, r.next.length ? r.next : ["(no upcoming events)"]);
+        const r = await post("/integrations/calendar/connect", { url: input.value, label: label.value });
+        input.value = ""; label.value = "";
+        show(true, `Added “${r.label}”${r.default ? " as your default calendar" : ""}. ${name} can now read it. Next up:`, r.next.length ? r.next : ["(no upcoming events)"]);
         setTimeout(load, 1500);
       } catch (e) { show(false, `Not saved: ${e.message}`); busy(false); }
     };
     const help = el("details", {}, el("summary", { textContent: "Where do I find it? (Google Calendar, 1 minute)" }),
       el("ol", {},
         el("li", { textContent: "On a computer, open calendar.google.com and click the gear ⚙ → Settings." }),
-        el("li", { textContent: "On the left, under “Settings for my calendars”, click your calendar." }),
-        el("li", { textContent: "Scroll to “Integrate calendar” and copy “Secret address in iCal format” (it ends in /basic.ics)." }),
-        el("li", { textContent: "Paste it above and press Test, then Connect. Keep the address private: anyone with it can see your calendar." })));
+        el("li", {}, el("span", { textContent: "On the left, under “Settings for my calendars”, click your calendar, then “Integrate calendar”." }),
+          el("img", { className: "helpshot narrow", src: "/integrations-help/gcal-1-integrate.png", alt: "Google Calendar settings: your calendar under “Settings for my calendars”, then “Integrate calendar”.", width: 357, height: 663, loading: "lazy" })),
+        el("li", {}, el("span", { textContent: "Copy “Secret address in iCal format” with the copy button (it ends in /basic.ics). Not the “Public address”: that one only works if the calendar is public." }),
+          el("img", { className: "helpshot", src: "/integrations-help/gcal-2-secret.png", alt: "The “Secret address in iCal format” box and its copy button.", width: 847, height: 180, loading: "lazy" })),
+        el("li", { textContent: "Paste it above, give it a name if you like, and press Test, then Add. Keep the address private: anyone with it can see your calendar." })));
+    return [list, note, form, help, out];
+  }
+
+  function emailForm(it, card) {
+    const out = el("div");
+    const addr = el("input", { type: "email", id: "mailaddr", name: "mailaddr", autocomplete: "off", spellcheck: false, placeholder: "name@gmail.com" });
+    const pass = el("input", { type: "password", id: "mailpass", name: "mailpass", autocomplete: "new-password", spellcheck: false, placeholder: "abcd efgh ijkl mnop" });
+    addr.setAttribute("autocapitalize", "off");
+    pass.setAttribute("autocapitalize", "off");
+    const show = (ok, title, lines) => out.replaceChildren(el("div", { className: `result${ok ? "" : " bad"}`, role: ok ? "status" : "alert" }, el("strong", { textContent: title }), lines && lines.length ? el("ul", {}, ...lines.map((l) => el("li", { textContent: l }))) : null));
+    const busy = (on) => { for (const b of card.querySelectorAll("button")) b.disabled = on; };
+    const test = el("button", { type: "button", textContent: "Test" });
+    const save = el("button", { type: "submit", className: "primary", textContent: it.managed === "self" ? "Save new account" : "Connect" });
+    const inbox = (r) => `Inbox: ${r.inbox} message${r.inbox === 1 ? "" : "s"}, ${r.unread} unread.`;
+    test.onclick = async () => {
+      busy(true); show(true, "Signing in to Gmail…");
+      try { const r = await post("/integrations/email/test", { address: addr.value, password: pass.value }); show(true, `It works: signed in as ${r.address}.`, [inbox(r), "Nothing was saved yet. Press Connect to save."]); }
+      catch (e) { show(false, `Not connected: ${e.message}`); }
+      busy(false);
+    };
+    const form = el("form", { noValidate: true },
+      el("label", { htmlFor: "mailaddr", textContent: "Gmail address" }), addr,
+      el("label", { htmlFor: "mailpass", textContent: "App password (16 letters, not your Google password)" }), pass,
+      el("div", { className: "btns" }, test, save));
+    form.onsubmit = async (ev) => {
+      ev.preventDefault();
+      busy(true); show(true, "Signing in and saving…");
+      try {
+        const r = await post("/integrations/email/connect", { address: addr.value, password: pass.value });
+        pass.value = "";
+        show(true, `Connected as ${r.address}. ${name} can now read your email and save drafts. It never sends.`, [inbox(r)]);
+        setTimeout(load, 1500);
+      } catch (e) { show(false, `Not saved: ${e.message}`); busy(false); }
+    };
+    const help = el("details", {}, el("summary", { textContent: "How do I get an app password? (Google, 2 minutes)" }),
+      el("ol", {},
+        el("li", { textContent: "Open myaccount.google.com → Security, and make sure 2-Step Verification is on (app passwords need it)." }),
+        el("li", { textContent: "In the search box at the top of your Google Account, search for “App passwords” and open it." }),
+        el("li", { textContent: `Create one named “${name}” and copy the 16-letter password Google shows (once).` }),
+        el("li", { textContent: "Enter your Gmail address and that password above, press Test, then Connect. You can remove it any time in the same App passwords page, which disconnects it everywhere." })),
+      el("p", { className: "meta", textContent: "If “App passwords” is missing, your account may be managed by an organization that turns them off." }));
     const nodes = [form, help, out];
     if (it.managed === "self") {
       const drop = el("button", { type: "button", className: "danger", textContent: "Disconnect" });
       drop.onclick = async () => {
-        if (!window.confirm(`Disconnect the calendar? ${name} will no longer see your events. The secret address is deleted from ${name}.`)) return;
+        if (!window.confirm(`Disconnect email? ${name} will no longer read your email or save drafts. The app password is deleted from ${name}; you can also revoke it in your Google Account.`)) return;
         busy(true);
-        try { await post("/integrations/calendar/disconnect"); load(); } catch (e) { show(false, e.message); busy(false); }
+        try { await post("/integrations/email/disconnect"); load(); } catch (e) { show(false, e.message); busy(false); }
       };
       form.querySelector(".btns").append(drop);
     }
@@ -143,10 +219,11 @@
       it.does ? el("p", { className: "does" }, el("b", { textContent: "Can: " }), it.does) : null,
       it.never ? el("p", { className: "does" }, el("b", { textContent: "Never: " }), it.never) : null);
     const meta = [];
-    if (it.managed === "server") meta.push("Set up on the server by its administrator; it can only be changed there.");
+    if (it.managed === "server" && it.id !== "calendar") meta.push("Set up on the server by its administrator; it can only be changed there.");
     if (it.setAt) meta.push(`Set ${ago(it.setAt)}${it.hint ? ` (${it.hint})` : ""}.`);
     if (meta.length) c.append(el("p", { className: "meta", textContent: meta.join(" ") }));
     if (it.id === "calendar" && it.configurable) c.append(...calendarForm(it, c));
+    if (it.id === "email" && it.configurable) c.append(...emailForm(it, c));
     if (it.link) c.append(el("p", { className: "meta" }, el("a", { href: it.link.href, textContent: it.link.text })));
     return c;
   }

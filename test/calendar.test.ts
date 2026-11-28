@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { calendarReader, checkCalendarUrl, eventLine, maskCalendarUrl, parseCalendar } from "../src/calendar.ts";
+import type { CalendarSourceEntry } from "../src/calendar.ts";
 import { calendarTools } from "../src/calendar-tools.ts";
 
 // The calendar integration (docs/integrations.md), offline: a synthetic iCal feed, a fake fetch, fixed clocks.
@@ -137,10 +138,10 @@ test("the reader: refuses redirects and non-calendars, caches for 5 minutes, fal
     if (mode === "html") return new Response("<html>login</html>", { status: 200 });
     return new Response(FEED, { status: 200 });
   }) as typeof fetch;
-  let source: { url: string; managed: "self" | "server" } | undefined;
+  let source: CalendarSourceEntry[] = [];
   const cal = calendarReader(() => source, { fetch: fakeFetch, now: () => t, zone: LA });
   assert.equal(cal.status().state, "mock", "not connected is not a fault");
-  source = { url: URL_OK, managed: "self" };
+  source = [{ id: "c1", label: "Calendar", url: URL_OK, managed: "self", isDefault: true }];
   assert.equal(cal.status().state, "live");
   assert.equal(cal.status().verifiedAt, new Date(0).toISOString(), "not used yet: never stale, never alerted");
   const tested = await cal.test(URL_OK);
@@ -154,7 +155,7 @@ test("the reader: refuses redirects and non-calendars, caches for 5 minutes, fal
   t = new Date(t.getTime() + 6 * 60_000);
   mode = "fail";
   const b = await cal.events(new Date("2026-11-28T08:00:00Z"), 7);
-  assert.match(b.stale!, /HTTP 404.*showing the copy from/);
+  assert.match(b.stale!, /HTTP 404.*using the copy from/);
   assert.equal(cal.status().state, "degraded");
   assert.doesNotMatch(JSON.stringify(cal.status()), /0123456789abcdef0123/, "status never shows the secret address");
   mode = "html";
@@ -163,7 +164,7 @@ test("the reader: refuses redirects and non-calendars, caches for 5 minutes, fal
 
 test("tools: upcoming days and search, read-only, in the owner's zone, untrusted text marked", async () => {
   const fakeFetch = (async () => new Response(FEED)) as unknown as typeof fetch;
-  const cal = calendarReader(() => ({ url: URL_OK, managed: "self" }), { fetch: fakeFetch, now: () => new Date("2026-11-28T08:00:00Z"), zone: LA });
+  const cal = calendarReader(() => [{ id: "c1", label: "Calendar", url: URL_OK, managed: "self", isDefault: true }], { fetch: fakeFetch, now: () => new Date("2026-11-28T08:00:00Z"), zone: LA });
   const [upcoming, search] = calendarTools(cal, { now: () => new Date("2026-11-28T08:00:00Z"), zone: LA });
   assert.ok(upcoming!.readOnly && search!.readOnly);
   const u = (await upcoming!.run({ from: null, days: 3 })).value as any;
@@ -174,6 +175,40 @@ test("tools: upcoming days and search, read-only, in the owner's zone, untrusted
   assert.deepEqual(s.events.map((e: any) => e.line), ["Wed, Dec 2, 9:00 AM - 10:00 AM: Yoga [repeats]", "Wed, Dec 9, 9:00 AM - 10:00 AM: Yoga [repeats]"]);
   await assert.rejects(upcoming!.run({ from: "tomorrow", days: null }), /date like/);
   await assert.rejects(upcoming!.run({ from: null, days: 90 }), /1 to 60/);
-  const none = calendarTools(calendarReader(() => undefined, { fetch: fakeFetch }))[0]!;
+  const none = calendarTools(calendarReader(() => [], { fetch: fakeFetch }))[0]!;
   await assert.rejects(none.run({}), /No calendar is connected/);
+});
+
+test("several calendars: merged in time order and labelled, one asked for by name or as the default, one failing does not hide the others", async () => {
+  const OTHER = URL_OK.replace("basic.ics", "other.ics");
+  const BROKEN = URL_OK.replace("basic.ics", "broken.ics");
+  const family = ["BEGIN:VCALENDAR", "X-WR-CALNAME:Family", "BEGIN:VEVENT", "UID:f1", "DTSTART:20261129T180000Z", "DTEND:20261129T190000Z", "SUMMARY:Soccer practice", "END:VEVENT", "END:VCALENDAR"].join("\r\n");
+  const fakeFetch = (async (url: string) => (url === OTHER ? new Response(family) : url === BROKEN ? new Response("no", { status: 403 }) : new Response(FEED))) as unknown as typeof fetch;
+  let list: CalendarSourceEntry[] = [
+    { id: "c1", label: "Work", url: URL_OK, managed: "self", isDefault: true },
+    { id: "c2", label: "Family", url: OTHER, managed: "self", isDefault: false },
+  ];
+  const now = () => new Date("2026-11-28T08:00:00Z");
+  const cal = calendarReader(() => list, { fetch: fakeFetch, now, zone: LA });
+  const [upcoming, search] = calendarTools(cal, { now, zone: LA });
+  const all = (await upcoming!.run({ days: 3 })).value as any;
+  assert.deepEqual(all.calendars, ["Work (default)", "Family"]);
+  assert.deepEqual(all.events.map((e: any) => e.line), [
+    "[Work] Sat, Nov 28, 10:00 AM - 11:30 AM: Family session, Miller (Duvall Park)",
+    "[Family] Sun, Nov 29, 10:00 AM - 11:00 AM: Soccer practice",
+    "[Work] Mon, Nov 30, 9:00 AM - 9:30 AM: Call with Pixieset support",
+  ]);
+  const fam = (await upcoming!.run({ days: 3, calendar: "family" })).value as any;
+  assert.deepEqual(fam.events.map((e: any) => e.line), ["Sun, Nov 29, 10:00 AM - 11:00 AM: Soccer practice"], "one calendar: no label needed");
+  const def = (await search!.run({ query: "soccer", calendar: "default" })).value as any;
+  assert.equal(def.count, 0, "the default (Work) has no soccer");
+  await assert.rejects(upcoming!.run({ calendar: "Gym" }), /no calendar called "Gym".*Work \(default\), Family/);
+  list = [...list, { id: "c3", label: "Old", url: BROKEN, managed: "self", isDefault: false }];
+  const partial = (await upcoming!.run({ days: 3 })).value as any;
+  assert.equal(partial.count, 3, "the others still answer");
+  assert.match(partial.unreadable[0], /^Old: .*HTTP 403/);
+  assert.equal(cal.status().state, "degraded");
+  assert.match(cal.status().detail, /Not readable: Old/);
+  list = [list[2]!];
+  await assert.rejects(upcoming!.run({ days: 3 }), /Old: .*HTTP 403/, "when every calendar fails, the tool says so");
 });

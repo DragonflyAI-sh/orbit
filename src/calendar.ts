@@ -315,15 +315,27 @@ export function eventLine(e: CalendarEvent, zone = ZONE): string {
 
 type Fetch = typeof fetch;
 
-export type CalendarSource = () => { url: string; managed: "server" | "self" } | undefined;
+export type CalendarSourceEntry = { id: string; label: string; url: string; managed: "server" | "self"; isDefault: boolean };
+export type CalendarSource = () => CalendarSourceEntry[];
 
-// The calendar port: fetches (with a 5-minute cache) and answers the tools and the integrations page.
+// Which calendars a request means: all of them, the default, or one by label (any case).
+export function pickCalendars(all: CalendarSourceEntry[], which?: string): CalendarSourceEntry[] {
+  const w = which?.trim().toLowerCase();
+  if (!w || w === "all") return all;
+  if (w === "default") return all.filter((c) => c.isDefault);
+  const hit = all.filter((c) => c.label.toLowerCase() === w);
+  if (!hit.length) throw new Error(`There is no calendar called "${which!.slice(0, 40)}". Calendars: ${all.map((c) => `${c.label}${c.isDefault ? " (default)" : ""}`).join(", ")}.`);
+  return hit;
+}
+
+// The calendar port: reads every connected calendar (each cached 5 minutes), merges their events with each event's calendar
+// label, and answers the tools and the integrations page. One calendar failing does not hide the others.
 export function calendarReader(source: CalendarSource, o: { fetch?: Fetch; now?: () => Date; zone?: string } = {}) {
   const http = o.fetch ?? fetch;
   const now = o.now ?? (() => new Date());
   const zone = o.zone ?? ZONE;
-  let cache: { url: string; text: string; at: number } | undefined;
-  let lastError: { at: string; detail: string } | undefined;
+  const cache = new Map<string, { text: string; at: number }>();
+  const errors = new Map<string, { at: string; detail: string }>();
   let lastOk: string | undefined;
 
   async function download(url: string): Promise<string> {
@@ -338,54 +350,87 @@ export function calendarReader(source: CalendarSource, o: { fetch?: Fetch; now?:
     return text;
   }
 
-  // The feed for an address: cached for 5 minutes; a failed refresh falls back to the last good copy of the same address.
-  async function feed(url: string, fresh = false): Promise<{ text: string; stale?: string }> {
+  // One calendar's feed: cached for 5 minutes; a failed refresh falls back to the last good copy, marked stale.
+  async function feed(c: CalendarSourceEntry): Promise<{ text: string; stale?: string }> {
     const t = now().getTime();
-    if (!fresh && cache && cache.url === url && t - cache.at < CACHE_MS) return { text: cache.text };
+    const hit = cache.get(c.url);
+    if (hit && t - hit.at < CACHE_MS) return { text: hit.text };
     try {
-      const text = await download(url);
-      cache = { url, text, at: t };
+      const text = await download(c.url);
+      cache.set(c.url, { text, at: t });
+      errors.delete(c.id);
       lastOk = now().toISOString();
-      lastError = undefined;
       return { text };
     } catch (err) {
-      lastError = { at: now().toISOString(), detail: err instanceof Error ? err.message : "the calendar could not be read" };
-      if (cache && cache.url === url) return { text: cache.text, stale: `the latest refresh failed (${lastError.detail}); showing the copy from ${new Date(cache.at).toISOString()}` };
-      throw new Error(lastError.detail);
+      const detail = err instanceof Error ? err.message : "the calendar could not be read";
+      errors.set(c.id, { at: now().toISOString(), detail });
+      if (hit) return { text: hit.text, stale: `${c.label}: the latest refresh failed (${detail}); using the copy from ${new Date(hit.at).toISOString()}` };
+      throw new Error(`${c.label}: ${detail}`);
     }
   }
 
-  async function events(fromDay: Date, days: number, fresh = false) {
-    const s = source();
-    if (!s) throw new Error("No calendar is connected. The owner can connect one on the Integrations page.");
+  async function events(fromDay: Date, days: number, which?: string) {
+    const all = source();
+    if (!all.length) throw new Error("No calendar is connected. The owner can connect one on the Integrations page.");
+    const picked = pickCalendars(all, which);
     const to = new Date(fromDay.getTime() + days * 86400000);
-    const f = await feed(s.url, fresh);
-    const parsed = parseCalendar(f.text, fromDay, to, zone);
-    return { ...parsed, ...(f.stale ? { stale: f.stale } : {}) };
+    const notes: string[] = [];
+    const stale: string[] = [];
+    const failed: string[] = [];
+    const merged: CalendarEvent[] = [];
+    await Promise.all(
+      picked.map(async (c) => {
+        try {
+          const f = await feed(c);
+          if (f.stale) stale.push(f.stale);
+          const parsed = parseCalendar(f.text, fromDay, to, zone);
+          for (const n of parsed.notes) notes.push(`${c.label}: ${n}`);
+          for (const e of parsed.events) merged.push({ ...e, calendar: c.label });
+        } catch (err) {
+          failed.push(err instanceof Error ? err.message : `${c.label}: could not be read`);
+        }
+      }),
+    );
+    if (failed.length === picked.length) throw new Error(failed.join("; "));
+    const key = (e: CalendarEvent) => (e.allDay && e.start.length === 10 ? zonedToUtc(+e.start.slice(0, 4), +e.start.slice(5, 7), +e.start.slice(8, 10), 0, 0, zone).getTime() : Date.parse(e.start));
+    merged.sort((a, b) => key(a) - key(b));
+    return {
+      calendars: picked.map((c) => ({ label: c.label, default: c.isDefault })),
+      events: merged,
+      notes,
+      ...(stale.length ? { stale: stale.join("; ") } : {}),
+      ...(failed.length ? { failed } : {}),
+    };
   }
 
   return {
-    // Checks an address without saving it: the next 3 events from now, and the calendar's name.
+    // Checks an address without saving it: the calendar's own name and the next 3 events from now.
     async test(url: string) {
       const text = await download(url);
       const parsed = parseCalendar(text, now(), new Date(now().getTime() + 366 * 86400000), zone);
       return { name: parsed.name, next: parsed.events.slice(0, 3).map((e) => eventLine(e, zone)), count: parsed.events.length, notes: parsed.notes };
     },
     events,
+    // Which calendars have failed to read lately (for the page), by id.
+    problems: () => new Map(errors),
     forget() {
-      cache = undefined;
-      lastError = undefined;
+      cache.clear();
+      errors.clear();
       lastOk = undefined;
     },
     status(): PortStatus {
-      const s = source();
+      const all = source();
       const at = now().toISOString();
       // Not connected is a choice, not a fault: "mock" (no alerts), and the model is told it has no calendar.
-      if (!s) return { port: "calendar", state: "mock", impl: "none", detail: "No calendar is connected, so you know nothing about the owner's schedule from it. The owner can connect one on the Integrations page.", verifiedAt: at };
-      const managed = s.managed === "server" ? " (managed on the server)" : "";
-      if (lastError) return { port: "calendar", state: lastOk ? "degraded" : "down", impl: "ics", detail: `Calendar ${maskCalendarUrl(s.url)}${managed}: ${lastError.detail}.`, verifiedAt: lastError.at };
+      if (!all.length) return { port: "calendar", state: "mock", impl: "none", detail: "No calendar is connected, so you know nothing about the owner's schedule from it. The owner can connect one on the Integrations page.", verifiedAt: at };
+      const names = all.map((c) => `${c.label}${c.isDefault ? " (default)" : ""}${c.managed === "server" ? " [server]" : ""}`).join(", ");
+      const bad = all.filter((c) => errors.has(c.id));
+      if (bad.length) {
+        const first = errors.get(bad[0]!.id)!;
+        return { port: "calendar", state: bad.length === all.length && !lastOk ? "down" : "degraded", impl: "ics", detail: `Calendars ${names}, read-only. Not readable: ${bad.map((c) => `${c.label} (${errors.get(c.id)!.detail})`).join("; ")}.`, verifiedAt: first.at };
+      }
       // Used on demand: an epoch verifiedAt until the first read means "not used yet", never stale or broken.
-      return { port: "calendar", state: "live", impl: "ics", detail: `Calendar ${maskCalendarUrl(s.url)}${managed}, read-only.${lastOk ? ` Last read ${lastOk}.` : " Not read yet in this process."}`, verifiedAt: lastOk ?? new Date(0).toISOString() };
+      return { port: "calendar", state: "live", impl: "ics", detail: `Calendars ${names}, read-only.${lastOk ? ` Last read ${lastOk}.` : " Not read yet in this process."}`, verifiedAt: lastOk ?? new Date(0).toISOString() };
     },
   };
 }
