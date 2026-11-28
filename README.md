@@ -44,6 +44,8 @@ for other instances. `deploy/install.sh` remains ORBIT's full installer.
 
 **Discord.** Each instance can use its own bot in its own channel as a second front door to its Assistant conversation. The bot answers the owner only, and confirmations stay on the web page. See `docs/discord.md`.
 
+**Integrations page.** `/integrations` (and `/integrations/<name>` deep links) is an owner-only page where each bot's owner sees every integration and connects the self-service ones; the calendar is the first. Secrets are write-only and are kept in the instance's own state directory. See `docs/integrations.md`.
+
 **Research before answering.** Every turn gets the current date and time on the persona's clock, plus its `homeArea` when set. Tool-using steps also offer the ChatGPT backend's built-in web search, with instructions to search first for anything current or local: events, hours, schedules, prices, weather and places. Answers cite their sources. `ORBIT_WEB_SEARCH=off` turns search off. If the backend refuses the tool, search switches itself off for the process and the model status says why.
 
 **Tests.** `pnpm test` runs the suite as the fixture persona in `test/fixtures/persona` (ORBIT's identity, which the suite
