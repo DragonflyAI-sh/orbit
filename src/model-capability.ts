@@ -250,6 +250,8 @@ export type Resolution = {
   conflicts: string[];
   // Set when photos are refused locally: why, in the owner's words.
   blocking?: string;
+  // Set when the answer is unknown: what the operator can do about it (verify the exact pair, then declare it). Never applied by ORBIT.
+  remedy?: string;
 };
 
 export type ResolverOptions = {
@@ -362,6 +364,7 @@ export function capabilityResolver(o: ResolverOptions): CapabilityResolver {
     const name = `${o.model}${alias ? ` (alias of ${model})` : ""}`;
     const where = BACKEND_NAME[o.backend];
     let blocking: string | undefined;
+    let remedy: string | undefined;
     if (capability === "unsupported") {
       blocking = `ORBIT blocked the photos locally, before any request: the configured model ${name} on ${where} does not take image input (source: ${source}; ${evidence})`;
     } else if (capability === "unknown") {
@@ -374,6 +377,7 @@ export function capabilityResolver(o: ResolverOptions): CapabilityResolver {
               ? "the provider's metadata has no capability field"
               : `provider metadata ${provider.state}`;
       blocking = `ORBIT blocked the photos locally, before any request: it does not know that the configured model ${name} takes image input on ${where} (${prov}, no operator declaration, not in ORBIT's bundled registry)`;
+      remedy = remedyFor(o.backend, model, op);
     }
     return {
       check: "capability-resolver/1",
@@ -390,6 +394,7 @@ export function capabilityResolver(o: ResolverOptions): CapabilityResolver {
       ...(bundled ? { bundled } : {}),
       conflicts,
       ...(blocking ? { blocking } : {}),
+      ...(remedy ? { remedy } : {}),
     };
   };
 
@@ -443,6 +448,13 @@ export function capabilityResolver(o: ResolverOptions): CapabilityResolver {
       inflight.clear();
     },
   };
+}
+
+// What an operator can do about an unknown pair. Public model support is not route support: the exact backend and id must be checked
+// with a synthetic photo on a non-production install before anything is declared. ORBIT itself never declares or reroutes.
+export function remedyFor(backend: Backend, model: string, op: Pick<OperatorState, "state">): string {
+  const file = op.state === "none" ? "no operator file is in use yet (set ORBIT_MODEL_CAPABILITIES to an absolute path)" : op.state === "invalid" ? "the operator file is currently rejected, fix it first" : "add it to the operator file";
+  return `verify ${model} on ${BACKEND_NAME[backend]} with tools/photo-route-smoke on a non-production install (docs/photos.md, "Verifying a route"); only if it passes, declare {"backend": "${backend}", "model": "${model}", "image": "supported"} with that evidence (${file})`;
 }
 
 // The status-safe summary (no evidence text, which may be operator prose): for /status.
