@@ -4,6 +4,11 @@ name: Platform sync
 # newest agent-platform main with tools/sync-platform.sh, runs typecheck and tests, and opens (or updates) one pull request,
 # branch platform-sync. Merging stays a person's decision; the merge commit's own Delivery checks then gate the deploy.
 # Needs the repository setting "Allow GitHub Actions to create and approve pull requests" (Settings > Actions > General).
+#
+# Token: the repository secret PLATFORM_SYNC_TOKEN (a fine-grained token for this repo with Contents, Pull requests and Workflows
+# read/write; docs/platform-sync.md). Pushes and pull requests made with it start the Delivery checks the merge rule requires, and it
+# can bring in platform changes to .github/workflows. Without it the job falls back to the built-in token: it still opens the pull
+# request, but GitHub starts no checks for it (close and reopen it to start them) and a change to a workflow file cannot be pushed.
 
 on:
   schedule:
@@ -23,6 +28,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          token: ${{ secrets.PLATFORM_SYNC_TOKEN || github.token }}
+      - name: Say which token is in use
+        env:
+          HAS_TOKEN: ${{ secrets.PLATFORM_SYNC_TOKEN != '' }}
+        run: |
+          if [ "$HAS_TOKEN" = "true" ]; then echo "Using PLATFORM_SYNC_TOKEN: the pull request's Delivery checks start by themselves."
+          else echo "::warning title=PLATFORM_SYNC_TOKEN not set::Using the built-in token. GitHub starts no Delivery checks for the pull request it opens (close and reopen it to start them), and platform changes to workflow files cannot be pushed. See docs/platform-sync.md."; fi
       - name: Bring the platform up to date
         id: sync
         run: |
@@ -54,7 +67,8 @@ jobs:
       - name: Open or update the pull request
         if: steps.sync.outputs.changed == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.PLATFORM_SYNC_TOKEN || github.token }}
+          HAS_TOKEN: ${{ secrets.PLATFORM_SYNC_TOKEN != '' }}
           OLD: ${{ steps.sync.outputs.old }}
           NEW: ${{ steps.sync.outputs.new }}
           RESULT: ${{ steps.test.outputs.result }}
@@ -66,6 +80,9 @@ jobs:
           Typecheck and tests on the synced tree: **${RESULT}** ([run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})).
 
           Opened by the Platform sync workflow. Merge to deploy; the merge commit's Delivery checks gate the deploy as usual."
+          if [ "$HAS_TOKEN" != "true" ]; then body="$body
+
+          **No Delivery checks will start on this pull request by themselves** (it was opened with the built-in token, PLATFORM_SYNC_TOKEN is not set): close and reopen it to start them. See docs/platform-sync.md."; fi
           if gh pr view platform-sync --json state -q .state 2>/dev/null | grep -q OPEN; then
             gh pr edit platform-sync --title "$title" --body "$body"
           else
