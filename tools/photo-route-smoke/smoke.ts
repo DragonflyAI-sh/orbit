@@ -7,12 +7,13 @@
 import { chatgptModel, tokenFile } from "../../src/chatgpt.ts";
 import { selectModel } from "../../src/model.ts";
 import { runPhotoRouteSmoke, smokeCases } from "../../src/photo-route-smoke.ts";
-import { encodeJpeg } from "../../test/jpeg-fixture.ts";
+import { PROBE_JPEG } from "../../src/probe-images.ts";
 
-const env = process.env;
-const model = selectModel(env, (name) => chatgptModel(name, tokenFile(env.STATE_DIRECTORY), { capabilities: { operatorFile: env.ORBIT_MODEL_CAPABILITIES || undefined }, webSearch: false }));
+// The automatic photo check stays off here: this tool is the check, run by hand.
+const env = { ...process.env, ORBIT_CAPABILITY_PROBE: "off" };
+const model = selectModel(env, (name) => chatgptModel(name, tokenFile(env.STATE_DIRECTORY), { capabilities: { operatorFile: env.ORBIT_MODEL_CAPABILITIES || undefined, probe: false }, webSearch: false }));
 await model.maintain?.();
-const cases = smokeCases((rgb) => encodeJpeg(64, 64, () => rgb));
+const cases = smokeCases((_rgb, colour) => PROBE_JPEG[colour]);
 const r = await runPhotoRouteSmoke({ args: process.argv.slice(2), model, cases });
 process.stdout.write(JSON.stringify(r, null, 2) + "\n");
 process.exit(r.refused ? 2 : r.ok ? 0 : 1);

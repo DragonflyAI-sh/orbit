@@ -17,7 +17,7 @@ import { autoFixConfig, autoFixer, autoFixStartupLog, selectPrHealth } from "./a
 import { fallbackModel } from "./fallback.ts";
 import { modelHealthTracker, observeModel } from "./model-health.ts";
 import type { ModelHealth } from "./model-health.ts";
-import { selectModel } from "./model.ts";
+import { probeEnv, selectModel } from "./model.ts";
 import { openrouterConfig, openrouterStartupLog, spendCapsOf } from "./openrouter.ts";
 import { SpendError, spendLedger } from "./spend-ledger.ts";
 import { nodes as devicePresence, tailscaleStatus } from "./nodes.ts";
@@ -79,7 +79,7 @@ function readDeploy(): unknown {
 // systemd sets STATE_DIRECTORY from StateDirectory=orbit. Without it, state is in memory and /status says so.
 const stateDir = process.env.STATE_DIRECTORY;
 const chatgpt: { current?: ReturnType<typeof chatgptModel> } = {};
-const primaryModel = selectModel(process.env, (name) => (chatgpt.current = chatgptModel(name, tokenFile(stateDir), { capabilities: { operatorFile: process.env.ORBIT_MODEL_CAPABILITIES || undefined }, webSearch: process.env.ORBIT_WEB_SEARCH !== "off" })));
+const primaryModel = selectModel(process.env, (name) => (chatgpt.current = chatgptModel(name, tokenFile(stateDir), { capabilities: { operatorFile: process.env.ORBIT_MODEL_CAPABILITIES || undefined, ...probeEnv(process.env) }, webSearch: process.env.ORBIT_WEB_SEARCH !== "off" })));
 // The OpenRouter fallback is off unless ORBIT_OPENROUTER_ENABLED=1 and its model, prices and orbit.openrouter credential are all set.
 // Disabled, the primary model is used as it is, untouched.
 const openrouter = openrouterConfig(process.env);

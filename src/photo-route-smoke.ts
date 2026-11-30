@@ -35,10 +35,10 @@ export function oneWord(text: string): string {
 }
 
 // Two different colours in random order plus the no-image control, also in a random position.
-export function smokeCases(encode: (rgb: [number, number, number]) => Buffer, random: () => number = Math.random): SmokeCase[] {
+export function smokeCases(encode: (rgb: [number, number, number], colour: Colour) => Buffer, random: () => number = Math.random): SmokeCase[] {
   const pool = [...SMOKE_COLOURS];
   const pick = () => pool.splice(Math.floor(random() * pool.length), 1)[0]!;
-  const cases: SmokeCase[] = [pick(), pick()].map((c) => ({ kind: "image", expected: c, jpeg: encode(SMOKE_RGB[c]) }));
+  const cases: SmokeCase[] = [pick(), pick()].map((c) => ({ kind: "image", expected: c, jpeg: encode(SMOKE_RGB[c], c) }));
   cases.splice(Math.floor(random() * 3), 0, { kind: "no-image", expected: "none" });
   return cases;
 }

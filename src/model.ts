@@ -9,6 +9,10 @@ import { redact } from "./ops/protocol.ts";
 import { PROTOCOL_RETRY_GUIDANCE } from "./tool-protocol.ts";
 import { bundledCapability, capabilityResolver, openaiDiscovery, operatorSource } from "./model-capability.ts";
 import type { Backend, ImageCapability, OperatorState, Resolution, ResolverOptions } from "./model-capability.ts";
+import { capabilityProbe, PROBE_FILE_INITIAL } from "./capability-probe.ts";
+import type { ProbeFile, ProbeSend } from "./capability-probe.ts";
+import { jsonStore } from "./store.ts";
+import type { Store } from "./store.ts";
 
 // `images`: photos attached to a user message (docs/photos.md). Built from stored attachment refs (`id` only); src/photo-context.ts
 // loads the processed bytes (`data`, base64 JPEG) for the bounded set that is actually sent. A provider adapter must turn every image
@@ -396,9 +400,49 @@ export function imageSupport(model: string, backend: Backend = "chatgpt-token-sh
   return supportFrom(capabilityResolver({ backend, model, log: () => {} }).resolve());
 }
 // Options shared by both adapters for capability resolution.
-export type CapabilityOptions = { operatorFile?: string; operator?: () => OperatorState; now?: () => number; ttlMs?: number; retryMs?: number; timeoutMs?: number; log?: ResolverOptions["log"] };
-export function resolverOptions(c: CapabilityOptions | undefined): Omit<ResolverOptions, "backend" | "model"> {
-  return { operator: c?.operator ?? operatorSource(c?.operatorFile), now: c?.now, ttlMs: c?.ttlMs, retryMs: c?.retryMs, timeoutMs: c?.timeoutMs, log: c?.log };
+// probe: ORBIT's automatic photo-capability check (src/capability-probe.ts). probeEnv turns it on for the service unless
+// ORBIT_CAPABILITY_PROBE=off; an adapter built without it has it off. probeDir: where
+// its results are kept (<state>/model-capability-probes.json); without it they last for this process only.
+export type CapabilityOptions = {
+  operatorFile?: string;
+  operator?: () => OperatorState;
+  now?: () => number;
+  ttlMs?: number;
+  retryMs?: number;
+  timeoutMs?: number;
+  log?: ResolverOptions["log"];
+  probe?: boolean;
+  probeDir?: string;
+  probeStore?: Store<ProbeFile>;
+  probeRandom?: () => number;
+  probeTimeoutMs?: number;
+};
+export const PROBE_STORE_NAME = "model-capability-probes";
+// The probe options from the environment, for every adapter main.ts builds.
+export function probeEnv(env: NodeJS.ProcessEnv): Pick<CapabilityOptions, "probe" | "probeDir"> {
+  return { probe: env.ORBIT_CAPABILITY_PROBE !== "off", probeDir: env.STATE_DIRECTORY || undefined };
+}
+export function resolverOptions(c: CapabilityOptions | undefined, route?: { backend: Backend; model: string; send: ProbeSend; account: () => string | undefined }): Omit<ResolverOptions, "backend" | "model"> {
+  const probe = route
+    ? capabilityProbe({
+        backend: route.backend,
+        model: route.model,
+        send: route.send,
+        account: route.account,
+        // Off unless asked for: the service and its tools turn it on from the environment (probeEnv), tests opt in.
+        enabled: c?.probe === true,
+        store: c?.probeStore ?? (c?.probeDir ? jsonStore<ProbeFile>(c.probeDir, PROBE_STORE_NAME, PROBE_FILE_INITIAL) : undefined),
+        now: c?.now,
+        random: c?.probeRandom,
+        requestTimeoutMs: c?.probeTimeoutMs,
+        log: c?.log,
+      })
+    : undefined;
+  return { operator: c?.operator ?? operatorSource(c?.operatorFile), now: c?.now, ttlMs: c?.ttlMs, retryMs: c?.retryMs, timeoutMs: c?.timeoutMs, log: c?.log, ...(probe ? { probe } : {}) };
+}
+// The one user message the automatic check sends: the question, and the synthetic image when there is one.
+export function probeMessage(prompt: string, jpeg: Buffer | undefined): Message {
+  return { role: "user", content: prompt, ...(jpeg ? { images: [{ id: "capability-probe", data: jpeg.toString("base64") }] } : {}) };
 }
 
 // Bounds on one OpenAI API request (audit D1; docs/model-request-deadlines.md). It is not streamed, so headers come only once the
@@ -424,13 +468,18 @@ export function openaiProblem(status: number, text: string, withPhotos = false):
 
 export function openaiModel(model: string, key: string, fetcher: Fetch = fetch, opts: { bounds?: Partial<Bounds>; timers?: Timers; capabilities?: CapabilityOptions } = {}): ModelPort {
   // GET /v1/models/{id} in the background (maintain()), never during a reply and never with a photo.
-  const capability = capabilityResolver({ backend: "openai-api", model, discover: openaiDiscovery(key, fetcher), ...resolverOptions(opts.capabilities) });
+  // The automatic check goes through request() quietly: it is not the model's last answer or failure in /status.
+  const send: ProbeSend = async (prompt, jpeg, signal) => {
+    const step = await request([probeMessage(prompt, jpeg)], [], undefined, [], signal, undefined, true);
+    return step.text;
+  };
+  const capability = capabilityResolver({ backend: "openai-api", model, discover: openaiDiscovery(key, fetcher), ...resolverOptions(opts.capabilities, { backend: "openai-api", model, send, account: () => key }) });
   let lastOk: string | undefined;
   let lastError: { at: string; detail: string } | undefined;
   const impl = `openai/${model}`;
   const bounds: Bounds = { ...OPENAI_BOUNDS, ...opts.bounds };
 
-  const request = async (input: Item[], limits: string[], notes: string | undefined, tools: ToolDef[], signal?: AbortSignal, rounds?: ToolRounds): Promise<Step> => {
+  const request = async (input: Item[], limits: string[], notes: string | undefined, tools: ToolDef[], signal?: AbortSignal, rounds?: ToolRounds, quiet = false): Promise<Step> => {
     const at = new Date().toISOString();
     const d = deadline(bounds, { timers: opts.timers, signal });
     try {
@@ -455,12 +504,12 @@ export function openaiModel(model: string, key: string, fetcher: Fetch = fetch, 
       }
       const step = parseOutput((JSON.parse(await d.read(res)) as { output?: OutputItem[] }).output ?? []);
       if (!step.text && !step.calls.length) throw new Error("response had no text");
-      lastOk = at;
+      if (!quiet) lastOk = at;
       return step;
     } catch (err) {
       // A timeout says which bound fired, in ORBIT's words; a cancellation is the caller's and not a model failure.
       const e = err instanceof Error && err.name === "RequestTimeout" ? new Error(`OpenAI ${err.message}, so ORBIT abandoned the request. Nothing from it was used.`, { cause: err }) : err;
-      if (!(err instanceof Error && err.name === "RequestCancelled")) lastError = { at, detail: e instanceof Error ? e.message : String(e) };
+      if (!quiet && !(err instanceof Error && err.name === "RequestCancelled")) lastError = { at, detail: e instanceof Error ? e.message : String(e) };
       throw e;
     } finally {
       d.end();
@@ -468,7 +517,11 @@ export function openaiModel(model: string, key: string, fetcher: Fetch = fetch, 
   };
 
   return {
-    images: () => supportFrom(capability.resolve()),
+    // Asking is also first use: it starts the background check when one is due (never during this call, never with this photo).
+    images: () => {
+      void capability.refresh();
+      return supportFrom(capability.resolve());
+    },
     maintain: () => capability.refresh(),
     step: (input, limits, notes, tools, o) => request(input, limits, notes, tools, o?.signal, o?.rounds),
     status: () => {
@@ -494,7 +547,7 @@ export function selectModel(env: NodeJS.ProcessEnv, chatgpt?: (model: string) =>
   if (!model) return mockModel("No model is configured (ORBIT_MODEL unset), so replies are mock.");
   try {
     const key = readFileSync(join(dir ?? "", `${PERSONA.id}.openai`), "utf8").trim();
-    if (dir && key) return openaiModel(model, key, fetch, { capabilities: { operatorFile: env.ORBIT_MODEL_CAPABILITIES || undefined } });
+    if (dir && key) return openaiModel(model, key, fetch, { capabilities: { operatorFile: env.ORBIT_MODEL_CAPABILITIES || undefined, ...probeEnv(env) } });
   } catch {
     // No API key installed; fall through to ChatGPT sign-in.
   }

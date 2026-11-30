@@ -41,7 +41,8 @@ const counted = ((url: string | URL | Request, init?: RequestInit) => {
   if (++requests > MAX_REQUESTS) return Promise.reject(new Error(`request bound of ${MAX_REQUESTS} reached; not sent`));
   return fetch(url, init);
 }) as typeof fetch;
-const m = openaiModel(model!, key, counted);
+// No automatic photo check here: every request this tool sends is a counted scenario request.
+const m = openaiModel(model!, key, counted, { capabilities: { probe: false } });
 const results = [];
 for (const s of SCENARIOS) results.push(await runScenario(m, s));
 const passed = results.filter((r) => r.pass).length;
