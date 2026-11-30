@@ -38,7 +38,7 @@ function chatgptAdapter(model: string, capabilities?: CapabilityOptions, answer:
     if (!String(url).endsWith("/responses")) return new Response("", { status: 404 });
     return new Response(textStream(answer(json)), { status: 200, headers: { "content-type": "text/event-stream" } });
   }) as unknown as typeof fetch;
-  return { model: chatgptModel(model, file, { fetcher, capabilities: { log: () => {}, ...capabilities } }) as ModelPort, calls };
+  return { model: chatgptModel(model, file, { fetcher, capabilities: { log: () => {}, probe: false, ...capabilities } }) as ModelPort, calls };
 }
 
 function operatorFile(declarations: unknown[]) {
@@ -89,14 +89,18 @@ test("reported block, exact pair: a stored photo is refused locally with no requ
   assert.equal(s.resolution!.source, "none");
   assert.equal(s.resolution!.backend, "chatgpt-token-sharing");
   assert.equal(s.resolution!.model, MODEL);
-  // The remedy names the exact pair and the verification step; it never says the pair is supported.
-  assert.match(s.resolution!.remedy!, /^verify gpt-6\.2-sol on ChatGPT token sharing with tools\/photo-route-smoke on a non-production install/);
-  assert.match(s.resolution!.remedy!, /\{"backend": "chatgpt-token-sharing", "model": "gpt-6\.2-sol", "image": "supported"\}/);
-  assert.match(s.resolution!.remedy!, /no operator file is in use yet/);
-  // /status stays prose-free: the remedy is only in orbit_config_view's full resolution.
+  // The next step names the exact pair and how to settle it; it never says the pair is supported. (The automatic check is off in this
+  // file, so the step is to turn it on or to declare the model; test/capability-probe.test.ts covers the check itself.)
+  assert.equal(s.resolution!.nextStep, s.resolution!.remedy);
+  assert.match(s.resolution!.remedy!, /^To use photos: turn ORBIT's automatic check back on/);
+  assert.match(s.resolution!.remedy!, /\{"backend": "chatgpt-token-sharing", "model": "gpt-6\.2-sol", "image": "supported", "evidence": "<what you checked>"/);
+  assert.match(s.resolution!.remedy!, /an operator file \(set ORBIT_MODEL_CAPABILITIES/);
+  assert.match(s.resolution!.remedy!, /tools\/photo-route-smoke/);
+  // /status carries the next step in ORBIT's own words (nextStep), never evidence prose or the remedy field.
   const st = (await r.api("/status")).data.photos;
   assert.equal(st.configuredModel, MODEL);
   assert.equal(st.remedy, undefined);
+  assert.match(st.nextStep, /^To use photos: /);
 });
 
 test("after an operator verifies and declares the exact pair, the stored photo goes to gpt-6.2-sol as a Responses input_image", async () => {

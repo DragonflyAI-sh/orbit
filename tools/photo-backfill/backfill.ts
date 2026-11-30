@@ -17,7 +17,7 @@ import { assistantStore } from "../../src/assistant-store.ts";
 import { attachmentStore } from "../../src/attachments.ts";
 import { chatgptModel, tokenFile } from "../../src/chatgpt.ts";
 import { embeddingBudget, embeddingsConfig, openaiEmbedder } from "../../src/embeddings.ts";
-import { selectModel } from "../../src/model.ts";
+import { probeEnv, selectModel } from "../../src/model.ts";
 import { BACKFILL_LIMIT_DEFAULT, checkpoint, lock, runBackfill } from "../../src/photo-backfill.ts";
 import { importLedger } from "../../src/photo-import-ledger.ts";
 import { observationStore } from "../../src/photo-observations.ts";
@@ -82,8 +82,9 @@ try {
     message: (c, m) => (c === "assistant:assistant" ? assistant.messageState(m) : /^chat:/.test(c) ? threads.messageState(c.slice(5), m) : "gone"),
     discussion: (c, m) => (c === "assistant:assistant" ? assistant.photoDiscussion(m) : /^chat:/.test(c) ? threads.photoDiscussion(c.slice(5), m) : undefined),
   };
-  const model = selectModel(env, (name) => (chatgpt.current = chatgptModel(name, tokenFile(state), { capabilities: { operatorFile: env.ORBIT_MODEL_CAPABILITIES || undefined } })));
-  // Upkeep the service also does before replies (login renewal, capability metadata); never with a photo.
+  const model = selectModel(env, (name) => (chatgpt.current = chatgptModel(name, tokenFile(state), { capabilities: { operatorFile: env.ORBIT_MODEL_CAPABILITIES || undefined, ...probeEnv({ ...env, STATE_DIRECTORY: state }) } })));
+  // Upkeep the service also does before replies (login renewal, capability metadata, the automatic photo check with synthetic images
+  // and the service's stored result); never with a stored photo.
   await model.maintain?.();
   let index: Parameters<typeof runBackfill>[0]["index"];
   const wantIndex = flag("--index") || flag("--index-only");

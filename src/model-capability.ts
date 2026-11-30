@@ -1,5 +1,6 @@
 import { readFileSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import type { CapabilityProbe, ProbeState } from "./capability-probe.ts";
 import { redact } from "./ops/protocol.ts";
 
 // Photo-input capability of the configured model, resolved per backend (docs/photos.md, "Model capability"). One resolver per model
@@ -10,15 +11,17 @@ import { redact } from "./ops/protocol.ts";
 //      capability field. A listed model with no capability field is existence only, never image support.
 //   2. operator: a declaration in the trusted operator file (ORBIT_MODEL_CAPABILITIES, an absolute path written by hand on the host). It may
 //      restrict anything, and may fill a gap the provider leaves, but never overrides an explicit provider "unsupported".
-//   3. bundled: ORBIT's registry below, exact ids only, each with its evidence. No name patterns.
-//   4. none: unknown. Photos are refused locally rather than sent to a model that might ignore them.
+//   3. probe: ORBIT's own automatic check of the exact route, model and account (src/capability-probe.ts), run in the background when
+//      neither of the above answers. Synthetic test images only; a result is kept per setup and a restart does not repeat it.
+//   4. bundled: ORBIT's registry below, exact ids only, each with its evidence. No name patterns. Used until the probe has a result.
+//   5. none: unknown. Photos are refused locally rather than sent to a model that might ignore them, and the refusal says what to do.
 // Conflicts are always reported in the resolution. An explicit "unsupported" from the provider or the operator always wins over a
 // "supported" from anywhere else. Nothing in a message, a photo or a tool result can change any of this.
 
 export type Backend = "chatgpt-token-sharing" | "openai-api";
 export const BACKENDS: readonly Backend[] = ["chatgpt-token-sharing", "openai-api"];
 export type ImageCapability = "supported" | "unsupported" | "unknown";
-export type CapabilitySource = "provider" | "operator" | "bundled" | "none";
+export type CapabilitySource = "provider" | "operator" | "probe" | "bundled" | "none";
 
 const BACKEND_NAME: Record<Backend, string> = { "chatgpt-token-sharing": "ChatGPT token sharing", "openai-api": "the OpenAI API" };
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
@@ -247,10 +250,15 @@ export type Resolution = {
   provider: ProviderState;
   operator: { state: OperatorState["state"]; detail: string };
   bundled?: Bundled;
+  // ORBIT's automatic check of this setup (absent when the adapter has none).
+  probe?: ProbeState;
   conflicts: string[];
   // Set when photos are refused locally: why, in the owner's words.
   blocking?: string;
-  // Set when the answer is unknown: what the operator can do about it (verify the exact pair, then declare it). Never applied by ORBIT.
+  // Set when photos are blocked: what the owner can do next, in plain words (wait for the automatic check, sign in, fix the model, or
+  // declare the model in the operator file). Never applied by ORBIT.
+  nextStep?: string;
+  // The same text, kept under its earlier name for callers that read it (orbit_config_view).
   remedy?: string;
 };
 
@@ -268,6 +276,7 @@ export type ResolverOptions = {
   // A stale explicit "unsupported" keeps blocking until this long after it expired; then it is dropped.
   maxStaleMs?: number;
   log?: (line: Record<string, unknown>) => void;
+  probe?: CapabilityProbe;
 };
 
 export const CAPABILITY_TTL_MS = 6 * 60 * 60 * 1000;
@@ -323,9 +332,14 @@ export function capabilityResolver(o: ResolverOptions): CapabilityResolver {
     const provCap = provider.state === "ok" ? provider.capability : undefined;
     const staleUnsupported = provider.state === "stale" && provider.capability === "unsupported" && now() - Date.parse(provider.expiresAt) < maxStale;
 
+    // The automatic check is for setups nothing stronger answers: no explicit provider answer and no operator declaration.
+    const probeNeeded = !provCap && !staleUnsupported && !declared;
+    const probeResult = probeNeeded ? o.probe?.result() : undefined;
+    const probed = probeResult && probeResult.outcome !== "inconclusive" ? (probeResult as typeof probeResult & { outcome: "supported" | "unsupported" }) : undefined;
+
     let capability: ImageCapability = "unknown";
     let source: CapabilitySource = "none";
-    let evidence = "no provider capability metadata, no operator declaration and no entry in ORBIT's bundled registry for this backend and model";
+    let evidence = "no provider capability metadata, no operator declaration, no result from ORBIT's automatic check and no entry in ORBIT's bundled registry for this backend and model";
     let freshness = "not applicable";
     if (provCap) {
       capability = provCap;
@@ -353,6 +367,12 @@ export function capabilityResolver(o: ResolverOptions): CapabilityResolver {
       evidence = declared.evidence;
       freshness = `declared ${declared.declaredAt}`;
       if (bundled && bundled.capability !== declared.image) conflicts.push(`ORBIT's bundled registry says ${bundled.capability}, the operator declares ${declared.image}`);
+    } else if (probed) {
+      capability = probed.outcome;
+      source = "probe";
+      evidence = `ORBIT's automatic check: ${probed.detail}`;
+      freshness = `checked ${probed.probedAt} for this model, route and account`;
+      if (bundled && bundled.capability !== probed.outcome) conflicts.push(`ORBIT's bundled registry says ${bundled.capability}, ORBIT's automatic check found ${probed.outcome}`);
     } else if (bundled) {
       capability = bundled.capability;
       source = "bundled";
@@ -363,10 +383,13 @@ export function capabilityResolver(o: ResolverOptions): CapabilityResolver {
 
     const name = `${o.model}${alias ? ` (alias of ${model})` : ""}`;
     const where = BACKEND_NAME[o.backend];
+    const probe = o.probe?.state(probeNeeded);
     let blocking: string | undefined;
     let remedy: string | undefined;
     if (capability === "unsupported") {
       blocking = `ORBIT blocked the photos locally, before any request: the configured model ${name} on ${where} does not take image input (source: ${source}; ${evidence})`;
+      remedy = nextStepFor({ backend: o.backend, model, capability, source, probe, op });
+      blocking += `. ${remedy}`;
     } else if (capability === "unknown") {
       const prov =
         provider.state === "not-available"
@@ -376,8 +399,10 @@ export function capabilityResolver(o: ResolverOptions): CapabilityResolver {
             : provider.state === "ok" || provider.state === "stale"
               ? "the provider's metadata has no capability field"
               : `provider metadata ${provider.state}`;
-      blocking = `ORBIT blocked the photos locally, before any request: it does not know that the configured model ${name} takes image input on ${where} (${prov}, no operator declaration, not in ORBIT's bundled registry)`;
-      remedy = remedyFor(o.backend, model, op);
+      const auto = !probe || probe.state === "off" ? "" : ", ORBIT's automatic check has no result yet";
+      blocking = `ORBIT blocked the photos locally, before any request: it does not know that the configured model ${name} takes image input on ${where} (${prov}, no operator declaration${auto}, not in ORBIT's bundled registry)`;
+      remedy = nextStepFor({ backend: o.backend, model, capability, source, probe, op });
+      blocking += `. ${remedy}`;
     }
     return {
       check: "capability-resolver/1",
@@ -392,13 +417,23 @@ export function capabilityResolver(o: ResolverOptions): CapabilityResolver {
       provider,
       operator: { state: op.state, detail: op.detail },
       ...(bundled ? { bundled } : {}),
+      ...(probe ? { probe } : {}),
       conflicts,
       ...(blocking ? { blocking } : {}),
-      ...(remedy ? { remedy } : {}),
+      ...(remedy ? { nextStep: remedy, remedy } : {}),
     };
   };
 
+  // The automatic check runs after provider metadata, and only when nothing stronger answers.
+  const probeNeeded = () => {
+    const r = resolve();
+    return r.source !== "provider" && r.source !== "operator";
+  };
   const refresh = async (): Promise<void> => {
+    await refreshProvider();
+    if (o.probe) await o.probe.run(probeNeeded());
+  };
+  const refreshProvider = async (): Promise<void> => {
     if (!o.discover) return;
     const { model } = canonical(operator());
     const key = keyOf(model);
@@ -450,14 +485,41 @@ export function capabilityResolver(o: ResolverOptions): CapabilityResolver {
   };
 }
 
-// What an operator can do about an unknown pair. Public model support is not route support: the exact backend and id must be checked
-// with a synthetic photo on a non-production install before anything is declared. ORBIT itself never declares or reroutes.
+// What the owner can do when photos are blocked, in plain words, for every state of ORBIT's automatic check. ORBIT never applies it.
+export function nextStepFor(x: { backend: Backend; model: string; capability: ImageCapability; source: CapabilitySource; probe?: ProbeState; op: Pick<OperatorState, "state"> }): string {
+  const where = BACKEND_NAME[x.backend];
+  const file =
+    x.op.state === "invalid"
+      ? "the operator file (ORBIT_MODEL_CAPABILITIES), which is currently rejected: fix it first, see /status"
+      : x.op.state === "none"
+        ? "an operator file (set ORBIT_MODEL_CAPABILITIES in the instance's env file to an absolute path, then restart)"
+        : "the operator file (ORBIT_MODEL_CAPABILITIES)";
+  const declare = (image: "supported" | "unsupported") =>
+    `add {"backend": "${x.backend}", "model": "${x.model}", "image": "${image}", "evidence": "<what you checked>", "declaredAt": "<today>"} to "declarations" in ${file}`;
+  const byHand = `. To check it by hand first, run tools/photo-route-smoke (docs/photos.md, "Verifying a route")`;
+  const switchModel = "set ORBIT_MODEL in the instance's env file to a model that takes images and restart (ORBIT checks the new model automatically)";
+  if (x.capability === "unsupported") {
+    if (x.source === "operator") return `To use photos: remove the "unsupported" declaration for ${x.model} from the operator file, or ${switchModel}`;
+    if (x.source === "probe") return `${x.model} refused image input on ${where} in ORBIT's automatic check. To use photos: ${switchModel}. If you have verified that it does take images, ${declare("supported")}`;
+    return `To use photos: ${switchModel}`;
+  }
+  const p = x.probe;
+  if (!p || p.state === "off") {
+    const on = p ? `turn ORBIT's automatic check back on (remove ORBIT_CAPABILITY_PROBE=off from the instance's env file and restart), or ` : "";
+    return `To use photos: ${on}if you know ${x.model} takes images on ${where}, ${declare("supported")}${byHand}`;
+  }
+  if (p.state === "waiting") return `Next step: sign in to ChatGPT from the web page; ORBIT then checks ${x.model} automatically (synthetic test images only) within a minute`;
+  if (p.state === "due" || p.state === "running") return `ORBIT is checking ${x.model} on ${where} automatically right now with synthetic test images (none of yours). Send the photo again in a minute`;
+  if (p.state === "retrying" && p.reason === "unreachable") return `ORBIT's automatic check could not reach the model (${p.detail.replace(/^the check could not reach the model: /, "")}); it tries again at ${p.retryAt}. Check the model on /status (sign-in, usage limit, model name ORBIT_MODEL=${x.model}): once the model answers, the check finishes on its own`;
+  if (p.state === "retrying") return `${x.model} answered ORBIT's automatic check but ${p.detail.replace(/^the model (answered but )?/, "")}; ORBIT tries again at ${p.retryAt}. To settle it now: ${switchModel}, or, if you know ${x.model} takes images on ${where}, ${declare("supported")}${byHand}`;
+  return `To use photos: if you know ${x.model} takes images on ${where}, ${declare("supported")}${byHand}`;
+}
+// Kept for callers that ask without a probe state.
 export function remedyFor(backend: Backend, model: string, op: Pick<OperatorState, "state">): string {
-  const file = op.state === "none" ? "no operator file is in use yet (set ORBIT_MODEL_CAPABILITIES to an absolute path)" : op.state === "invalid" ? "the operator file is currently rejected, fix it first" : "add it to the operator file";
-  return `verify ${model} on ${BACKEND_NAME[backend]} with tools/photo-route-smoke on a non-production install (docs/photos.md, "Verifying a route"); only if it passes, declare {"backend": "${backend}", "model": "${model}", "image": "supported"} with that evidence (${file})`;
+  return nextStepFor({ backend, model, capability: "unknown", source: "none", op });
 }
 
 // The status-safe summary (no evidence text, which may be operator prose): for /status.
 export function resolutionSummary(r: Resolution) {
-  return { check: r.check, backend: r.backend, configuredModel: r.configuredModel, model: r.model, capability: r.capability, source: r.source, freshness: r.freshness, provider: r.provider.state, operator: r.operator.state, conflicts: r.conflicts.length, blocking: r.blocking ? "blocked locally" : undefined };
+  return { check: r.check, backend: r.backend, configuredModel: r.configuredModel, model: r.model, capability: r.capability, source: r.source, freshness: r.freshness, provider: r.provider.state, operator: r.operator.state, ...(r.probe ? { probe: r.probe.state, ...(r.probe.state === "retrying" ? { probeRetryAt: r.probe.retryAt } : {}), ...(r.probe.state === "done" ? { probeAt: r.probe.probedAt } : {}) } : {}), conflicts: r.conflicts.length, blocking: r.blocking ? "blocked locally" : undefined, ...(r.nextStep ? { nextStep: r.nextStep } : {}) };
 }

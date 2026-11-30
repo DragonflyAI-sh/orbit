@@ -1,7 +1,8 @@
 import { createHash, createPublicKey, randomBytes, verify } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { instructions, parseOutput, resolverOptions, responsesInput, responsesTools, supportFrom, WEB_SEARCH_TOOL } from "./model.ts";
+import { instructions, parseOutput, probeMessage, resolverOptions, responsesInput, responsesTools, supportFrom, WEB_SEARCH_TOOL } from "./model.ts";
+import type { ProbeSend } from "./capability-probe.ts";
 import type { CapabilityOptions, Item, Message, ModelPort, ReplyOptions, Step, ToolDef } from "./model.ts";
 import { capabilityResolver } from "./model-capability.ts";
 import { deadline, RequestCancelled, RequestTimeout } from "./model-deadline.ts";
@@ -419,7 +420,15 @@ export function chatgptModel(model: string, file: TokenFile, options: ChatGPTOpt
   const bounds: Bounds = { ...CHATGPT_BOUNDS, ...options.bounds };
   const webSearch: { on: boolean; off?: string } = { on: options.webSearch !== false };
   const saved = file.read();
-  const capability = capabilityResolver({ backend: "chatgpt-token-sharing", model, noDiscovery: CHATGPT_NO_METADATA, ...resolverOptions(options.capabilities) });
+  // The automatic photo check (src/capability-probe.ts): one plain request through the same login and request path, never recorded as the
+  // model's last answer or failure, and refused like any call while a usage limit is in force. The account is the login's subject.
+  const probeSend: ProbeSend = async (prompt, jpeg, signal) => {
+    const body = JSON.stringify({ model, instructions: instructions([], undefined), input: responsesInput([probeMessage(prompt, jpeg)]), stream: true, store: false });
+    const text = textFromStream(await request(body, signal));
+    if (!text) throw new Error("response had no text");
+    return text;
+  };
+  const capability = capabilityResolver({ backend: "chatgpt-token-sharing", model, noDiscovery: CHATGPT_NO_METADATA, ...resolverOptions(options.capabilities, { backend: "chatgpt-token-sharing", model, send: probeSend, account: () => file.read()?.subject }) });
   let login: Login = saved ? { state: "signed-in", email: saved.email, since: new Date(now()).toISOString() } : { state: "signed-out" };
   let pending: { state: string; nonce: string; verifier: string; deadline: number } | undefined;
   let lastOk: string | undefined;
@@ -517,7 +526,12 @@ export function chatgptModel(model: string, file: TokenFile, options: ChatGPTOpt
 
   // Called from the periodic tick. Renews shortly before expiry with no model call, never more than one at a time,
   // and only when due: not inside the back-off, and not for a login that must be signed in again.
+  // Login upkeep, then the capability check (provider metadata has none here; the automatic probe runs when due). Never throws.
   const maintain = async (): Promise<void> => {
+    await maintainLogin();
+    if (!stopped) await capability.refresh();
+  };
+  const maintainLogin = async (): Promise<void> => {
     const t = file.read();
     if (stopped) return;
     // Verify the saved login first. Skipped while a renewal is failing or in flight, and for a login that is
@@ -797,7 +811,11 @@ export function chatgptModel(model: string, file: TokenFile, options: ChatGPTOpt
       return readiness();
     },
 
-    images: () => supportFrom(capability.resolve()),
+    // Asking is also first use: it starts the background check when one is due (never during this call, never with this photo).
+    images: () => {
+      void capability.refresh();
+      return supportFrom(capability.resolve());
+    },
 
     async step(input: Item[], limits: string[], notes: string | undefined, tools: ToolDef[], opts?: ReplyOptions): Promise<Step> {
       const bodyFor = (search: boolean) =>
