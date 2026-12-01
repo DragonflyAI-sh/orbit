@@ -443,7 +443,7 @@ export function threadService(d: {
       const wsEntry = opId ? d.workspace?.ledger.list().find((e) => e.opId === opId) : undefined;
       // A Gmail label change that wrote (or may have written) anything counts as produced; only its counts are recorded.
       const labels = b.labels && typeof b.labels === "object" ? Object.fromEntries(Object.entries(b.labels as Record<string, unknown>).filter(([, n]) => typeof n === "number")) as Record<string, number> : undefined;
-      const wrote = labels ? (labels.changed ?? 0) + (labels.unverified ?? 0) + (labels.unknown ?? 0) > 0 : false;
+      const wrote = labels ? (labels.changed ?? 0) + (labels.unverified ?? 0) + (labels.unknown ?? 0) + (labels.created ?? 0) > 0 : false;
       const produced = Boolean(jobId || steerN || commit || wrote || (opId && !wsEntry && entry?.state !== "not_dispatched") || (wsEntry && wsEntry.state !== "failed"));
       const state: CardState = result.code < 300 || produced ? "confirmed" : "refused";
       threads.recordOutcome(proposalId, { ...(jobId ? { jobId } : {}), ...(opId ? { opId } : {}), ...(commit ? { commit } : {}), ...(steerN ? { steerN } : {}), ...(labels ? { labels } : {}), httpStatus: result.code, ...(error ? { error: error.slice(0, 300) } : {}) }, state);

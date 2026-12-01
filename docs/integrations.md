@@ -108,13 +108,17 @@ Each integration shows:
   `email_propose_send` (same arguments) is offered only while sending is switched on; it makes a card and never sends by itself
   (`docs/email-sending.md`).
 - **Gmail labels** (docs/email-labels.md): `email_labels` (read-only: the owner's own labels and a message's current labels) and
-  `email_label_propose` (add or remove 1-3 of the owner's own labels on 1-25 named messages). A proposal only: the owner confirms
-  the exact batch on the web page, bound to the connected account, and every change is read back from Gmail. Never system
-  labels, never creates labels or filters, never archives, deletes or changes read state.
+  `email_label_propose` (add or remove 1-3 of the owner's own labels on 1-25 named messages, optionally creating up to 3 new
+  labels in the instance's own namespace first: `ORBIT/<name>` on ORBIT, `Nova/<name>` on Nova). A proposal only: the owner
+  confirms the exact batch on the web page, bound to the connected account, and every change is read back from Gmail. Never
+  system labels, never labels outside the namespace, never filters, never archives, deletes or changes read state.
 - **Mark as read** (`docs/email-mark-read.md`): `email_mark_read {ids}` only proposes; the mailbox owner confirms the exact messages
   on a card, and then only Gmail's read flag is added to them and read back. Never automatic, never mark unread, never thread-wide.
 - **Tests.**
   - `test/email-labels.test.ts`: labels, proposals, confirmation, account binding, isolation and failures against a fake Gmail.
+  - `test/email-label-create.test.ts`: creating labels in the instance's namespace: ORBIT and Nova, missing or invalid
+    configuration, first use, reuse and races, exact preview, cancellation and expiry, account binding, partial failure and
+    retry, backward compatibility, the server route and the web card.
   - `test/email-mark-read.test.ts`: mark as read: exact ids, confirmation, account and instance binding, failures, and labels
     and mark-as-read side by side, against a fake Gmail (`test/helpers/fake-imap-flags.ts`).
   - `test/email-send.test.ts`: confirmed sending: opt-in, account binding, exact-payload confirmation, single use, refusals and

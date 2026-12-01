@@ -14,6 +14,8 @@ export type FakeImap = {
   // does not know; the client must never cause that).
   stores: string[];
   created: string[];
+  // Labels made by an explicit CREATE (the only way the label tools may make one), in order, as Gmail ids.
+  creates: string[];
   // The owner's labels (mutable: a test deletes one between proposal and confirmation).
   labels: string[];
   close(): Promise<void>;
@@ -28,6 +30,12 @@ export type FakeLabelOptions = {
   storeRefuse?: number[];
   storeIgnore?: number[];
   storeDrop?: number[];
+  // A CREATE of this label answers NO / answers OK without making it / drops the connection / loses a race: something else makes the
+  // label at the same moment, so it exists and the CREATE answers NO [ALREADYEXISTS].
+  createRefuse?: string[];
+  createIgnore?: string[];
+  createDrop?: string[];
+  createRace?: string[];
 };
 
 // `match` decides which messages a Gmail search returns (the real thing is Gmail's own search).
@@ -35,6 +43,7 @@ export async function fakeImap(o: { user: string; pass: string; messages: FakeMe
   const labels = [...(o.labels ?? [])];
   const stores: string[] = [];
   const created: string[] = [];
+  const creates: string[] = [];
   const capabilities = o.capabilities ?? "IMAP4rev1 X-GM-EXT-1";
   const logins: { user: string; pass: string }[] = [];
   const commands: string[] = [];
@@ -91,6 +100,16 @@ export async function fakeImap(o: { user: string; pass: string; messages: FakeMe
           for (const l of labels) send(`* LIST (\\HasNoChildren) "/" "${l}"\r\n`);
         }
         return ok();
+      }
+      if (cmd === "CREATE") {
+        const name = (first.match(/^\S+ CREATE "((?:[^"\\]|\\.)*)"$/i)?.[1] ?? "").replace(/\\(.)/g, "$1");
+        if (!name) return send(`${tag} BAD bad mailbox name\r\n`);
+        if (o.createDrop?.includes(name)) return void sock.destroy();
+        if (o.createRace?.includes(name) && !labels.includes(name)) labels.push(name);
+        if (labels.some((l) => l.toLowerCase() === name.toLowerCase())) return send(`${tag} NO [ALREADYEXISTS] Duplicate folder name ${name} (Failure)\r\n`);
+        if (o.createRefuse?.includes(name)) return send(`${tag} NO [CANNOT] Could not create the label (Failure)\r\n`);
+        if (!o.createIgnore?.includes(name)) (creates.push(name), labels.push(name));
+        return ok("CREATE completed");
       }
       if (cmd === "CAPABILITY") {
         send(`* CAPABILITY ${capabilities}\r\n`);
@@ -205,6 +224,7 @@ export async function fakeImap(o: { user: string; pass: string; messages: FakeMe
     appended,
     stores,
     created,
+    creates,
     labels,
     close: () =>
       new Promise<void>((r) => {

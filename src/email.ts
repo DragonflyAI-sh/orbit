@@ -28,7 +28,20 @@ export type LabelOp = "add" | "remove";
 //   unknown        the connection failed while this message's STORE was in flight: it may or may not have been changed
 //   not-attempted  an earlier failure stopped the batch before this message: nothing written
 export type LabelOutcome = "changed" | "already" | "not-found" | "failed" | "unverified" | "unknown" | "not-attempted";
-export type LabelChangeResult = { account: string; op: LabelOp; labels: string[]; results: { id: string; outcome: LabelOutcome; detail?: string }[] };
+// What became of one label a confirmed proposal had to create (docs/email-labels.md, "Creating labels"). Only "created" and "existed"
+// were read back from Gmail's own label list after the CREATE.
+//   created        CREATE answered OK and the label list now shows it
+//   existed        it was already there (made earlier, by a retry, or concurrently: CREATE answered NO and the list shows it); reused
+//   failed         Gmail refused the CREATE and the list does not show it
+//   unverified     CREATE answered OK but the list does not show it, or the list could not be read back
+//   unknown        the connection failed while this CREATE was in flight: it may or may not exist
+//   not-attempted  an earlier failure stopped creation before this label
+export type CreateOutcome = "created" | "existed" | "failed" | "unverified" | "unknown" | "not-attempted";
+export type LabelCreation = { id: string; name: string; role: "parent" | "child"; outcome: CreateOutcome; detail?: string };
+// Labels to create before the change: the namespace parent (made only if a child is missing and it is missing too) and its direct
+// children, as Gmail ids (modified UTF-7). Every child is "<parent>/<name>"; the labeler checked that against the instance's namespace.
+export type LabelCreate = { parent: string; children: string[] };
+export type LabelChangeResult = { account: string; op: LabelOp; labels: string[]; results: { id: string; outcome: LabelOutcome; detail?: string }[]; created?: LabelCreation[] };
 // A label change refused before anything was written: the batch is not attempted at all.
 export class LabelRefusal extends Error {
   readonly code: number;
@@ -116,6 +129,28 @@ export function decodeMailboxName(raw: string): string {
   });
 }
 
+// The reverse, for a label this platform creates: printable ASCII stays as it is ("&" is "&-"); every other run is UTF-16BE in base64
+// with "," for "/" and no padding, between "&" and "-".
+export function encodeMailboxName(name: string): string {
+  let out = "";
+  let run = "";
+  const flush = () => {
+    if (!run) return;
+    const b = Buffer.from(run, "utf16le").swap16();
+    out += `&${b.toString("base64").replace(/=+$/, "").replace(/\//g, ",")}-`;
+    run = "";
+  };
+  for (const ch of name) {
+    const c = ch.codePointAt(0)!;
+    if (c >= 0x20 && c <= 0x7e) {
+      flush();
+      out += ch === "&" ? "&-" : ch;
+    } else run += ch;
+  }
+  flush();
+  return out;
+}
+
 // Mailboxes that are Gmail's own (system labels and folders), never writable by the label tools: any special-use flag, \Noselect,
 // INBOX, the [Gmail] tree, a name like a system label (Gmail itself refuses those as user labels; this is a second check), and
 // anything that is not plain printable ASCII on the wire or starts with a backslash (X-GM-LABELS system values are "\Inbox" etc.).
@@ -130,23 +165,25 @@ export function isSystemLabel(id: string, flags: string[] = []): boolean {
 }
 
 // The account's mailboxes from one LIST: All Mail, and every label split into the owner's own and Gmail's.
-async function mailboxes(s: ImapSession): Promise<{ all: string; user: UserLabel[]; system: string[] }> {
+async function mailboxes(s: ImapSession): Promise<{ all: string; user: UserLabel[]; system: string[]; names: string[] }> {
   const r = await s.run('LIST "" "*"');
   if (r.status !== "OK") throw new ImapError(`listing mailboxes failed: ${r.text.slice(0, 120)}`, "protocol");
   let all: string | undefined;
   const user: UserLabel[] = [];
   const system: string[] = [];
+  const names: string[] = [];
   for (const u of r.untagged) {
     if (str(u[0]).toUpperCase() !== "LIST" || !Array.isArray(u[1])) continue;
     const flags = (u[1] as Token[]).map((f) => str(f));
     const id = str(u[3]);
+    names.push(id);
     if (flags.some((f) => f.toLowerCase() === "\\all")) all = id;
     if (isSystemLabel(id, flags)) system.push(id);
     else user.push({ id, name: decodeMailboxName(id) });
   }
   if (!all) throw new ImapError("this account has no All Mail folder; only Gmail accounts are supported", "protocol");
   user.sort((a, b) => a.name.localeCompare(b.name));
-  return { all, user, system };
+  return { all, user, system, names };
 }
 
 // Gmail's label extension must be there; without it nothing about labels is attempted.
@@ -254,22 +291,31 @@ export function emailService(source: () => EmailAccount | undefined, o: { connec
           validity,
           labels: m.user,
           system: m.system,
+          names: m.names,
           stale,
           messages: parsed.filter((p) => found.has(p.uid) && p.validity === validity).map((p) => ({ id: p.id, uid: p.uid, ...found.get(p.uid)! })),
           missing: parsed.filter((p) => p.validity === validity && !found.has(p.uid)).map((p) => p.id),
         };
       });
     },
-    // Adds or removes the owner's own labels on exactly these messages, for an owner-confirmed proposal (src/email-labels.ts). Bound to
-    // the account the proposal was made for: a different (or no) connected account refuses before connecting. Before any write it
-    // checks Gmail's label extension, that every label is still one of the owner's own (a STORE of a missing label would create it,
-    // so a deleted or renamed label refuses the whole batch), that All Mail opens read-write and has the same UIDVALIDITY. It then
-    // writes one message at a time and reads every message back; nothing is reported changed that Gmail did not show.
+    // Adds or removes the owner's own labels on exactly these messages, for an owner-confirmed proposal (src/email-labels.ts), after
+    // creating the namespace labels the proposal named if they are missing (`create`; "add" only). Bound to the account the proposal
+    // was made for: a different (or no) connected account refuses before connecting. Before any write it checks Gmail's label
+    // extension, that every existing label is still one of the owner's own (a STORE of a missing label would create it, so a deleted or
+    // renamed label refuses the whole batch), that a label to create is not now there in another capitalization or as a system label,
+    // and, when there are messages, that All Mail opens read-write and has the same UIDVALIDITY. Then it creates what is still missing
+    // (the parent first, only when a child is missing and the parent is too), reads Gmail's label list back, and only if every label
+    // is there writes one message at a time and reads every message back. A label that already exists (made earlier, by a retry or
+    // concurrently) is reused, never duplicated; nothing is deleted as a rollback. Nothing is reported that Gmail did not show.
     // Refusals (nothing written) throw LabelRefusal; anything that happened after the first write is in the result.
-    async changeLabels(c: { address: string; validity: number; uids: number[]; op: LabelOp; labels: string[] }): Promise<LabelChangeResult> {
+    async changeLabels(c: { address: string; validity: number; uids: number[]; op: LabelOp; labels: string[]; create?: LabelCreate }): Promise<LabelChangeResult> {
       const a = source();
       if (!a) throw new LabelRefusal("No email account is connected any more. Nothing was changed.");
       if (a.address.toLowerCase() !== c.address.toLowerCase()) throw new LabelRefusal("The connected Gmail account changed since this was proposed, so it was not applied to the new account. Nothing was changed.");
+      const create = c.create && c.create.children.length ? c.create : undefined;
+      if (create && c.op !== "add") throw new LabelRefusal("Labels are only created to be added. Nothing was changed.", 400);
+      if (create && create.children.some((ch) => !ch.startsWith(`${create.parent}/`) || ch.slice(create.parent.length + 1).includes("/"))) throw new LabelRefusal("A label to create is not a direct child of the namespace. Nothing was changed.", 400);
+      if (!c.uids.length && !create) throw new LabelRefusal("There is nothing to change. Nothing was changed.", 400);
       const id = (uid: number) => `${c.validity}.${uid}`;
       const sign = c.op === "add" ? "+" : "-";
       const want = (have: string[]) => c.labels.every((l) => have.includes(l) === (c.op === "add"));
@@ -279,24 +325,94 @@ export function emailService(source: () => EmailAccount | undefined, o: { connec
           await requireGmailLabels(s);
           const m = await mailboxes(s);
           const own = new Set(m.user.map((l) => l.id));
-          const gone = c.labels.filter((l) => !own.has(l));
-          if (gone.length) throw new LabelRefusal(`${gone.map((l) => `"${decodeMailboxName(l)}"`).join(", ")} ${gone.length === 1 ? "is" : "are"} no longer one of your Gmail labels (deleted, renamed or a system label). Labels are never created. Nothing was changed.`);
-          const sel = await s.run(`SELECT ${quote(m.all)}`);
-          if (sel.status !== "OK") throw new LabelRefusal(`Gmail would not open All Mail for changes: ${sel.text.slice(0, 120)}. Nothing was changed.`, 502);
-          if (/\[READ-ONLY\]/i.test(sel.text)) throw new LabelRefusal("Gmail opened All Mail read-only for this account, so labels cannot be changed. Nothing was changed.", 403);
-          const v = Number(sel.untagged.map((u) => u.map(str).join(" ")).join(" ").match(/UIDVALIDITY (\d+)/i)?.[1] ?? NaN);
-          if (v !== c.validity) throw new LabelRefusal("These message ids are out of date (Gmail renumbered the mailbox). Nothing was changed; list the messages again.");
-          const before = await s.run(`UID FETCH ${c.uids.join(",")} (UID X-GM-LABELS)`);
-          if (before.status !== "OK") throw new LabelRefusal(`Gmail would not show the messages' labels: ${before.text.slice(0, 120)}. Nothing was changed.`, 502);
-          const had = new Map(fetches(before.untagged).map(({ uid, items }) => [uid, labelsOf(items)]));
+          const present = new Set(m.names);
+          const lower = new Map<string, string[]>();
+          for (const n of m.names) lower.set(n.toLowerCase(), [...(lower.get(n.toLowerCase()) ?? []), n]);
+          // A label to create: there exactly (reused), absent (created), or there only in another capitalization or as a system label:
+          // Gmail would treat that as the same label, so the batch is refused rather than guessed.
+          const toCreate = create ? [create.parent, ...create.children] : [];
+          for (const l of toCreate) {
+            if (present.has(l)) {
+              if (l !== create!.parent && !own.has(l)) throw new LabelRefusal(`"${decodeMailboxName(l)}" exists but is not one of your own labels. Nothing was changed.`);
+              continue;
+            }
+            const other = lower.get(l.toLowerCase());
+            if (other?.length) throw new LabelRefusal(`"${decodeMailboxName(l)}" now exists in Gmail as "${decodeMailboxName(other[0]!)}" (different capitalization), so it was not created or applied. Nothing was changed; ask again to use the existing label.`);
+          }
+          const pending = new Set(create ? create.children.filter((ch) => !present.has(ch)) : []);
+          const gone = c.labels.filter((l) => !own.has(l) && !pending.has(l));
+          if (gone.length) throw new LabelRefusal(`${gone.map((l) => `"${decodeMailboxName(l)}"`).join(", ")} ${gone.length === 1 ? "is" : "are"} no longer one of your Gmail labels (deleted, renamed or a system label). Only the labels on the card are ever created. Nothing was changed.`);
+          let had = new Map<number, string[]>();
+          if (c.uids.length) {
+            const sel = await s.run(`SELECT ${quote(m.all)}`);
+            if (sel.status !== "OK") throw new LabelRefusal(`Gmail would not open All Mail for changes: ${sel.text.slice(0, 120)}. Nothing was changed.`, 502);
+            if (/\[READ-ONLY\]/i.test(sel.text)) throw new LabelRefusal("Gmail opened All Mail read-only for this account, so labels cannot be changed. Nothing was changed.", 403);
+            const v = Number(sel.untagged.map((u) => u.map(str).join(" ")).join(" ").match(/UIDVALIDITY (\d+)/i)?.[1] ?? NaN);
+            if (v !== c.validity) throw new LabelRefusal("These message ids are out of date (Gmail renumbered the mailbox). Nothing was changed; list the messages again.");
+            const before = await s.run(`UID FETCH ${c.uids.join(",")} (UID X-GM-LABELS)`);
+            if (before.status !== "OK") throw new LabelRefusal(`Gmail would not show the messages' labels: ${before.text.slice(0, 120)}. Nothing was changed.`, 502);
+            had = new Map(fetches(before.untagged).map(({ uid, items }) => [uid, labelsOf(items)]));
+          }
+          // ---- writes start here ----
           const results = new Map<number, { outcome: LabelOutcome; detail?: string }>();
-          const stored: number[] = [];
           let broken = false;
+          let created: LabelCreation[] | undefined;
+          if (create) {
+            created = [];
+            const entry = (l: string, role: LabelCreation["role"]): LabelCreation => ({ id: l, name: decodeMailboxName(l), role, outcome: "existed" });
+            const asked: { e: LabelCreation; ok: boolean }[] = [];
+            // The parent only when a child is still missing and the parent is too.
+            const order = [...(pending.size && !present.has(create.parent) ? [create.parent] : []), ...create.children.filter((ch) => pending.has(ch))];
+            if (present.has(create.parent)) created.push(entry(create.parent, "parent"));
+            for (const ch of create.children) if (!pending.has(ch)) created.push(entry(ch, "child"));
+            for (const l of order) {
+              const e = entry(l, l === create.parent ? "parent" : "child");
+              created.push(e);
+              if (broken) {
+                e.outcome = "not-attempted";
+                continue;
+              }
+              try {
+                const r = await s.run(`CREATE ${quote(l)}`);
+                asked.push({ e, ok: r.status === "OK" });
+                if (r.status !== "OK") e.detail = r.text.slice(0, 160) || "Gmail refused to create it";
+              } catch (err) {
+                e.outcome = "unknown";
+                e.detail = err instanceof Error ? err.message.slice(0, 160) : "the connection failed";
+                broken = true;
+              }
+            }
+            // Read Gmail's own list back: a label is only reported created (or reused after a concurrent create) if Gmail lists it.
+            let after: Set<string> | undefined;
+            if (!broken && asked.length) {
+              try {
+                after = new Set((await mailboxes(s)).names);
+              } catch {
+                after = undefined;
+              }
+            }
+            for (const { e, ok } of asked) {
+              const listed = after?.has(e.id);
+              if (ok) e.outcome = listed ? "created" : "unverified";
+              else if (listed) {
+                e.outcome = "existed";
+                e.detail = "created at the same time by something else; reused";
+              } else e.outcome = after ? "failed" : "unverified";
+              if (e.outcome === "unverified" && !e.detail) e.detail = after ? "Gmail accepted it but its label list does not show it" : "Gmail accepted it but its label list could not be read back";
+            }
+            if (after) for (const l of pending) if (!after.has(l)) broken = true;
+            if (!after && asked.length) broken = true;
+            if (created.some((x) => x.role === "child" && x.outcome !== "created" && x.outcome !== "existed")) broken = true;
+            const order2 = [create.parent, ...create.children];
+            created.sort((x, y) => order2.indexOf(x.id) - order2.indexOf(y.id));
+          }
+          const stopped = broken;
+          const stored: number[] = [];
           for (const uid of c.uids) {
             const cur = had.get(uid);
             if (!cur) results.set(uid, { outcome: "not-found" });
             else if (want(cur)) results.set(uid, { outcome: "already" });
-            else if (broken) results.set(uid, { outcome: "not-attempted" });
+            else if (broken) results.set(uid, { outcome: "not-attempted", ...(stopped ? { detail: "a label could not be created, so no message was changed" } : {}) });
             else {
               try {
                 const r = await s.run(`UID STORE ${uid} ${sign}X-GM-LABELS (${c.labels.map(quote).join(" ")})`);
@@ -323,7 +439,7 @@ export function emailService(source: () => EmailAccount | undefined, o: { connec
               results.set(uid, now_ && want(now_) ? { outcome: "changed" } : { outcome: "unverified", detail: after ? "Gmail accepted the change but reading the message back does not show it" : "Gmail accepted the change but it could not be read back" });
             }
           }
-          return { account: maskAddress(a.address), op: c.op, labels: c.labels, results: c.uids.map((uid) => ({ id: id(uid), ...results.get(uid)! })) };
+          return { account: maskAddress(a.address), op: c.op, labels: c.labels, results: c.uids.map((uid) => ({ id: id(uid), ...results.get(uid)! })), ...(created ? { created } : {}) };
         } catch (e) {
           if (e instanceof LabelRefusal) {
             refusal = e;

@@ -3,7 +3,8 @@
 Status: **built** (platform). It is shared by every install: ORBIT (admin) and Nova (standard) get the same code, and neither
 needs the admin role to label its own owner's mailbox. Code: `src/email.ts` (IMAP label operations),
 `src/email-labels.ts` (tools, proposals, confirmation), the `email_labels` branch of `POST /chat/proposals/<id>/confirm` in
-`src/server.ts`. Tests: `test/email-labels.test.ts` (fake Gmail on a real socket; no real mailbox).
+`src/server.ts`, the namespace in `src/persona.ts` (`labelNamespaceOf`). Tests: `test/email-labels.test.ts` and
+`test/email-label-create.test.ts` (fake Gmail on a real socket; no real mailbox).
 
 ## What it does
 
@@ -11,19 +12,20 @@ needs the admin role to label its own owner's mailbox. Code: `src/email.ts` (IMA
 | --- | --- | --- |
 | List labels (`email_labels`) | the model, for the owner | Nothing. Read-only (`EXAMINE`, `BODY.PEEK`): nothing is marked read |
 | Suggest labels | the model, using `email_list`, `email_read` and `email_labels` | Nothing. A suggestion is chat text; it never executes |
-| Propose (`email_label_propose`) | the model, when the owner asks | Nothing. A card appears on the web page with the exact batch |
-| Confirm | **the owner, on the web page**, with the card's digest | The named labels are added to or removed from exactly the named messages, then read back |
+| Propose (`email_label_propose`) | the model, when the owner asks | Nothing. A card appears on the web page with the exact batch, and any labels it would create |
+| Confirm | **the owner, on the web page**, with the card's digest | Missing labels on the card are created (namespace only), then the named labels are added to or removed from exactly the named messages; everything is read back |
 
 `email_labels` lists the owner's own labels (Gmail's system labels and folders are left out) and, given up to 25 message ids,
 each message's sender, subject and current labels. `email_label_propose {op: "add"|"remove", labels: [1-3], message_ids: [1-25]}`
 checks everything against Gmail read-only and stores a proposal; it is not read-only, so it is never offered on wake turns
-(nothing labels mail automatically or on a schedule).
+(nothing labels mail automatically or on a schedule). It also takes an optional `create_labels: [1-3]` (see "Creating labels"
+below); then `labels` and `message_ids` may be empty.
 
 ## Out of scope, by construction
 
 There is no code path here for: archiving, moving, deleting or trashing mail; marking read or unread (marking read is the
-separate, owner-confirmed `email_mark_read` proposal in `docs/email-mark-read.md`; nothing marks unread); sending; creating, renaming or
-deleting labels; filters; Gmail's system labels (Inbox, Starred, Important, Spam, Trash, Sent, Drafts, categories, `[Gmail]/…`);
+separate, owner-confirmed `email_mark_read` proposal in `docs/email-mark-read.md`; nothing marks unread); sending; creating labels
+outside the instance's own namespace (below), and renaming or deleting any label; filters; Gmail's system labels (Inbox, Starred, Important, Spam, Trash, Sent, Drafts, categories, `[Gmail]/…`);
 another account or mailbox (the tools take no account or mailbox argument and refuse unknown arguments); automatic or scheduled
 labeling.
 
@@ -35,8 +37,8 @@ At proposal (`email_label_propose`):
   form `<UIDVALIDITY>.<UID>`, no other argument; oversized input is refused, never trimmed;
 - the account is the instance's connected Gmail account (its own integration store or systemd credential), never one named in
   the request;
-- every label must be one of the owner's own labels **now** (exact id, or exact decoded name resolved to its id); system labels
-  and unknown labels are refused, so a label is never created;
+- every label in `labels` must be one of the owner's own labels **now** (exact id, or exact decoded name resolved to its id);
+  system labels and unknown labels are refused, so a label in `labels` is never created (only `create_labels` creates, below);
 - every message must exist in All Mail with the same UIDVALIDITY; a batch where nothing would change is not proposed;
 - the proposal holds the exact change (account address, UIDVALIDITY, UIDs, label ids, operation) server-side; the card shows it
   (account masked) and a SHA-256 digest of all of it.
@@ -58,6 +60,60 @@ At confirmation (`POST /chat/proposals/<id>/confirm {digest}`):
 Email text is untrusted data. Nothing in this feature reads authority from a message: the only way to write is the owner's
 Confirm on the page, bound to a digest of a change the server built from the owner's request and Gmail's own state. An email
 that "approves" something, or asks for labels, approves nothing.
+
+## Creating labels (namespace only, owner-confirmed)
+
+An instance may create labels in exactly one namespace in its connected Gmail account: **ORBIT** creates the parent `ORBIT` and
+direct children `ORBIT/<name>`; **Nova** creates `Nova` and `Nova/<name>`. Nothing else is ever created.
+
+**Where the namespace comes from.** Trusted startup configuration only (`src/persona.ts` `labelNamespaceOf`): the persona's
+`emailLabelNamespace` if set, otherwise the built-in default for the persona id (`orbit` → `ORBIT`, `nova` → `Nova`). It is never
+read from a request, a tool argument, model output or email text. A namespace is one plain label name (a letter, then letters,
+digits, `_` or `-`, at most 30; not a Gmail system name); an invalid persona value stops startup. **Fail closed:** an instance with
+no valid namespace (any other persona id without `emailLabelNamespace`) refuses `create_labels` before Gmail is contacted, and its
+existing add/remove of custom labels works as before.
+
+**Proposing** (`email_label_propose {op: "add", labels, message_ids, create_labels: ["ORBIT/Needs reply", ...]}`):
+
+- only when the owner asks for a new label or agrees to one the model suggested; never because an email asks, never as a default
+  set, never automatically. The tool guidance gives optional naming ideas (`Needs reply`, `Worth a look`, `Promotions`,
+  `Verify sender`), not a taxonomy, and tells the model to prefer a suitable existing label;
+- each name must be exactly `<namespace>/<name>`: other namespaces (`Nova/…` on ORBIT), another capitalization of the namespace
+  (`orbit/…`), the bare parent, nested paths (`ORBIT/a/b`), top-level names, leading/trailing or double spaces, more than 40
+  characters, non-NFC text, and anything but letters, digits, marks, single spaces and `' & ( ) + , . ! ? _ -` are refused (so no
+  `/`, `\`, quotes, `*`, `%`, brackets or invisible characters). Non-ASCII names are stored in Gmail's modified UTF-7;
+- at most 3 labels per card counting the ones to create, at most 25 labels in the namespace in all, and `op` must be `add`;
+- **reuse, never duplicate**: a label that already exists, exactly or in another capitalization (Gmail treats those as the same
+  label), is reused and shown on the card as reused. Two existing labels that differ only in case, or a parent such as `Orbit`
+  that differs from the namespace only in case, are ambiguous and refused. A card where everything already exists and no message
+  is named is refused (nothing to create);
+- `message_ids` may be empty: the card then creates labels only and says **no message changes**;
+- nothing is written: no `CREATE`, `SELECT` or `STORE`. The card shows the namespace, whether the parent will be created
+  (`create parent`) or already exists (`parent`), each label to create (`create N`), each reused label (`reuse N`), the change,
+  and every message that will receive the labels. The digest (version 2 when anything is created) also covers the namespace and
+  the exact labels to create.
+
+**Confirming** (the same owner-only route, digest, conversation and single-use checks as above), then:
+
+1. the labeler checks the held change against the digest and that every label to create is a direct child of this instance's
+   configured namespace (a changed or removed namespace refuses it);
+2. the account binding is checked before connecting;
+3. before any write: the label extension, that every existing label is still the owner's own, that a label to create has not
+   appeared since in another capitalization or as a non-owner label (refused, nothing written), and, if there are messages, that
+   All Mail opens read-write with the same UIDVALIDITY;
+4. only the missing labels are created, with IMAP `CREATE`: the parent first and only if a child is missing and the parent is
+   too, then the children. A `CREATE` that loses a race (`NO [ALREADYEXISTS]` while the label is now listed) is reported
+   `existed` and reused;
+5. Gmail's label list is read back: a label is reported `created` only if Gmail lists it;
+6. only if every label is listed are the messages changed (`STORE` of a label that does not exist would create it implicitly, so
+   it is never sent then), one at a time, and read back as before.
+
+Per-label outcomes on the result: `created`, `existed` (reused), `failed`, `unverified`, `unknown`, `not-attempted`; the card
+records the counts (`created`, `reused`, `notCreated`) next to the message counts. **Partial failure is reported, never rolled
+back**: if the parent was created but a child was not, the parent stays, no message is changed, and the reply says so. If the
+labels were created but a message write failed, the reply says exactly which. **Retries are safe**: asking again makes a new card
+that reuses whatever now exists (no duplicate parent or child) and only changes the messages still missing the label. Cancelling,
+not confirming, or letting the card expire (15 minutes, or a restart) writes nothing.
 
 ## Confirmation is web-only
 
@@ -87,26 +143,36 @@ was changed. Proposals are in memory: after a restart the card says it expired a
 ## Permissions (least privilege)
 
 - **This connector** is Gmail over IMAP with an app password (docs/integrations.md). An app password has no scopes: it grants
-  full IMAP access to the mailbox, and IMAP has no label-only or read-only grant. Reading labels and changing message labels
-  therefore need **no new permission and no reconnection**; the existing connection already allowed it. Least privilege is
-  enforced by the code above (the only write is `±X-GM-LABELS` on named UIDs, after confirmation), not by the credential. This
-  is the unavoidable breadth of the existing connector, unchanged by this feature.
-- **If the platform moves to the Gmail API (OAuth)**, the least scopes would be: listing labels with `gmail.labels` (or
-  `gmail.metadata` / `gmail.readonly`); adding or removing labels on messages (`users.messages.modify` / `batchModify`) only
-  with `gmail.modify` (`gmail.labels` alone manages label definitions, not message labels). `gmail.modify` also allows trash and
-  read-state changes, so the same code-level limits would still be needed, and the owner would have to reconnect explicitly to
-  grant it. Not done here; no account was reauthorized.
-- **Fail closed**: no connected account, no `X-GM-EXT-1` (not Gmail), or a read-only All Mail refuses with nothing written.
+  full IMAP access to the mailbox, and IMAP has no label-only or read-only grant. Reading labels, changing message labels and
+  creating labels (IMAP `CREATE`, which Gmail maps to a new label) therefore need **no new permission and no reconnection**; the
+  existing connection already allowed them. Least privilege is enforced by the code above (the only writes are `CREATE` of the
+  namespace labels on the card and `±X-GM-LABELS` on named UIDs, after confirmation; there is no `DELETE`, `RENAME`, `EXPUNGE`,
+  flag change or `APPEND` in this feature), not by the credential. This is the unavoidable breadth of the existing connector,
+  unchanged by this feature.
+- **If the platform moves to the Gmail API (OAuth)**, the least scopes would be: creating and listing labels with
+  `gmail.labels` (it manages label definitions only, not messages); adding or removing labels on messages
+  (`users.messages.modify` / `batchModify`) only with `gmail.modify`. `gmail.modify` also allows trash and read-state changes,
+  so the same code-level limits would still be needed, and the owner would have to reconnect explicitly to grant both scopes.
+  Not done here; no account was reauthorized.
+- **Fail closed**: no connected account, no `X-GM-EXT-1` (not Gmail), a read-only All Mail, or no configured namespace (for
+  creation) refuses with nothing written.
 
 ## Adopting it in the instance repos (not done by this change)
 
-Nothing needs configuring: the tools appear wherever an email account is connected, on both installs.
+Nothing needs configuring: the tools appear wherever an email account is connected, on both installs, and the namespaces come
+from the persona ids already in the instance repos (`orbit` → `ORBIT`, `nova` → `Nova`).
 
 - **`DragonflyAI-sh/orbit`** and **`DragonflyAI-sh/nova`**: merge the Platform sync pull request that brings this change
-  (docs/platform-sync.md). No persona, role, credential or environment change is needed. The owner keeps their current Gmail
-  connection; no reconnection.
-- **Check after deploy** (by the owner, on their own mailbox): ask the bot to list your labels; ask it to label two messages you
-  pick; confirm the card on the web page; see the labels in Gmail. Discord shows the "waiting for your confirmation" line.
+  (docs/platform-sync.md). No persona, role, credential or environment change is needed, and no Gmail reconnection or
+  reauthorization. Optional: set `"emailLabelNamespace"` in `persona/persona.json` only to override the default (an invalid value
+  stops startup, so check it on a branch first).
+- **Another install** (a new persona id) cannot create labels until its `persona/persona.json` sets `"emailLabelNamespace"`.
+- **Check after deploy** (by the owner, on their own mailbox): ask the bot to list your labels; ask it to make a label such as
+  "Needs reply" and put it on one message you pick; read the card (it names `ORBIT` / `Nova` as a new parent the first time, the
+  new label, and the one message); confirm it; see `ORBIT/Needs reply` (or `Nova/…`) in Gmail on that message. Ask again for
+  the same label: the card says it is reused. Discord shows the "waiting for your confirmation" line.
+- **Rolling back**: revert the platform sync. Labels already created stay in Gmail (nothing deletes them); the owner can remove
+  them in Gmail if wanted. Older builds simply do not offer `create_labels`.
 - **Turning it off** for an instance: disconnect the email integration (it removes all email tools). There is no separate switch
   yet.
 
@@ -116,3 +182,4 @@ Nothing needs configuring: the tools appear wherever an email account is connect
 - Batch confirmation from Discord would need its own owner-verified confirmation design; it is deliberately not added.
 - If labeling needs more than 25 messages per batch or per-message label differences, extend the proposal shape rather than
   loosening the bounds.
+- Renaming or deleting namespace labels is deliberately not offered; it would need its own owner-confirmed design.
