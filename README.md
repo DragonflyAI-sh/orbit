@@ -14,7 +14,7 @@ An instance is a repo that holds this platform's tree at a pinned commit plus it
 | Nova | `DragonflyAI-sh/nova` | 8792 |
 
 - `persona/` is loaded at startup by `src/persona.ts` (`PERSONA_DIR` overrides the path):
-  - `persona.json`: id (credential prefix), name, expansion, owner, ownerPronouns, protectedTag, homeArea, time zone, default port, theme colors, Discord channel and owner, vault repository (`vault.remote`, written with the `<id>.github-vault` credential)
+  - `persona.json`: id (credential prefix), role (`admin` for ORBIT, `standard` otherwise; missing means `standard`, see `docs/instance-roles.md`), name, expansion, owner, ownerPronouns, protectedTag, homeArea, time zone, default port, theme colors, Discord channel and owner, vault repository (`vault.remote`, written with the `<id>.github-vault` credential)
   - `personality.md`: the model's identity and voice
   - `avatar.png`
   - `theme.css`: CSS custom properties over the base palette
@@ -41,6 +41,8 @@ It gives the instance its own `/opt/<name>`, `<name>.env`, `<name>.service` (own
 ChatGPT sign-in), and a `<name>-deploy.timer` that deploys the newest green commit like ORBIT's. Bind address and owner
 default to ORBIT's. ORBIT's root ops helpers, job ingress node, vault and credentials are ORBIT-only and are not set up
 for other instances. `deploy/install.sh` remains ORBIT's full installer.
+
+**Admin and standard installs.** ORBIT is the admin install (`"role": "admin"` in its persona). Nova and other specializations are standard installs: Claude jobs (launch, steer, approve), server operations, workspace tools, PR inspection and the config view are refused there for everyone, at tool registration, at dispatch and on every route, while the ordinary owner tools keep working. ORBIT's privileged actions still need the owner's confirmation. ORBIT's persona must set the role before it syncs this platform version. See `docs/instance-roles.md`.
 
 **Discord.** Each instance can use its own bot in its own channel as a second front door to its Assistant conversation. The bot answers the owner only, and confirmations stay on the web page. See `docs/discord.md`.
 

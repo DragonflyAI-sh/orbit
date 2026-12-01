@@ -59,7 +59,9 @@ Each integration shows:
   instructions, as with vault excerpts.
 - Client data stays on the server (`<state>/clients/`). It is never written to the vault repo or GitHub.
 - Sending email, SMS, social posts and calendar changes are Phase 3. Each will need an explicit "allow sending" switch here,
-  plus per-action confirmation, as the brand plan's levels 2 and 3 describe.
+  plus per-action confirmation, as the brand plan's levels 2 and 3 describe. **Email is built** (`docs/email-sending.md`): one
+  plain-text email at a time, behind the operator's `ORBIT_EMAIL_SEND=on`, the owner's "Sending" switch on the Email card, and the
+  owner's Confirm on each message's card. Off by default.
 
 ## As built (steps 1-3)
 
@@ -100,10 +102,23 @@ Each integration shows:
 - **Email.** `src/imap.ts` (a small IMAP client over TLS to imap.gmail.com:993), `src/mime.ts` (reading and composing messages),
   `src/email.ts` (the service). Reads with EXAMINE and BODY.PEEK, so nothing is marked read; searches with Gmail's own syntax
   (X-GM-RAW) in All Mail. Drafts are appended to Gmail's Drafts with In-Reply-To and References when replying. It never sends
-  and never deletes. Port `email`, `mock` when not connected.
+  (confirmed sending is a separate, opt-in service: `docs/email-sending.md`) and never deletes. Port `email`, `mock` when not connected.
 - **Email tools.** `email_list {query?, limit?}` and `email_read {id}` (read-only), and `email_draft {body, to?, cc?, subject?,
   reply_to_id?}`, which saves a draft for the owner to review and send (not offered on wake turns). Message text is marked untrusted.
+  `email_propose_send` (same arguments) is offered only while sending is switched on; it makes a card and never sends by itself
+  (`docs/email-sending.md`).
+- **Gmail labels** (docs/email-labels.md): `email_labels` (read-only: the owner's own labels and a message's current labels) and
+  `email_label_propose` (add or remove 1-3 of the owner's own labels on 1-25 named messages). A proposal only: the owner confirms
+  the exact batch on the web page, bound to the connected account, and every change is read back from Gmail. Never system
+  labels, never creates labels or filters, never archives, deletes or changes read state.
+- **Mark as read** (`docs/email-mark-read.md`): `email_mark_read {ids}` only proposes; the mailbox owner confirms the exact messages
+  on a card, and then only Gmail's read flag is added to them and read back. Never automatic, never mark unread, never thread-wide.
 - **Tests.**
+  - `test/email-labels.test.ts`: labels, proposals, confirmation, account binding, isolation and failures against a fake Gmail.
+  - `test/email-mark-read.test.ts`: mark as read: exact ids, confirmation, account and instance binding, failures, and labels
+    and mark-as-read side by side, against a fake Gmail (`test/helpers/fake-imap-flags.ts`).
+  - `test/email-send.test.ts`: confirmed sending: opt-in, account binding, exact-payload confirmation, single use, refusals and
+    sanitized ledger diagnostics, against a fake SMTP server (`test/helpers/fake-smtp.ts`); no live mail.
   - `test/calendar.test.ts`: parser, address rules, reader, tools and several calendars.
   - `test/email.test.ts`: IMAP, MIME and the service against a fake Gmail (`test/helpers/fake-imap.ts`).
   - `test/integrations.test.ts`: store and routes; no route returns a secret.

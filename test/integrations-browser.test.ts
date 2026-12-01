@@ -126,7 +126,7 @@ test("owner: the email deep link; Test signs in and saves nothing; Connect saves
   assert.match(await page.textContent(".result"), /Inbox: 1 message, 1 unread\./);
   await page.getByRole("button", { name: "Connect", exact: true }).click();
   await page.waitForSelector(".result:has-text('Connected as')");
-  assert.match(await page.textContent(".result"), /It never sends/);
+  assert.match(await page.textContent(".result"), /It does not send unless you switch sending on and confirm each email/);
   assert.equal(await page.inputValue("#mailpass"), "");
   await page.locator("section#email .pill", { hasText: /^Connected$/ }).waitFor({ timeout: 5000 });
   assert.ok(!(await page.content()).includes(APP_PASSWORD), "the page never shows the app password again");

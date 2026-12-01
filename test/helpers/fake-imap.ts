@@ -10,11 +10,32 @@ export type FakeImap = {
   logins: { user: string; pass: string }[];
   commands: string[];
   appended: { mailbox: string; flags: string; raw: string }[];
+  // Label changes (UID STORE ±X-GM-LABELS) as received, and any label a STORE would have created (a real Gmail creates a label it
+  // does not know; the client must never cause that).
+  stores: string[];
+  created: string[];
+  // The owner's labels (mutable: a test deletes one between proposal and confirmation).
+  labels: string[];
   close(): Promise<void>;
 };
 
+// Label behaviour for the label tests (docs/email-labels.md). Defaults: Gmail's label extension, a read-write All Mail, every STORE works.
+export type FakeLabelOptions = {
+  labels?: string[];
+  capabilities?: string;
+  selectReadOnly?: boolean;
+  // A STORE for this uid answers NO / answers OK without changing anything / drops the connection.
+  storeRefuse?: number[];
+  storeIgnore?: number[];
+  storeDrop?: number[];
+};
+
 // `match` decides which messages a Gmail search returns (the real thing is Gmail's own search).
-export async function fakeImap(o: { user: string; pass: string; messages: FakeMessage[]; validity?: number; match?: (q: string, m: FakeMessage) => boolean; hangOn?: string }): Promise<FakeImap> {
+export async function fakeImap(o: { user: string; pass: string; messages: FakeMessage[]; validity?: number; match?: (q: string, m: FakeMessage) => boolean; hangOn?: string } & FakeLabelOptions): Promise<FakeImap> {
+  const labels = [...(o.labels ?? [])];
+  const stores: string[] = [];
+  const created: string[] = [];
+  const capabilities = o.capabilities ?? "IMAP4rev1 X-GM-EXT-1";
   const logins: { user: string; pass: string }[] = [];
   const commands: string[] = [];
   const appended: { mailbox: string; flags: string; raw: string }[] = [];
@@ -30,7 +51,7 @@ export async function fakeImap(o: { user: string; pass: string; messages: FakeMe
     let authed = false;
     let selected = false;
     const send = (s: string | Buffer) => sock.write(s);
-    sock.write("* OK [CAPABILITY IMAP4rev1 X-GM-EXT-1] Fake Gmail ready\r\n");
+    sock.write(`* OK [CAPABILITY ${capabilities}] Fake Gmail ready\r\n`);
     const handle = (whole: (string | Buffer)[]) => {
       const first = whole[0] as string;
       const lits = whole.filter((p): p is Buffer => Buffer.isBuffer(p));
@@ -61,7 +82,45 @@ export async function fakeImap(o: { user: string; pass: string; messages: FakeMe
         send('* LIST (\\HasNoChildren) "/" "INBOX"\r\n');
         send('* LIST (\\All \\HasNoChildren) "/" "[Gmail]/All Mail"\r\n');
         send('* LIST (\\Drafts \\HasNoChildren) "/" "[Gmail]/Drafts"\r\n');
+        if (o.labels) {
+          send('* LIST (\\HasChildren \\Noselect) "/" "[Gmail]"\r\n');
+          send('* LIST (\\Flagged \\HasNoChildren) "/" "[Gmail]/Starred"\r\n');
+          send('* LIST (\\Important \\HasNoChildren) "/" "[Gmail]/Important"\r\n');
+          send('* LIST (\\Junk \\HasNoChildren) "/" "[Gmail]/Spam"\r\n');
+          send('* LIST (\\Trash \\HasNoChildren) "/" "[Gmail]/Trash"\r\n');
+          for (const l of labels) send(`* LIST (\\HasNoChildren) "/" "${l}"\r\n`);
+        }
         return ok();
+      }
+      if (cmd === "CAPABILITY") {
+        send(`* CAPABILITY ${capabilities}\r\n`);
+        return ok();
+      }
+      if (cmd === "SELECT") {
+        selected = true;
+        send(`* ${o.messages.length} EXISTS\r\n* OK [UIDVALIDITY ${validity}] UIDs valid\r\n`);
+        return ok(o.selectReadOnly ? "[READ-ONLY] SELECT completed" : "[READ-WRITE] SELECT completed");
+      }
+      if (cmd === "UID" && rest[0]?.toUpperCase() === "STORE") {
+        if (!selected) return send(`${tag} BAD no mailbox\r\n`);
+        stores.push(first.slice(first.indexOf(" ") + 1));
+        const uid = Number(rest[1]);
+        const sign = rest[2]?.[0];
+        const names = [...first.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((x) => x[1]!.replace(/\\(.)/g, "$1"));
+        if (o.storeDrop?.includes(uid)) return void sock.destroy();
+        if (o.storeRefuse?.includes(uid)) return send(`${tag} NO [CANNOT] Could not change labels\r\n`);
+        const m = o.messages.find((x) => x.uid === uid);
+        if (m && !o.storeIgnore?.includes(uid)) {
+          const have = new Set(m.labels ?? []);
+          for (const n of names) {
+            if (sign === "+") {
+              if (!labels.includes(n)) (created.push(n), labels.push(n));
+              have.add(n);
+            } else have.delete(n);
+          }
+          m.labels = [...have];
+        }
+        return ok("STORE completed");
       }
       if (cmd === "STATUS") {
         send(`* STATUS "INBOX" (MESSAGES ${o.messages.length} UNSEEN ${o.messages.filter((m) => !m.seen).length})\r\n`);
@@ -85,6 +144,7 @@ export async function fakeImap(o: { user: string; pass: string; messages: FakeMe
           const raw = Buffer.from(m.raw.replace(/\r?\n/g, "\r\n"), "utf8");
           const head = raw.subarray(0, raw.indexOf("\r\n\r\n") + 4);
           const items: (string | Buffer)[] = [`* ${i + 1} FETCH (UID ${m.uid} FLAGS (${m.seen ? "\\Seen" : ""})`];
+          if (want.includes("X-GM-LABELS")) items.push(` X-GM-LABELS (${(m.labels ?? []).map((l) => `"${l.replace(/[\\"]/g, (c) => `\\${c}`)}"`).join(" ")})`);
           if (want.includes("RFC822.SIZE")) items.push(` RFC822.SIZE ${raw.length}`);
           if (want.includes("HEADER.FIELDS")) {
             const fields = head.toString("latin1").split(/\r\n(?![ \t])/).filter((l) => /^(from|to|subject|date):/i.test(l)).join("\r\n") + "\r\n\r\n";
@@ -143,6 +203,9 @@ export async function fakeImap(o: { user: string; pass: string; messages: FakeMe
     logins,
     commands,
     appended,
+    stores,
+    created,
+    labels,
     close: () =>
       new Promise<void>((r) => {
         for (const s of sockets) s.destroy();

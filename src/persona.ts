@@ -1,7 +1,7 @@
 // The instance's identity: who this agent is, whose it is, how it looks and where it listens by default. The platform code
 // has no identity of its own; everything personal lives in a persona directory, loaded once at startup:
 //
-//   persona/persona.json   id, name, expansion, owner, ownerPronouns, protectedTag, zone, port, ingressPort, url, themeColor, discord, vault
+//   persona/persona.json   id, role, name, expansion, owner, ownerPronouns, protectedTag, zone, port, ingressPort, url, themeColor, discord, vault
 //   persona/personality.md the model's identity and voice (the first lines of every system prompt)
 //   persona/avatar.png     the page's logo and icon
 //   persona/theme.css      optional CSS layered over the base palette (custom properties such as --accent)
@@ -15,6 +15,9 @@ import { fileURLToPath } from "node:url";
 export type Persona = {
   // Lowercase slug naming the instance's systemd credentials (<id>.discord-bot, ...).
   id: string;
+  // What this install may do (src/policy.ts InstanceRole): "admin" (ORBIT) or "standard" (Nova and other specializations). Only the
+  // literal "admin" makes the admin install; a missing role is "standard" (fail closed), and any other value stops startup.
+  role: "admin" | "standard";
   name: string;
   expansion?: string;
   owner: string;
@@ -44,6 +47,7 @@ const HEX = /^#[0-9a-fA-F]{6}$/;
 
 export const DEFAULT_PERSONA: Omit<Persona, "dir"> = {
   id: "agent",
+  role: "standard",
   name: "Agent",
   owner: "the owner",
   protectedTag: "owner",
@@ -113,6 +117,7 @@ export function loadPersona(dir = personaDir()): Persona {
   if (vj !== undefined && (typeof vj !== "object" || vj === null || Array.isArray(vj))) fail(dir, "vault must be an object");
   const vr = (vj as Record<string, unknown> | undefined)?.remote;
   if (vr !== undefined && (typeof vr !== "string" || !/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?(\.git)?$/.test(vr))) fail(dir, "vault.remote must be https://github.com/<owner>/<repo>.git");
+  const role = (str("role", /^(admin|standard)$/) ?? DEFAULT_PERSONA.role) as Persona["role"];
   const owner = str("owner", /^[\p{L}\p{N} ._-]{1,60}$/u) ?? DEFAULT_PERSONA.owner;
   const pronouns = str("ownerPronouns", /^(she|he|they)$/) as Persona["ownerPronouns"];
   const tagGuess = owner.toLowerCase().replace(/[^a-z0-9-]/g, "");
@@ -121,6 +126,7 @@ export function loadPersona(dir = personaDir()): Persona {
     ...(pronouns ? { ownerPronouns: pronouns } : {}),
     protectedTag,
     id: str("id", /^[a-z][a-z0-9-]{0,30}$/) ?? DEFAULT_PERSONA.id,
+    role,
     ...(discord.channelId || discord.ownerUserId ? { discord } : {}),
     ...(typeof vr === "string" ? { vault: { remote: vr } } : {}),
     name: str("name", /^[\p{L}\p{N} ._-]{1,40}$/u) ?? DEFAULT_PERSONA.name,

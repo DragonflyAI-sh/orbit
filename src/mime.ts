@@ -168,11 +168,32 @@ export function checkRecipients(v: unknown): string {
 
 const encodeWord = (s: string) => (/^[\x20-\x7e]*$/.test(s) ? s : `=?UTF-8?B?${Buffer.from(s, "utf8").toString("base64")}?=`);
 
+// The References header (RFC 5322 3.6.4) for a reply: the parent's References plus its Message-ID. Only message-id tokens are kept,
+// each once (its latest position wins, so the parent stays last). A long thread keeps the first id and the most recent ones, and the
+// line is folded between ids at about 78 characters, so no header line ever nears SMTP's 998-character limit (a long thread must not
+// make a legitimate reply unsendable). Folding is only whitespace: the ids, their order and the threading are unchanged.
+export const MAX_REFERENCES = 20;
+export function referencesHeader(refs: string): string | undefined {
+  const tokens = refs.split(/\s+/).filter((r) => /^<[^<>\s]{1,998}>$/.test(r));
+  const ids: string[] = [];
+  for (let i = tokens.length - 1; i >= 0; i--) if (!ids.includes(tokens[i]!)) ids.unshift(tokens[i]!);
+  if (!ids.length) return undefined;
+  const kept = ids.length > MAX_REFERENCES ? [ids[0]!, ...ids.slice(-(MAX_REFERENCES - 1))] : ids;
+  const lines: string[] = [];
+  let cur = "References:";
+  for (const id of kept) {
+    if (cur.length + 1 + id.length > 78 && cur !== "References:") (lines.push(cur), (cur = ""));
+    cur += ` ${id}`;
+  }
+  lines.push(cur);
+  return lines.join("\r\n");
+}
+
 // A plain-text draft. `reply` threads it under a message (In-Reply-To and References).
 export function composeDraft(o: { from: string; to: string; cc?: string; subject: string; body: string; reply?: { messageId?: string; references?: string }; date?: Date }): { raw: Buffer; messageId: string } {
   const domain = o.from.split("@")[1]?.replace(/[^A-Za-z0-9.-]/g, "") || "localhost";
   const messageId = `<${randomBytes(12).toString("hex")}@${domain}>`;
-  const refs = [o.reply?.references, o.reply?.messageId].filter(Boolean).join(" ").trim();
+  const refs = referencesHeader([o.reply?.references, o.reply?.messageId].filter(Boolean).join(" "));
   const subject = o.subject.replace(/[\r\n]+/g, " ").slice(0, 300);
   const lines = [
     `From: ${o.from}`,
@@ -182,7 +203,7 @@ export function composeDraft(o: { from: string; to: string; cc?: string; subject
     `Date: ${(o.date ?? new Date()).toUTCString().replace("GMT", "+0000")}`,
     `Message-ID: ${messageId}`,
     ...(o.reply?.messageId ? [`In-Reply-To: ${o.reply.messageId}`] : []),
-    ...(refs ? [`References: ${refs.slice(0, 2000)}`] : []),
+    ...(refs ? [refs] : []),
     "MIME-Version: 1.0",
     "Content-Type: text/plain; charset=utf-8",
     "Content-Transfer-Encoding: base64",
