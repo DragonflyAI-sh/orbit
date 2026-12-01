@@ -30,7 +30,8 @@ import { PR_INSPECT_TOOL_NAMES } from "./pr-inspect.ts";
 import type { VaultEdits } from "./vault/tools.ts";
 import type { Nodes } from "./nodes.ts";
 import type { Notifier } from "./notify.ts";
-import { decide } from "./policy.ts";
+import { adminPortOfProposal, adminPortOfTool, decide as policyDecide, isAdminProposalKind } from "./policy.ts";
+import type { InstanceRole } from "./policy.ts";
 import type { Port, PortStatus, Result } from "./ports.ts";
 import type { Runner } from "./runs.ts";
 import type { AdminOps } from "./ops-admin.ts";
@@ -83,6 +84,10 @@ import { resolveCalendars, resolveEmail, saveCalendars, storedCalendars } from "
 import { checkAccount, maskAddress } from "./email.ts";
 import type { EmailService } from "./email.ts";
 import { emailTools } from "./email-tools.ts";
+import type { EmailSender } from "./email-send.ts";
+import { SendRefused } from "./email-send.ts";
+import { emailLabeler } from "./email-labels.ts";
+import type { EmailReadMarker } from "./email-read-status.ts";
 import type { AttachmentRef, Attachments } from "./attachments.ts";
 import { JPEG_MAX_BYTES, normalizeJpeg } from "./jpeg.ts";
 import type { CheckRecord, SmokeRunner } from "./smoke.ts";
@@ -231,7 +236,9 @@ export type Deps = {
   // conversation, exactly as the page's send does (same tools, policy, confirmations and storage; no photos). `describe` is the
   // channel line /status shows.
   // The Integrations page and the integrations behind it (docs/integrations.md): the owner's own secrets store and the calendar.
-  integrations?: { store: IntegrationStore; calendar: CalendarReader; email: EmailService };
+  // `send`: confirmed email sending (src/email-send.ts, docs/email-sending.md). Absent means sending is not built into this process.
+  // `markRead`: the owner-confirmed mark-as-read proposals (src/email-read-status.ts, docs/email-mark-read.md). Absent: no such tool.
+  integrations?: { store: IntegrationStore; calendar: CalendarReader; email: EmailService; send?: EmailSender; markRead?: EmailReadMarker };
   channels?: {
     onTurn?: (turn: ChannelTurn) => void;
     describe?: string;
@@ -243,6 +250,8 @@ export type Deps = {
   // Chat tool execution deadline and abort grace period (docs/tool-deadlines.md). Tests lower them; production uses the defaults.
   toolDeadlineMs?: number;
   abortGraceMs?: number;
+  // What this install may do (src/policy.ts InstanceRole). From the persona by default (trusted startup configuration); tests pass it.
+  role?: InstanceRole;
 };
 
 export function withStaleness(status: PortStatus, now: Date): PortStatus {
@@ -347,7 +356,12 @@ export function buildServer({
   now,
   toolDeadlineMs,
   abortGraceMs,
+  role = PERSONA.role,
 }: Deps): Server {
+  // Every policy decision in this server is made for this install's role: a standard install refuses the admin ports and their chat
+  // tools for everyone, at tool registration (prepare) and again at dispatch (allowAgent) and on every route (owned).
+  const decide = (port: string, action: string, isOwner: boolean) => policyDecide(port, action, isOwner, role);
+  const proposalPort = (kind: string) => adminPortOfProposal(kind) ?? "proposals";
   const byName = new Map(ports.map((p) => [p.name, p]));
   const fixed = (port: string, impl: string, detail: string): PortStatus => ({
     port,
@@ -359,7 +373,7 @@ export function buildServer({
   const statuses = (): PortStatus[] => {
     const now = new Date();
     return [
-      fixed("policy", "fail-closed", "Allows reads and chat replies; memory, vault writes, the config view, notify, schedule, runs, tools, devices and jobs for the owner only; refuses everything else."),
+      fixed("policy", "fail-closed", "Allows reads and chat replies; memory, vault writes, the config view, notify, schedule, runs, tools, devices and jobs for the owner only; refuses everything else." + (role === "admin" ? " This is the admin install: jobs, server operations, workspace tools, pull-request inspection and the config view are available to the owner, each privileged action still behind its confirmation." : " This is a standard install: jobs, job steering, server operations, workspace tools, pull-request inspection and the config view are refused for everyone.")),
       fixed("channel", "web", channels?.describe ?? "Web chat at /. Discord is not configured; CLI is not built."),
       ...[model.status(), memory.status(), notify.status(), schedule.status(), runs.status(), tools.status(), nodes.status(), ...(jobs ? [launcherStatus(jobs.status())] : []), ...ports.map((p) => p.status()), ...(integrations ? [integrations.calendar.status(), integrations.email.status()] : []), ...(photoSemantic ? [photoSemantic.status()] : []), ...(watch ? [watch.status()] : [])].map((s) => withFreshness(s, now)),
     ].map((s) => withAvailability(withCheck(s, smoke?.forPort(s.port, now))));
@@ -422,7 +436,9 @@ export function buildServer({
   // `origin`: a proposal made in a turn is bound to that turn's conversation (server context, never model text) before its card is stored.
   // Photos are loaded per conversation scope: a chat thread's turn can only read that thread's attachments, the Assistant's only its own.
   const chatScope = (threadId: string) => `chat:${threadId}`;
-  const svc = threadService({ threads, model, proposals, jobs, admin: adminOps, sys: sysOps, workspace, workspaceAdmin, recent, now, toolDeadlineMs, abortGraceMs, origin: chatSessionId, photos: (tid, aid) => attachments.read(aid, chatScope(tid)), galleries: (tid, g) => display.galleries(chatSessionId(tid), g) });
+  // Gmail labels (docs/email-labels.md): the owner's own labels, proposals for exact batches, and their confirmation. Every install.
+  const emailLabels = integrations ? emailLabeler({ mail: integrations.email, proposals, now }) : undefined;
+  const svc = threadService({ threads, model, proposals, jobs, admin: adminOps, sys: sysOps, workspace, workspaceAdmin, recent, emailSend: integrations?.send, now, toolDeadlineMs, abortGraceMs, origin: chatSessionId, photos: (tid, aid) => attachments.read(aid, chatScope(tid)), galleries: (tid, g) => display.galleries(chatSessionId(tid), g) });
 
   // The Assistant (docs/assistant.md): one server-owned rolling conversation in its own chunk store, run by the same turn code as
   // chat threads but with a bounded context and no compaction. It does not feed or read the chat threads' rolling note.
@@ -446,6 +462,7 @@ export function buildServer({
     admin: adminOps,
     sys: sysOps,
     workspace,
+    emailSend: integrations?.send,
     now,
     toolDeadlineMs,
     abortGraceMs,
@@ -497,7 +514,7 @@ export function buildServer({
   // ---- Supervised tasks (docs/adr/0003-supervised-tasks.md). A task's session is a chat thread; its turns run through their own thread
   // service over the same thread store (so the thread's single-turn lock serializes them with Rai's own messages), with the task model,
   // and without the rolling recent-context note, so no other conversation's context reaches a task turn.
-  const taskSvcFor = (m: ModelPort) => threadService({ threads, model: m, proposals, jobs, admin: adminOps, sys: sysOps, workspace, workspaceAdmin, now, toolDeadlineMs, abortGraceMs, origin: chatSessionId, photos: (tid, aid) => attachments.read(aid, chatScope(tid)), galleries: (tid, g) => display.galleries(chatSessionId(tid), g) });
+  const taskSvcFor = (m: ModelPort) => threadService({ threads, model: m, proposals, jobs, admin: adminOps, sys: sysOps, workspace, workspaceAdmin, emailSend: integrations?.send, now, toolDeadlineMs, abortGraceMs, origin: chatSessionId, photos: (tid, aid) => attachments.read(aid, chatScope(tid)), galleries: (tid, g) => display.galleries(chatSessionId(tid), g) });
   const tsvc = taskSvcFor(taskModel ?? model);
   // Task-turn routing (Repair 4): one thread service per routed port, over the same thread store (same lock, same tools and cards).
   const taskRoutes = taskRouter(taskModel ?? model, taskModels);
@@ -723,9 +740,15 @@ export function buildServer({
     notes = notes ? `${nowNote(clock())}\n\n${notes}` : nowNote(clock());
     const current = limits(isOwner);
     const offered = isOwner && model.step
-      ? [...refuseLegacyContext(withDuplicateWarning([...withLaneGuard(chatTools({ memory, toolbox: tools, ops, admin: adminOps, sys: sysOps, vault: vaultEdits, config: configView ? () => configView(statuses()) : undefined, jobs, notify, proposals, launchable }), () => researchLane().names, () => [...routines.keys()]), ...textReaderTools({ memory, jobs }), ...laneTools()], proposals, (brief) => (jobs ? findDuplicates(brief, jobs.all(), (j) => jobs.health(j)) : []))), ...(prInspect ?? []), ...(hostInventory ?? []), ...(workspace?.tools ?? []), ...(workspaceAdmin?.tools ?? []), ...(integrations ? [...calendarTools(integrations.calendar, { now: clock, zone: ZONE }), ...emailTools(integrations.email, { zone: ZONE })] : []), ...(scope === "assistant" ? sessionTools(sessions, { caller: assistantSessionId(), isOwner }) : []), ...(conversation ? [...photoTools({ attachments, sources: photoSources, caller: conversation, isOwner, now: clock, zone: ZONE }), ...observationTools({ store: photoObservations, attachments, sources: observationSources, caller: conversation, isOwner, now: clock, zone: ZONE, onChange: semantic ? (ref) => semantic.invalidate(ref) : undefined }), ...(semantic ? [photoSearchTool({ semantic, attachments, caller: conversation, isOwner, zone: ZONE })] : [])] : [])]
+      ? [...refuseLegacyContext(withDuplicateWarning([...withLaneGuard(chatTools({ memory, toolbox: tools, ops, admin: adminOps, sys: sysOps, vault: vaultEdits, config: configView ? () => configView(statuses()) : undefined, jobs, notify, proposals, launchable }), () => researchLane().names, () => [...routines.keys()]), ...textReaderTools({ memory, jobs }), ...laneTools()], proposals, (brief) => (jobs ? findDuplicates(brief, jobs.all(), (j) => jobs.health(j)) : []))), ...(prInspect ?? []), ...(hostInventory ?? []), ...(workspace?.tools ?? []), ...(workspaceAdmin?.tools ?? []), ...(integrations ? [...calendarTools(integrations.calendar, { now: clock, zone: ZONE }), ...emailTools(integrations.email, { zone: ZONE }), ...(emailLabels?.tools ?? []), ...(integrations.markRead?.tools(owner) ?? []), ...(integrations.send?.enabled() ? integrations.send.tools : [])] : []), ...(scope === "assistant" ? sessionTools(sessions, { caller: assistantSessionId(), isOwner }) : []), ...(conversation ? [...photoTools({ attachments, sources: photoSources, caller: conversation, isOwner, now: clock, zone: ZONE }), ...observationTools({ store: photoObservations, attachments, sources: observationSources, caller: conversation, isOwner, now: clock, zone: ZONE, onChange: semantic ? (ref) => semantic.invalidate(ref) : undefined }), ...(semantic ? [photoSearchTool({ semantic, attachments, caller: conversation, isOwner, zone: ZONE })] : [])] : [])]
       : [];
     if (o.taskSession) offered.splice(0, offered.length, ...taskScopedTools(offered));
+    // A standard install is never offered the admin tools (jobs, server operations, workspace, PR inspection, config view); allowAgent
+    // refuses them again if a call names one anyway.
+    if (role !== "admin" && offered.some((t) => adminPortOfTool(t.name))) {
+      offered.splice(0, offered.length, ...offered.filter((t) => !adminPortOfTool(t.name)));
+      current.push("jobs, job steering, server operations, workspace tools, pull-request inspection and the config view are not available on this install (a standard install); do not offer, propose or claim any of them");
+    }
     if (!offered.length) {
       current.push(
         !isOwner
@@ -914,13 +937,14 @@ export function buildServer({
     const calendarViews: CalendarView[] = cals.map((c) => ({ id: c.id, label: c.label, managed: c.managed, isDefault: c.isDefault, hint: maskCalendarUrl(c.url), ...(c.setAt ? { setAt: c.setAt } : {}), ...(problems.has(c.id) ? { problem: problems.get(c.id)!.detail } : {}) }));
     const mail = resolveEmail(integrations.store);
     const mailMeta = mail?.managed === "self" ? integrations.store.meta("email") : undefined;
+    const sendState = mail && integrations.send ? integrations.send.state() : undefined;
     const discord = port("discord");
     const model = port("model");
     const memory = port("memory");
     const notifyPort = port("notify");
     return [
       { id: "calendar", title: "Calendars", state: cals.length ? stateOf(port("calendar")) : "not-connected", managed: !cals.length ? "none" : cals.every((c) => c.managed === "server") ? "server" : "self", configurable: true, detail: cals.length ? port("calendar")?.detail : "Not connected yet. Paste a calendar's secret address below to let the bot read it. You can add several (work, family, …) and choose a default.", does: `read your calendars' events (titles, times, places, notes) to answer questions, plan and brief you; the default calendar is the one meant by "my calendar" when you name no other`, never: "add, change or delete events, or share a calendar's address", calendars: calendarViews },
-      { id: "email", title: "Email (Gmail)", state: mail ? stateOf(port("email")) : "not-connected", managed: mail?.managed ?? "none", configurable: mail?.managed !== "server", detail: mail ? port("email")?.detail : "Not connected yet. Enter your Gmail address and an app password below.", does: "read, search and prioritize your email, and save replies or new messages as drafts in your Gmail Drafts", never: "send email (you review and send drafts yourself), delete mail, or mark it as read", ...(mailMeta ? { setAt: mailMeta.setAt, hint: mailMeta.hint } : {}) },
+      { id: "email", title: "Email (Gmail)", state: mail ? stateOf(port("email")) : "not-connected", managed: mail?.managed ?? "none", configurable: mail?.managed !== "server", detail: mail ? port("email")?.detail : "Not connected yet. Enter your Gmail address and an app password below.", does: sendState?.enabled ? "read, search and prioritize your email, save replies or new messages as drafts, send one email at a time after you confirm the exact message on its card, and add or remove your own Gmail labels on messages you pick, only after you confirm the exact batch on this web page" : "read, search and prioritize your email, save replies or new messages as drafts in your Gmail Drafts, and add or remove your own Gmail labels on messages you pick, only after you confirm the exact batch on this web page", never: sendState?.enabled ? "send without your Confirm on the exact message, send in bulk, schedule, add Bcc or attachments, delete, archive or move mail, mark it as read unless you confirm the exact messages on this web page, touch Gmail's system labels, or create labels or filters" : "send email (you review and send drafts yourself; sending can be switched on below), delete, archive or move mail, mark it as read unless you confirm the exact messages on this web page, touch Gmail's system labels, or create labels or filters", ...(mailMeta ? { setAt: mailMeta.setAt, hint: mailMeta.hint } : {}), ...(sendState ? { sending: sendState } : {}) },
       { id: "clients", title: "Client list", state: "planned", managed: "none", configurable: false, detail: "Upload a CSV export (Pixieset Studio Manager: Contacts > Actions > Export Contacts). Kept on the server only, never in the vault or GitHub.", never: "contact clients" },
       { id: "chat-model", title: "AI model (ChatGPT)", state: stateOf(model), managed: model?.impl === "mock-echo" ? "none" : "self", configurable: false, detail: model?.detail, does: "answer you, using live web search when it is offered", link: { href: "/", text: "Sign in or out on the main page" } },
       { id: "discord", title: "Discord", state: discord ? stateOf(discord) : "not-connected", managed: discord ? "server" : "none", configurable: false, detail: discord?.detail ?? "Not set up. The bot token, channel and owner are set on the server for now.", does: "chat with you in your channel, the same conversation as the Assistant tab, and post alerts there", never: "answer anyone but you" },
@@ -1145,6 +1169,30 @@ export function buildServer({
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
       return res.end(integrationsPage);
     }
+    // Sending (docs/email-sending.md): the owner's explicit switch, web only. On: {enable: true, address} with the connected address typed
+    // again; a sign-in to Gmail's sending server must pass. Off: {enable: false}. Either way every open send card stops working.
+    if (url.pathname === "/integrations/email/sending") {
+      if (!integrations?.send) return send(res, 404, { error: "Email sending is not available in this process." });
+      if (req.method !== "POST") return send(res, 405, { error: "Use POST for this route." });
+      if (!(await owned("integrations", "change"))) return;
+      const input = await body();
+      if (!input) return;
+      if (input.enable === false) {
+        const removed = integrations.send.disable();
+        console.log(JSON.stringify({ at: clock().toISOString(), event: "email_sending_off", removed }));
+        if (removed) notify.send(`Integrations: email sending was switched OFF on ${PERSONA.name}.`);
+        return send(res, 200, { ok: true, sending: integrations.send.state() });
+      }
+      if (input.enable !== true) return send(res, 400, { error: "Send {enable: true, address} or {enable: false}." });
+      try {
+        const on = await integrations.send.enable(input.address, owner ?? "");
+        console.log(JSON.stringify({ at: clock().toISOString(), event: "email_sending_on", hint: on.address }));
+        notify.send(`Integrations: email sending was switched ON on ${PERSONA.name} for ${on.address}. Every email still needs your Confirm on its card.`);
+        return send(res, 200, { ok: true, sending: integrations.send.state() });
+      } catch (err) {
+        return send(res, err instanceof SendRefused ? err.code : 500, { error: err instanceof Error ? err.message : "Sending could not be switched on." });
+      }
+    }
     if (url.pathname === "/integrations.json" || /^\/integrations\/[a-z0-9-]{1,40}\/(test|connect|disconnect|default)$/.test(url.pathname)) {
       if (!integrations) return send(res, 404, { error: "Integrations are not available in this process." });
       if (url.pathname === "/integrations.json") {
@@ -1163,6 +1211,7 @@ export function buildServer({
       if (current?.managed === "server" && action !== "test") return send(res, 409, { error: `The ${label} is set up on the server by its administrator; it can only be changed there.` });
       if (action === "disconnect") {
         const removed = integrations.store.remove(name);
+        integrations.send?.disable();
         integrations.email.forget();
         console.log(JSON.stringify({ at: clock().toISOString(), event: "integration_disconnected", integration: name, removed }));
         if (removed) notify.send(`Integrations: the ${label} was disconnected from ${PERSONA.name}.`);
@@ -1187,7 +1236,7 @@ export function buildServer({
           integrations.store.set("email", { address: acct.address, password: acct.password }, maskAddress(acct.address));
           integrations.email.forget();
           console.log(JSON.stringify({ at: clock().toISOString(), event: "integration_connected", integration: "email", hint: maskAddress(acct.address) }));
-          notify.send(`Integrations: Gmail ${maskAddress(acct.address)} was connected to ${PERSONA.name} (read, search and drafts; never sends).`);
+          notify.send(`Integrations: Gmail ${maskAddress(acct.address)} was connected to ${PERSONA.name} (read, search and drafts; sending stays off unless you switch it on).`);
         }
         return send(res, 200, { ok: true, saved: action === "connect", address: maskAddress(acct.address), inbox: checked.inbox, unread: checked.unread });
       }
@@ -1802,9 +1851,10 @@ export function buildServer({
       return send(res, result.code, result.body);
     }
     // Open proposals from chat, so they can be confirmed or cancelled after the reply has scrolled away.
-    if ((jobs || adminOps || sysOps || workspace?.enabled || workspaceAdmin) && url.pathname === "/chat/proposals" && req.method === "GET") {
-      if (!(await owned("jobs", "proposals"))) return;
-      return send(res, 200, { proposals: proposals.list() });
+    if ((jobs || adminOps || sysOps || workspace?.enabled || workspaceAdmin || emailLabels || integrations?.markRead) && url.pathname === "/chat/proposals" && req.method === "GET") {
+      if (!(await owned("proposals", "list"))) return;
+      // A standard install lists only the proposals it may confirm (vault edits); admin ones are never made there in the first place.
+      return send(res, 200, { proposals: proposals.list().filter((p) => !isAdminProposalKind(p.kind) || decide(proposalPort(p.kind), "proposals", true).allow) });
     }
     // Server operations the owner has confirmed, with what the helper observed. Owner only; refreshes in-flight ones first.
     if (adminOps && url.pathname === "/ops/admin" && req.method === "GET") {
@@ -1819,11 +1869,14 @@ export function buildServer({
     }
     // A chat proposal does nothing until Rai confirms it here; each proposal can be confirmed or cancelled once.
     const proposalMatch = url.pathname.match(/^\/chat\/proposals\/([0-9a-f-]+)\/(confirm|cancel)$/);
-    if ((jobs || adminOps || sysOps || vaultEdits || workspace?.enabled || workspaceAdmin) && proposalMatch && req.method === "POST") {
+    if ((jobs || adminOps || sysOps || vaultEdits || workspace?.enabled || workspaceAdmin || emailLabels || integrations?.markRead || integrations?.send) && proposalMatch && req.method === "POST") {
       const confirming = proposalMatch[2] === "confirm";
-      if (!(await owned("jobs", confirming ? "confirm" : "cancel"))) return;
+      if (!(await owned("proposals", confirming ? "confirm" : "cancel"))) return;
       const gone = { error: "No open proposal with that id. It was already confirmed, cancelled or expired." };
       const open = proposals.peek(proposalMatch[1]);
+      // Approving a job launch or steer, a server operation or a workspace operation is a privileged action: it also needs that
+      // admin port (owner AND admin install). The decision comes from the stored proposal's kind, never from the request.
+      if (open && isAdminProposalKind(open.kind) && !(await owned(proposalPort(open.kind), confirming ? "confirm" : "cancel"))) return;
       if (!open) {
         // A proposal shown in a thread keeps its card: it says what became of it instead of a bare 404.
         const known = cardSvc(proposalMatch[1]).missing(proposalMatch[1]);
@@ -1878,6 +1931,67 @@ export function buildServer({
         if (!claimed(taken.id, "confirmed")) return alreadyUsed();
         audit("vault", `confirm:${taken.action}`, { allow: true, reason: `owner confirmed proposal ${taken.id} (digest ${taken.digest.slice(0, 12)})` });
         const result = await vaultEdits.confirm(taken);
+        cardSvc(taken.id).settle(taken.id, result);
+        return send(res, result.code, result.body);
+      }
+      if (open?.kind === "email_send" && confirming) {
+        // One email (docs/email-sending.md). Owner only, confirmed against the digest of the exact message shown on the card (sender, every
+        // recipient, subject, body, reply context), bound to this instance, the owner login and the connected account. The card must belong
+        // to the conversation the proposal was made in. Single use (take + card compare-and-set); the sender then checks everything again,
+        // records the attempt before any byte leaves, and reports the provider's answer as it is (never retried).
+        if (!(await owned("integrations", "send"))) return;
+        const input = await body();
+        if (!input) return;
+        if (input.digest !== open.digest) return send(res, 409, { error: "The confirmation does not match this proposal's digest. Nothing was sent." });
+        if (!integrations?.send) return send(res, 503, { error: "Email sending is not enabled." });
+        if ("conflict" in originOf(open)) return send(res, 409, { error: "This proposal's recorded conversation does not match the conversation that stores its card. Nothing was sent." });
+        const requester = await identify(req);
+        const taken = proposals.take(open.id);
+        if (!taken || taken.kind !== "email_send") return send(res, 404, gone);
+        if (!claimed(taken.id, "confirmed")) return alreadyUsed();
+        audit("integrations", "confirm:email_send", { allow: true, reason: `owner confirmed proposal ${taken.id} (digest ${taken.digest.slice(7, 19)})` });
+        const result = await integrations.send.confirm(taken, requester);
+        cardSvc(taken.id).settle(taken.id, result);
+        return send(res, result.code, result.body);
+      }
+      if (open?.kind === "email_mark_read" && confirming) {
+        // Mark exact Gmail messages as read (docs/email-mark-read.md). The mailbox owner only, through the owner-only `integrations` port
+        // (not an admin port: Nova's owner confirms for Nova's own mailbox). Bound to the digest on the card; a wrong or missing digest
+        // changes nothing and leaves it open. The card must belong to the conversation the proposal was made in. Single use (take + card
+        // compare-and-set). The marker then checks the confirming login, the instance, the connected account and the mailbox again.
+        if (!(await owned("integrations", "confirm"))) return;
+        const input = await body();
+        if (!input) return;
+        if (input.digest !== open.digest) return send(res, 409, { error: "The confirmation does not match this proposal's digest. Nothing was changed." });
+        if (!integrations?.markRead) return send(res, 503, { error: "Email is not enabled." });
+        if ("conflict" in originOf(open)) return send(res, 409, { error: "This proposal's recorded conversation does not match the conversation that stores its card. Nothing was changed." });
+        const confirmer = await identify(req);
+        const taken = proposals.take(open.id);
+        if (!taken || taken.kind !== "email_mark_read") return send(res, 404, gone);
+        if (!claimed(taken.id, "confirmed")) return alreadyUsed();
+        audit("integrations", "confirm:email_mark_read", { allow: true, reason: `owner confirmed proposal ${taken.id} (digest ${taken.digest.slice(7, 19)})` });
+        const result = await integrations.markRead.confirm(taken, confirmer);
+        cardSvc(taken.id).settle(taken.id, result);
+        return send(res, result.code, result.body);
+      }
+      if (open?.kind === "email_labels" && confirming) {
+        // A Gmail label change (docs/email-labels.md). The mailbox owner only, through the owner-only `integrations` port (not an admin
+        // port: a standard install's owner confirms changes to their own connected mailbox). Bound to the digest of the exact change on
+        // the card (account, mailbox, message UIDs, label ids, operation); a wrong or missing digest changes nothing and leaves it open.
+        // The card must belong to the conversation the proposal was made in. Single use (take + card compare-and-set). The labeler then
+        // re-checks the held change against the digest, and the email service re-checks the connected account, the labels and the
+        // mailbox before writing, and reads every message back.
+        if (!(await owned("integrations", "confirm"))) return;
+        const input = await body();
+        if (!input) return;
+        if (input.digest !== open.digest) return send(res, 409, { error: "The confirmation does not match this proposal's digest. Nothing was changed." });
+        if (!emailLabels) return send(res, 503, { error: "Email is not enabled." });
+        if ("conflict" in originOf(open)) return send(res, 409, { error: "This proposal's recorded conversation does not match the conversation that stores its card. Nothing was changed." });
+        const taken = proposals.take(open.id);
+        if (!taken || taken.kind !== "email_labels") return send(res, 404, gone);
+        if (!claimed(taken.id, "confirmed")) return alreadyUsed();
+        audit("integrations", `confirm:email_labels:${taken.action}`, { allow: true, reason: `owner confirmed proposal ${taken.id} (digest ${taken.digest.slice(0, 12)})` });
+        const result = await emailLabels.confirm(taken);
         cardSvc(taken.id).settle(taken.id, result);
         return send(res, result.code, result.body);
       }
@@ -1972,11 +2086,17 @@ export function buildServer({
       if (proposalMatch[2] === "cancel") {
         if (!claimed(proposal.id, "cancelled")) return alreadyUsed();
         if (proposal.kind === "vault_edit") vaultEdits?.cancelled(proposal.id);
+        if (proposal.kind === "email_send") integrations?.send?.cancelled(proposal.id);
+        if (proposal.kind === "email_labels") emailLabels?.cancelled(proposal.id);
+        if (proposal.kind === "email_mark_read") integrations?.markRead?.cancelled(proposal.id);
         if (proposal.kind === "workspace_op") (workspaceAdmin?.owns(proposal.action) ? workspaceAdmin.cancelled(proposal.id) : workspace?.cancelled(proposal.id));
         return send(res, 200, { cancelled: proposal.id });
       }
       if (proposal.kind === "ops_admin" || proposal.kind === "ops_sys") return send(res, 409, { error: "Not confirmed: server operations need their digest." });
       if (proposal.kind === "vault_edit") return send(res, 409, { error: "Not confirmed: a vault edit needs its digest." });
+      if (proposal.kind === "email_send") return send(res, 409, { error: "Not sent: an email needs its digest." });
+      if (proposal.kind === "email_labels") return send(res, 409, { error: "Not confirmed: a Gmail label change needs its digest." });
+      if (proposal.kind === "email_mark_read") return send(res, 409, { error: "Not confirmed: marking email as read needs its digest." });
       if (proposal.kind === "workspace_op") return send(res, 409, { error: "Not confirmed: a workspace operation needs its digest." });
       if (!jobs) return send(res, 503, { error: "Jobs are not enabled." });
       if (!claimed(proposal.id, "confirmed")) return alreadyUsed();

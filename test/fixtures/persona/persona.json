@@ -1,5 +1,6 @@
 {
   "id": "orbit",
+  "role": "admin",
   "name": "ORBIT",
   "expansion": "Operational Reasoning Bot for Intelligent Tasks",
   "owner": "Rai",

@@ -181,7 +181,7 @@ test("email routes: owner only; a 16-letter app password; Test signs in without 
   assert.equal(mail.state, "connected");
   assert.equal(mail.hint, "ow…@example.com");
   for (const r of [tested, saved, list, await x.api("/status")]) assert.doesNotMatch(JSON.stringify(r.data), new RegExp(APP_PASSWORD), "no route returns the app password");
-  assert.ok(x.notify.recent().some((n: any) => /Gmail ow…@example\.com was connected .*never sends/.test(n.text)));
+  assert.ok(x.notify.recent().some((n: any) => /Gmail ow…@example\.com was connected .*sending stays off unless you switch it on/.test(n.text)));
   assert.deepEqual((await x.api("/integrations/email/disconnect", "POST", {})).data, { ok: true, removed: true });
   assert.equal(resolveEmail(store), undefined);
   x.close();

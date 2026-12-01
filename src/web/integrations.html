@@ -186,7 +186,7 @@
       try {
         const r = await post("/integrations/email/connect", { address: addr.value, password: pass.value });
         pass.value = "";
-        show(true, `Connected as ${r.address}. ${name} can now read your email and save drafts. It never sends.`, [inbox(r)]);
+        show(true, `Connected as ${r.address}. ${name} can now read your email and save drafts. It does not send unless you switch sending on and confirm each email.`, [inbox(r)]);
         setTimeout(load, 1500);
       } catch (e) { show(false, `Not saved: ${e.message}`); busy(false); }
     };
@@ -210,6 +210,37 @@
     return nodes;
   }
 
+  // Sending (docs/email-sending.md): the owner's own switch, shown when this instance has sending built in and an account is connected.
+  // Switching on asks for the connected address again and signs in to Gmail's sending server; every email still needs Confirm on its card.
+  function sendingForm(it, card) {
+    const s = it.sending;
+    const out = el("div");
+    const show = (ok, title) => out.replaceChildren(el("div", { className: `result${ok ? "" : " bad"}`, role: ok ? "status" : "alert" }, el("strong", { textContent: title })));
+    const busy = (on) => { for (const b of card.querySelectorAll("button")) b.disabled = on; };
+    const head = el("h3", { textContent: "Sending" });
+    if (s.enabled) {
+      const off = el("button", { type: "button", className: "danger", textContent: "Switch sending off" });
+      off.onclick = async () => {
+        busy(true);
+        try { await post("/integrations/email/sending", { enable: false }); load(); } catch (e) { show(false, e.message); busy(false); }
+      };
+      return [head, el("p", { className: "does", textContent: `On for ${s.address}${s.setAt ? ` since ${ago(s.setAt)}` : ""}. ${name} can propose one email at a time; nothing is sent until you check its card and click “Confirm and send”. No bulk, scheduled or automatic sending, no Bcc, no attachments.` }), el("div", { className: "btns" }, off), out];
+    }
+    const addr = el("input", { type: "email", id: "sendaddr", name: "sendaddr", autocomplete: "off", spellcheck: false, placeholder: "the connected Gmail address" });
+    addr.setAttribute("autocapitalize", "off");
+    const on = el("button", { type: "submit", className: "primary", textContent: "Switch sending on" });
+    const form = el("form", { noValidate: true },
+      el("label", { htmlFor: "sendaddr", textContent: "Type the connected Gmail address to allow sending from it" }), addr,
+      el("div", { className: "btns" }, on));
+    form.onsubmit = async (ev) => {
+      ev.preventDefault();
+      busy(true); show(true, "Checking Gmail's sending server…");
+      try { await post("/integrations/email/sending", { enable: true, address: addr.value }); load(); }
+      catch (e) { show(false, e.message); busy(false); }
+    };
+    return [head, el("p", { className: "does", textContent: `Off. ${s.reason || ""} When on, ${name} can propose an email, and it is sent only after you confirm the exact message (sender, every recipient, subject, full text) on its card. Changing the account or app password switches it off.` }), form, out];
+  }
+
   function card(it) {
     const focus = want && want === it.id;
     const title = el("h2", {}, el("a", { href: `/integrations/${it.id}`, textContent: it.title }));
@@ -224,6 +255,7 @@
     if (meta.length) c.append(el("p", { className: "meta", textContent: meta.join(" ") }));
     if (it.id === "calendar" && it.configurable) c.append(...calendarForm(it, c));
     if (it.id === "email" && it.configurable) c.append(...emailForm(it, c));
+    if (it.id === "email" && it.sending) c.append(...sendingForm(it, c));
     if (it.link) c.append(el("p", { className: "meta" }, el("a", { href: it.link.href, textContent: it.link.text })));
     return c;
   }
