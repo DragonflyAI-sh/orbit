@@ -41,6 +41,7 @@ The card says it is an auto-fix (`autoFix` on the proposal: the job, the PR, the
 - **A chain has a limit.** When Rai confirms a fix, the launched job carries the proposal id in its work link; ORBIT then records `fixOf` on it (`of`, `prUrl`, `attempt`, `root`, `proposal`) and `fixJob` on the job it fixes. The fix job's own PR is watched like any other. If it fails too, the next attempt is proposed, until the attempt would pass `ORBIT_AUTO_FIX_MAX_RETRIES`: then ORBIT sends Rai an **urgent** notification instead (`PR <url> needs you: ... after 3 auto-fix attempt(s) ... The auto-fix limit is 3`) and records `escalated`.
 - **A card that ends without a launch** (cancelled, expired, refused, or lost in a restart: proposals are held in memory) is recorded as `lapsed` and Rai is told once. It is not proposed again; ask in chat for a fix if one is still wanted.
 - Nothing here launches, steers or changes a job Rai launched himself; it only reads the PR and makes a card.
+- **Follow-ups first.** While an admin follow-up record (`docs/follow-up-policies.md`: merge-prep or review-repair) holds a PR, the watch neither reads it nor proposes for it, so one PR never gets two fix jobs. The follow-up, in turn, never launches a repair over a pending auto-fix card or a running auto-fix job; it asks Rai instead.
 
 ## Settings (`orbit.env`)
 

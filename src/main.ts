@@ -34,6 +34,7 @@ import type { Port } from "./ports.ts";
 import { selectPrInspect } from "./pr-inspect.ts";
 import { parseRoutineRepos, pullRequestOpener, selectPulls } from "./pull-requests.ts";
 import { reviewer, selectComments } from "./review.ts";
+import { emptyFollowUps, followUpConfig, followUpStartupLog, followUps, selectFollowUpPorts } from "./follow-ups.ts";
 import { loadResearchTool, researchCompletion, researchStore, selectResearchLane } from "./research.ts";
 import { memoryReport, modelTask, runner, toolCall } from "./runs.ts";
 import { scheduler } from "./schedule.ts";
@@ -187,6 +188,14 @@ if (researchLane.state === "misconfigured") console.error(JSON.stringify({ at: n
 researchCompletion({ jobs, store: researchReports, notify, control });
 // ORBIT starts reviews itself, from a PR it just opened: not a chat tool call, so no confirmation is needed.
 const review = reviewer(jobs, jobLauncher({ jobs, control, routines, notify, publicJobUrl, commit }), selectComments(process.env), notify);
+// Event-driven follow-ups (docs/follow-up-policies.md): named admin policies, off unless ORBIT_POLICY_MERGE_PREP /
+// ORBIT_POLICY_REVIEW_REPAIR / ORBIT_POLICY_PLATFORM_SYNC are "on". They start from the structured review-completed event and verified GitHub merges, never from a
+// notification, and never touch chat proposals or their confirmations.
+const followUpSettings = followUpConfig(process.env, PERSONA.role);
+const followUpPorts = selectFollowUpPorts(process.env);
+console.log(followUpStartupLog(followUpSettings, followUpPorts.creds));
+const followUp = followUps({ jobs, launch: jobLauncher({ jobs, control, routines, notify, publicJobUrl, commit }), notify, store: jsonStore(stateDir, "follow-ups", emptyFollowUps()), config: followUpSettings, routineRepos, upstream: followUpPorts.upstream, instances: followUpPorts.instances });
+review.onCompleted(followUp.onReviewCompleted);
 const prs = pullRequestOpener(jobs, parseRoutineRepos(process.env.ORBIT_ROUTINE_REPOS), selectPulls(process.env), notify, () => new Date(), (job, url, headSha) => void review.start(job, url, headSha), selectComments(process.env));
 const reconcile = control ? gitReconciler(jobs, control) : async () => {};
 // Auto-fix proposals (docs/auto-fix.md): after a PR's review settles, a failed check or a merge conflict becomes a fix-job PROPOSAL on the
@@ -194,7 +203,9 @@ const reconcile = control ? gitReconciler(jobs, control) : async () => {};
 const autoFixSettings = autoFixConfig(process.env);
 const prHealth = selectPrHealth(process.env);
 console.log(autoFixStartupLog(autoFixSettings, Boolean(prHealth)));
-const autoFix = autoFixer({ jobs, proposals, notify, port: prHealth, config: autoFixSettings });
+// While a follow-up record owns a PR (merge-prep or review-repair in flight, or its executor checking), auto-fix defers to it: one PR never
+// gets two fix jobs.
+const autoFix = autoFixer({ jobs, proposals, notify, port: prHealth, config: autoFixSettings, deferTo: (work) => followUp.holds(work) });
 
 // The job listener binds to localhost only; Tailscale Funnel is what publishes it.
 const ingressPort = process.env.ORBIT_INGRESS_PORT ? Number(process.env.ORBIT_INGRESS_PORT) : undefined;
@@ -235,6 +246,7 @@ const tick = () => {
     .then(() => prs.retry())
     .then(() => review.retry())
     .then(() => autoFix.sweep())
+    .then(() => followUp.sweep())
     .catch((err) => console.error(JSON.stringify({ at: new Date().toISOString(), tick: String(err) })))
     .finally(watchTick);
 };

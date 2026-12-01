@@ -41,7 +41,11 @@ export type LabelCreation = { id: string; name: string; role: "parent" | "child"
 // Labels to create before the change: the namespace parent (made only if a child is missing and it is missing too) and its direct
 // children, as Gmail ids (modified UTF-7). Every child is "<parent>/<name>"; the labeler checked that against the instance's namespace.
 export type LabelCreate = { parent: string; children: string[] };
-export type LabelChangeResult = { account: string; op: LabelOp; labels: string[]; results: { id: string; outcome: LabelOutcome; detail?: string }[]; created?: LabelCreation[] };
+// `marker` (docs/email-labels.md, "Assistant attribution"): the instance's root label ("ORBIT" or "Nova", a Gmail id) added to every
+// message of an owner-confirmed, assistant-initiated "add" in the same STORE as the requested labels. Set only by the labeler from
+// trusted configuration; it is part of the confirmed digest.
+export type LabelChange = { address: string; validity: number; uids: number[]; op: LabelOp; labels: string[]; create?: LabelCreate; marker?: string };
+export type LabelChangeResult = { account: string; op: LabelOp; labels: string[]; results: { id: string; outcome: LabelOutcome; detail?: string }[]; created?: LabelCreation[]; marker?: string };
 // A label change refused before anything was written: the batch is not attempted at all.
 export class LabelRefusal extends Error {
   readonly code: number;
@@ -308,7 +312,11 @@ export function emailService(source: () => EmailAccount | undefined, o: { connec
     // is there writes one message at a time and reads every message back. A label that already exists (made earlier, by a retry or
     // concurrently) is reused, never duplicated; nothing is deleted as a rollback. Nothing is reported that Gmail did not show.
     // Refusals (nothing written) throw LabelRefusal; anything that happened after the first write is in the result.
-    async changeLabels(c: { address: string; validity: number; uids: number[]; op: LabelOp; labels: string[]; create?: LabelCreate }): Promise<LabelChangeResult> {
+    //
+    // With `marker` ("add" with messages only), the marker is stored together with the requested labels in one STORE per message, so
+    // a message counts as done only when it has all of them; it is created first (only if missing, in its exact canonical spelling)
+    // and must be one of the owner's own labels. A case-variant of it refuses the batch, as for any label to create.
+    async changeLabels(c: LabelChange): Promise<LabelChangeResult> {
       const a = source();
       if (!a) throw new LabelRefusal("No email account is connected any more. Nothing was changed.");
       if (a.address.toLowerCase() !== c.address.toLowerCase()) throw new LabelRefusal("The connected Gmail account changed since this was proposed, so it was not applied to the new account. Nothing was changed.");
@@ -316,9 +324,17 @@ export function emailService(source: () => EmailAccount | undefined, o: { connec
       if (create && c.op !== "add") throw new LabelRefusal("Labels are only created to be added. Nothing was changed.", 400);
       if (create && create.children.some((ch) => !ch.startsWith(`${create.parent}/`) || ch.slice(create.parent.length + 1).includes("/"))) throw new LabelRefusal("A label to create is not a direct child of the namespace. Nothing was changed.", 400);
       if (!c.uids.length && !create) throw new LabelRefusal("There is nothing to change. Nothing was changed.", 400);
+      const marker = c.marker;
+      if (marker !== undefined) {
+        if (c.op !== "add" || !c.uids.length) throw new LabelRefusal("The assistant marker is only added together with labels being added to messages. Nothing was changed.", 400);
+        if (!marker || marker.includes("/") || isSystemLabel(marker)) throw new LabelRefusal("The assistant marker is not a plain top-level label. Nothing was changed.", 400);
+        if (create && create.parent !== marker) throw new LabelRefusal("The assistant marker is not this card's label namespace. Nothing was changed.", 400);
+      }
+      // What each STORE writes: the requested labels, plus the marker when there is one (once, even if it was also requested).
+      const store = marker && !c.labels.includes(marker) ? [...c.labels, marker] : c.labels;
       const id = (uid: number) => `${c.validity}.${uid}`;
       const sign = c.op === "add" ? "+" : "-";
-      const want = (have: string[]) => c.labels.every((l) => have.includes(l) === (c.op === "add"));
+      const want = (have: string[]) => store.every((l) => have.includes(l) === (c.op === "add"));
       let refusal: LabelRefusal | undefined;
       const out = await session(a, async (s): Promise<LabelChangeResult | undefined> => {
         try {
@@ -330,10 +346,12 @@ export function emailService(source: () => EmailAccount | undefined, o: { connec
           for (const n of m.names) lower.set(n.toLowerCase(), [...(lower.get(n.toLowerCase()) ?? []), n]);
           // A label to create: there exactly (reused), absent (created), or there only in another capitalization or as a system label:
           // Gmail would treat that as the same label, so the batch is refused rather than guessed.
-          const toCreate = create ? [create.parent, ...create.children] : [];
+          // The marker is checked the same way, and must also be one of the owner's own labels if it exists (it is written to messages).
+          const toCreate = create ? [create.parent, ...create.children] : marker ? [marker] : [];
           for (const l of toCreate) {
             if (present.has(l)) {
-              if (l !== create!.parent && !own.has(l)) throw new LabelRefusal(`"${decodeMailboxName(l)}" exists but is not one of your own labels. Nothing was changed.`);
+              if (l === marker && !own.has(l)) throw new LabelRefusal(`"${decodeMailboxName(l)}" exists in Gmail but is not one of your own labels, so it cannot mark these messages. Nothing was changed.`);
+              if (l !== create?.parent && !own.has(l)) throw new LabelRefusal(`"${decodeMailboxName(l)}" exists but is not one of your own labels. Nothing was changed.`);
               continue;
             }
             const other = lower.get(l.toLowerCase());
@@ -357,16 +375,20 @@ export function emailService(source: () => EmailAccount | undefined, o: { connec
           const results = new Map<number, { outcome: LabelOutcome; detail?: string }>();
           let broken = false;
           let created: LabelCreation[] | undefined;
-          if (create) {
+          const markerMissing = Boolean(marker && !present.has(marker));
+          // The namespace root: the card's parent, or the marker on its own when it is missing (an existing marker needs no creation).
+          const root = create?.parent ?? (markerMissing ? marker : undefined);
+          const children = create?.children ?? [];
+          if (root) {
             created = [];
             const entry = (l: string, role: LabelCreation["role"]): LabelCreation => ({ id: l, name: decodeMailboxName(l), role, outcome: "existed" });
             const asked: { e: LabelCreation; ok: boolean }[] = [];
-            // The parent only when a child is still missing and the parent is too.
-            const order = [...(pending.size && !present.has(create.parent) ? [create.parent] : []), ...create.children.filter((ch) => pending.has(ch))];
-            if (present.has(create.parent)) created.push(entry(create.parent, "parent"));
-            for (const ch of create.children) if (!pending.has(ch)) created.push(entry(ch, "child"));
+            // The parent only when a child (or the marker) is still missing and the parent is too.
+            const order = [...((pending.size || markerMissing) && !present.has(root) ? [root] : []), ...children.filter((ch) => pending.has(ch))];
+            if (present.has(root)) created.push(entry(root, "parent"));
+            for (const ch of children) if (!pending.has(ch)) created.push(entry(ch, "child"));
             for (const l of order) {
-              const e = entry(l, l === create.parent ? "parent" : "child");
+              const e = entry(l, l === root ? "parent" : "child");
               created.push(e);
               if (broken) {
                 e.outcome = "not-attempted";
@@ -401,9 +423,10 @@ export function emailService(source: () => EmailAccount | undefined, o: { connec
               if (e.outcome === "unverified" && !e.detail) e.detail = after ? "Gmail accepted it but its label list does not show it" : "Gmail accepted it but its label list could not be read back";
             }
             if (after) for (const l of pending) if (!after.has(l)) broken = true;
+            if (after && marker && markerMissing && !after.has(marker)) broken = true;
             if (!after && asked.length) broken = true;
-            if (created.some((x) => x.role === "child" && x.outcome !== "created" && x.outcome !== "existed")) broken = true;
-            const order2 = [create.parent, ...create.children];
+            if (created.some((x) => (x.role === "child" || x.id === marker) && x.outcome !== "created" && x.outcome !== "existed")) broken = true;
+            const order2 = [root, ...children];
             created.sort((x, y) => order2.indexOf(x.id) - order2.indexOf(y.id));
           }
           const stopped = broken;
@@ -415,7 +438,7 @@ export function emailService(source: () => EmailAccount | undefined, o: { connec
             else if (broken) results.set(uid, { outcome: "not-attempted", ...(stopped ? { detail: "a label could not be created, so no message was changed" } : {}) });
             else {
               try {
-                const r = await s.run(`UID STORE ${uid} ${sign}X-GM-LABELS (${c.labels.map(quote).join(" ")})`);
+                const r = await s.run(`UID STORE ${uid} ${sign}X-GM-LABELS (${store.map(quote).join(" ")})`);
                 if (r.status === "OK") stored.push(uid);
                 else results.set(uid, { outcome: "failed", detail: r.text.slice(0, 160) || "Gmail refused the change" });
               } catch (e) {
@@ -439,7 +462,7 @@ export function emailService(source: () => EmailAccount | undefined, o: { connec
               results.set(uid, now_ && want(now_) ? { outcome: "changed" } : { outcome: "unverified", detail: after ? "Gmail accepted the change but reading the message back does not show it" : "Gmail accepted the change but it could not be read back" });
             }
           }
-          return { account: maskAddress(a.address), op: c.op, labels: c.labels, results: c.uids.map((uid) => ({ id: id(uid), ...results.get(uid)! })), ...(created ? { created } : {}) };
+          return { account: maskAddress(a.address), op: c.op, labels: c.labels, results: c.uids.map((uid) => ({ id: id(uid), ...results.get(uid)! })), ...(created ? { created } : {}), ...(marker ? { marker } : {}) };
         } catch (e) {
           if (e instanceof LabelRefusal) {
             refusal = e;

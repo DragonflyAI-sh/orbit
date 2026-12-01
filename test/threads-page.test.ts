@@ -35,14 +35,18 @@ const mk = (tag: string, props?: Record<string, unknown>, ...kids: (Fake | strin
 };
 
 type Mk = (tag: string, props?: Record<string, unknown>, ...kids: (Fake | string)[]) => Fake;
-const lib = new Function(`${grab("notes")}; ${grab("markdown")}; ${grab("threads")}; return { linkify, threadOption, cardTitle, cardStateNodes, compactionNode, renderStoredMessage };`)() as {
+const lib = new Function(`${grab("notes")}; ${grab("markdown")}; ${grab("threads")}; return { linkify, threadOption, cardTitle, cardStateNodes, compactionNode, renderStoredMessage, jobCardCopy, jobCardDetails, briefGist };`)() as {
   linkify: (t: string, m: Mk) => (Fake | string)[];
   threadOption: (t: unknown) => string;
   cardTitle: (c: unknown) => string[];
   cardStateNodes: (c: unknown, m: Mk) => Fake[];
   compactionNode: (v: unknown, m: Mk) => Fake;
   renderStoredMessage: (m: unknown, mk: Mk, card?: (id: string) => Fake | null) => Fake;
+  jobCardCopy: (c: unknown) => JobCopy | null;
+  jobCardDetails: (c: JobCopy, m: Mk) => Fake;
+  briefGist: (t: unknown, n?: number) => string;
 };
+type JobCopy = { question: string; label: string; what: string; primary: string; failed: string; cancelled: string; warnings: string[]; details: [string, string][]; full: { label: string; text: string } | null };
 
 test("stored text is rendered as text: markup stays literal, only https links become anchors", () => {
   const hostile = `<img src=x onerror=alert(1)> <script>boom()</script> see https://claude.ai/code/x and javascript:alert(1) and http://plain.example`;
@@ -148,4 +152,77 @@ test("phone width and both colour schemes are handled by the session control, it
     assert.doesNotMatch(rule, /#[0-9a-fA-F]{3,6}\b/, `${sel} uses theme variables, not fixed colours`);
   }
   assert.match(css, /prefers-color-scheme: dark/);
+});
+
+// Job confirmation cards: a question, one bounded sentence and a clear main action up front; the full brief and ids under Details.
+const LONG_BRIEF = `Simplify the job and task confirmation UI in agent-platform. Start from current main; inspect src/web.\n\n${"Keep every detail. ".repeat(200)}`;
+
+test("a build card asks a short question, says in one bounded sentence what will happen, and keeps the full brief under Details", () => {
+  const c = lib.jobCardCopy({ id: "p-1", kind: "job_launch", routine: "agent-platform", brief: LONG_BRIEF, state: "open", expiresAt: "2026-12-01T07:00:00Z" })!;
+  assert.equal(c.question, "Start this build?");
+  assert.equal(c.primary, "Start build");
+  assert.equal(c.what, "Run a build in agent-platform: Simplify the job and task confirmation UI in agent-platform.");
+  assert.ok(c.what.length < 200 && !c.what.includes("Keep every detail"), "the brief is never the card's primary copy");
+  assert.doesNotMatch(`${c.question} ${c.what} ${c.primary}`, /propos|approv/i, "no proposal or approval jargon up front");
+  const d = lib.jobCardDetails(c, mk);
+  assert.equal(d.tag, "details");
+  assert.notEqual(d.props.open, true, "Details starts closed");
+  assert.equal((d.kids[0] as Fake).tag, "summary");
+  assert.equal((d.kids[0] as Fake).text(), "Details");
+  assert.match(d.text(), /Routine: agent-platform/);
+  assert.match(d.text(), /Reference: p-1/);
+  assert.match(d.text(), /Expires: /);
+  const pre = d.all().find((n) => n.tag === "pre")!;
+  assert.equal(pre.text(), LONG_BRIEF, "the whole brief, unclipped, in Details");
+  assert.equal(pre.props.tabIndex, 0, "the brief block is keyboard-scrollable");
+});
+
+test("a very long first sentence is clipped at a word with an ellipsis; Markdown marks are dropped", () => {
+  const g = lib.briefGist(`## ${"word ".repeat(80)}end.`);
+  assert.ok(g.length <= 160 && g.endsWith("…") && !g.startsWith("#"), g);
+  assert.equal(lib.briefGist("\n\n- **Fix the login bug.** Then more."), "Fix the login bug.");
+});
+
+test("research, fix and update cards use their own plain wording and main action", () => {
+  const r = lib.jobCardCopy({ id: "p-2", kind: "job_launch", lane: "research", routine: "research", brief: "Research question: which CDN is cheapest?\n\nLong body." })!;
+  assert.deepEqual([r.question, r.primary], ["Start this research?", "Start research"]);
+  assert.match(r.what, /^Research on the internet, with no repository access: Research question: which CDN is cheapest\?$/);
+  const f = lib.jobCardCopy({ id: "p-3", kind: "job_launch", routine: "orbit", brief: "b", autoFix: { prUrl: "https://github.com/o/r/pull/7", reason: "checks", attempt: 1, maxRetries: 3 } })!;
+  assert.deepEqual([f.question, f.primary], ["Start this fix?", "Start fix"]);
+  assert.equal(f.what, "Run a build in orbit to fix failed CI checks on https://github.com/o/r/pull/7 (attempt 1 of 3).", "the target and the attempt stay visible");
+  const s = lib.jobCardCopy({ id: "p-4", kind: "job_steer", job: "orbit-2026-ab", text: `Please also add a test.\n${"x ".repeat(300)}` })!;
+  assert.deepEqual([s.question, s.primary, s.cancelled], ["Send this update?", "Send update", "Cancelled. Nothing was sent."]);
+  assert.match(s.what, /^Send job orbit-2026-ab this message: “Please also add a test\. x x .*…”\. It reads it at its next check-in\.$/);
+  assert.ok(s.what.length < 260);
+  assert.match(lib.jobCardDetails(s, mk).text(), /Job: orbit-2026-ab[\s\S]*Full message/);
+});
+
+test("older cards fall back to readable wording, and a card that will be refused says so up front", () => {
+  const bare = lib.jobCardCopy({ id: "old-1", kind: "job_launch", state: "open" })!;
+  assert.equal(bare.question, "Start this build?");
+  assert.equal(bare.what, "Run a build.");
+  assert.match(lib.jobCardDetails(bare, mk).text(), /Routine: not recorded[\s\S]*No brief was stored with this card\./);
+  const legacy = lib.jobCardCopy({ id: "old-2", kind: "job_launch", routine: "orbit", brief: "Do X.", context: ["Projects/a.md"] })!;
+  assert.equal(legacy.warnings.length, 1);
+  assert.match(legacy.warnings[0]!, /will be refused/);
+  assert.match(lib.jobCardDetails(legacy, mk).text(), /Projects\/a\.md/);
+  const steer = lib.jobCardCopy({ id: "old-3", kind: "job_steer" })!;
+  assert.equal(steer.what, "Send the job a message. It reads it at its next check-in.");
+});
+
+test("job card copy stays text: hostile briefs and messages never become markup", () => {
+  const c = lib.jobCardCopy({ id: "p-5", kind: "job_launch", routine: "<b>r</b>", brief: "<img src=x onerror=alert(1)> do it." })!;
+  const d = lib.jobCardDetails(c, mk);
+  assert.equal(d.all().filter((n) => ["img", "b", "script"].includes(n.tag)).length, 0);
+  assert.match(c.what, /<img src=x onerror=alert\(1\)> do it\./);
+});
+
+test("closed job cards get a plain title with their state; other confirmation kinds keep their wording", () => {
+  assert.equal(lib.cardTitle({ kind: "job_launch", routine: "orbit", state: "confirmed" })[0], "Build in orbit · Confirmed.");
+  assert.equal(lib.cardTitle({ kind: "job_launch", lane: "research", routine: "research", state: "expired" })[0], "Research · Expired: nothing was done.");
+  assert.equal(lib.cardTitle({ kind: "job_steer", job: "j1", state: "cancelled" })[0], "Update for job j1 · Cancelled.");
+  assert.equal(lib.cardTitle({ kind: "ops_admin", action: "restart", summary: "Restart ORBIT", state: "cancelled" })[0], "Proposed server action: Restart ORBIT. Cancelled.");
+  for (const kind of ["email_send", "email_labels", "email_mark_read", "ops_admin", "ops_sys", "vault_edit", "workspace_op"]) assert.equal(lib.jobCardCopy({ kind }), null, `${kind} keeps its own card`);
+  const steer = lib.cardStateNodes({ id: "c", kind: "job_steer", job: "j1", state: "confirmed", outcome: { steerN: 2 } }, mk).map((n) => n.text()).join(" ");
+  assert.match(steer, /Update queued for j1 \(steer 2\)/);
 });

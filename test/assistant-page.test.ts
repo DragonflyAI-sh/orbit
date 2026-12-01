@@ -344,7 +344,9 @@ test("browser: tool output and resource usage are collapsed panes; warnings and 
   await open();
   await page.waitForSelector("#alog details.toolpane", { state: "attached" });
   assert.equal(await page.isVisible("#alog details.toolpane"), false, "the panes are hidden inside the closed footer");
-  const panes = await page.$$eval("#alog details", (ds: HTMLDetailsElement[]) => ds.map((d) => ({ cls: d.className, open: d.open, summary: d.querySelector("summary")!.textContent })));
+  // The job card's own Details disclosure (closed too) is part of the card, not a message pane.
+  assert.equal(await page.$eval("#alog .proposal details.pdetails", (d: HTMLDetailsElement) => d.open), false, "the card's Details starts closed");
+  const panes = await page.$$eval("#alog details:not(.pdetails)", (ds: HTMLDetailsElement[]) => ds.map((d) => ({ cls: d.className, open: d.open, summary: d.querySelector("summary")!.textContent })));
   assert.deepEqual(panes.map((p: any) => [p.cls, p.open]), [["mfoot", false], ["toolpane", false], ["usagepane", false]], "the Details footer and both panes inside it closed by default");
   assert.match(panes[1].summary, /Tool output \(2 calls, 1 with unknown outcome\)/);
   // Keyboard: the footer and each pane are native disclosures, opened with Enter on their summary.

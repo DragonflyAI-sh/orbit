@@ -36,7 +36,8 @@ export type DispatchSnapshot = {
   at: string;
   lane: "build" | "research";
   // Which path launched it: Rai's /jobs/launch route, a confirmed chat proposal, or ORBIT's own review launch.
-  origin: "owner-route" | "chat-proposal" | "orbit-review";
+  // orbit-follow-up: a merge-prep job ORBIT launched itself under the opt-in review-merge-prep policy (docs/follow-up-policies.md).
+  origin: "owner-route" | "chat-proposal" | "orbit-review" | "orbit-follow-up";
   proposal?: string;
   // The `text` of the Routine fire request body, exactly as sent, except the token value.
   fireText: string;
@@ -71,7 +72,9 @@ export type Verdict = "no blocking issues" | "blocking issues" | "no verdict" | 
 // Set on a `review` job: what it reviews, and what became of its findings.
 // reviewedSha: the PR head commit when ORBIT launched the review (set from GitHub's own answer when ORBIT opened or found the PR; absent on
 // older jobs, which means unknown). It is where the review started, not a confirmation from the reviewer of the commit it read.
-export type ReviewOf = { of: string; prUrl: string; repo: string; reviewedSha?: string; comment?: { at: string; url?: string; error?: string; urls?: string[]; total?: number; posted?: number; attempts?: number; lastAttemptAt?: string }; verdict?: Verdict; verdictReason?: string };
+// followUp: set on a fresh review ORBIT launched for a new head under the review-merge-prep policy (the follow-up record key). Such a
+// review posts its findings like any other but never replaces the work job's canonical `reviewJob`.
+export type ReviewOf = { of: string; prUrl: string; repo: string; reviewedSha?: string; followUp?: string; comment?: { at: string; url?: string; error?: string; urls?: string[]; total?: number; posted?: number; attempts?: number; lastAttemptAt?: string }; verdict?: Verdict; verdictReason?: string };
 // A research job (src/research.ts): its brief is held here (it has no orbit-work branch), and what ORBIT checked and did with its report.
 // Set by ORBIT at registration from the routine's configured lane, never from anything the runner sends.
 export type ResearchRecord = {
@@ -131,7 +134,9 @@ export type Job = {
   id: string;
   // Absent means `work`. A review job never opens a PR and never starts a review. A research job never opens a PR, never starts a
   // review and has no orbit-work branch or code branch (src/research.ts).
-  kind?: "work" | "review" | "research";
+  // A merge-prep or review-repair job (src/follow-ups.ts) never opens a PR, never starts a review and is never watched by auto-fix:
+  // ORBIT adopts what it pushed only through the verified fast-forward handoff.
+  kind?: "work" | "review" | "research" | "merge-prep" | "review-repair";
   research?: ResearchRecord;
   review?: ReviewOf;
   reviewJob?: ReviewOutcome;
@@ -156,7 +161,17 @@ export type Job = {
   callbackAlert?: CallbackAlert;
   autoFix?: AutoFixRecord;
   fixOf?: FixOf;
+  // Set at launch on a merge-prep or review-repair job: the follow-up record it serves, the policy and the PR head it started from.
+  // Written only by ORBIT.
+  followUp?: FollowUpLink;
 };
+
+// policy: review-merge-prep (a merge-prep job) or review-repair (a bounded repair of a verified blocking review). round: which round of
+// that policy this job is for the record (absent on merge-prep jobs launched before it was recorded).
+export type FollowUpLink = { key: string; policy: "review-merge-prep" | "review-repair"; of: string; prUrl: string; headSha: string; round?: number };
+
+// Jobs ORBIT launched for a follow-up record: never a PR, never a review, never watched by auto-fix.
+export const isFollowUpJob = (j: Pick<Job, "kind">): boolean => j.kind === "merge-prep" || j.kind === "review-repair";
 
 // A reported tool commit is a full lowercase hex commit id; "unknown", missing and anything else are not recorded.
 export function normalizeToolCommit(value: unknown): string | undefined {
@@ -382,6 +397,11 @@ export function jobs(store: Store<Job[]>, secret: Buffer, notify: Notifier, now:
     },
 
     // Links a job to the auto-fix proposal it was launched from, once. Never replaced.
+    // Marks a job as a merge-prep or review-repair job for a follow-up record, once, at launch (src/follow-ups.ts).
+    setFollowUp(id: string, followUp: FollowUpLink): void {
+      update(id, (j) => (j.followUp ? j : { ...j, kind: followUp.policy === "review-repair" ? "review-repair" : "merge-prep", followUp }));
+    },
+
     setFixOf(id: string, fixOf: FixOf): void {
       update(id, (j) => (j.fixOf ? j : { ...j, fixOf }));
     },

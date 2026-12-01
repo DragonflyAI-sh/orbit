@@ -3,8 +3,8 @@
 Status: **built** (platform). It is shared by every install: ORBIT (admin) and Nova (standard) get the same code, and neither
 needs the admin role to label its own owner's mailbox. Code: `src/email.ts` (IMAP label operations),
 `src/email-labels.ts` (tools, proposals, confirmation), the `email_labels` branch of `POST /chat/proposals/<id>/confirm` in
-`src/server.ts`, the namespace in `src/persona.ts` (`labelNamespaceOf`). Tests: `test/email-labels.test.ts` and
-`test/email-label-create.test.ts` (fake Gmail on a real socket; no real mailbox).
+`src/server.ts`, the namespace in `src/persona.ts` (`labelNamespaceOf`). Tests: `test/email-labels.test.ts`,
+`test/email-label-create.test.ts` and `test/email-label-attribution.test.ts` (fake Gmail on a real socket; no real mailbox).
 
 ## What it does
 
@@ -13,7 +13,7 @@ needs the admin role to label its own owner's mailbox. Code: `src/email.ts` (IMA
 | List labels (`email_labels`) | the model, for the owner | Nothing. Read-only (`EXAMINE`, `BODY.PEEK`): nothing is marked read |
 | Suggest labels | the model, using `email_list`, `email_read` and `email_labels` | Nothing. A suggestion is chat text; it never executes |
 | Propose (`email_label_propose`) | the model, when the owner asks | Nothing. A card appears on the web page with the exact batch, and any labels it would create |
-| Confirm | **the owner, on the web page**, with the card's digest | Missing labels on the card are created (namespace only), then the named labels are added to or removed from exactly the named messages; everything is read back |
+| Confirm | **the owner, on the web page**, with the card's digest | Missing labels on the card are created (namespace only), then the named labels are added to or removed from exactly the named messages (an add also puts the instance's `ORBIT` / `Nova` marker on them, below); everything is read back |
 
 `email_labels` lists the owner's own labels (Gmail's system labels and folders are left out) and, given up to 25 message ids,
 each message's sender, subject and current labels. `email_label_propose {op: "add"|"remove", labels: [1-3], message_ids: [1-25]}`
@@ -115,6 +115,47 @@ labels were created but a message write failed, the reply says exactly which. **
 that reuses whatever now exists (no duplicate parent or child) and only changes the messages still missing the label. Cancelling,
 not confirming, or letting the card expire (15 minutes, or a restart) writes nothing.
 
+## Assistant attribution (the `ORBIT` / `Nova` marker)
+
+So the owner can always find mail the assistant labelled, every owner-confirmed **add** on messages that the assistant proposed
+also puts the instance's root label on **each of those exact messages**: `ORBIT` on ORBIT, `Nova` on Nova. It goes on alongside
+the requested labels, whatever they are: an existing label outside the namespace (`Clients`), a namespace label
+(`ORBIT/Needs reply`), or a label the message already had.
+
+**What the owner sees.** The card says so in its summary ("Each one also gets this assistant's "ORBIT" marker", plus "(a new
+label, created first)" the first time), shows a `marker` row (automatic, from this instance's configuration, and whether it is
+reused or created), lists it in `change` as `"ORBIT" (automatic marker)`, and lists every message that gets it. A message that
+already has both the requested labels and the marker is shown "(already done)" and is not written. The reply after Confirm says
+`Gmail shows "Clients" and the "ORBIT" marker now on N messages (read back)`, and the result carries `marker`.
+
+**Where it comes from.** The same trusted namespace as label creation (`src/persona.ts` `labelNamespaceOf`), in its exact
+canonical spelling. It is never a tool argument (an unknown `marker` argument is refused), never read from model output, a request
+or email text. An install with no namespace adds no marker (fail closed) and labels exactly as before.
+
+**Bound to the confirmation.** The held change carries the marker; the digest is **version 3** (account, mailbox, UIDVALIDITY,
+UIDs, labels, operation, namespace, marker, and labels to create if any), so the card the owner confirmed is exactly what runs. At
+Confirm the labeler re-checks the marker against the instance's current namespace (a changed or removed namespace refuses, 409),
+then the account binding and every pre-write check above apply. A card made without the marker (digest v1/v2) runs without it: a
+pending approval is never widened silently. Proposals are held in memory, so cards from before an upgrade simply expire at the
+restart that deploys it and are asked for again.
+
+**How it is written.** One `UID STORE <uid> +X-GM-LABELS ("Clients" "ORBIT")` per message, so the label and the marker land
+together; a message is `changed` only if the read-back shows all of them. The marker is reused when it exists as one of the
+owner's labels; when missing it is created with `CREATE` at Confirm (never at proposal), listed back, and only then are messages
+written. A marker in another capitalization (`Orbit`) is ambiguous: refused at proposal, or at Confirm if it appeared since, with
+nothing written. A root made concurrently is reused (`existed`), never duplicated. If the marker cannot be created (refused,
+accepted but not listed, or the connection drops) no message is written, every message is `not-attempted`, and the reply says so
+(`verified: false`). Per-message refusals and unverified writes are reported per message, as for every label change. Inbox,
+other labels, folders and read/unread state are untouched.
+
+**When there is no marker.** Removals (`op: "remove"`), cards that only create labels (no messages), the read-only
+`email_labels` tool, mark-as-read, drafts, anything else in Gmail, and labels the owner applies by hand in Gmail. Nothing is
+backfilled: mail labelled before this change, or by hand, does not get the marker.
+
+**History and removal.** Removing a category label later leaves the marker: it records that the assistant labelled the message.
+The owner can remove it in Gmail, or ask for it (`op: "remove"`, `labels: ["ORBIT"]`): an ordinary owner-confirmed removal of
+their own label, which itself adds nothing.
+
 ## Confirmation is web-only
 
 The platform's confirmation mechanism is the proposal card on the web page (thread or Assistant). Discord turns can produce a
@@ -146,7 +187,7 @@ was changed. Proposals are in memory: after a restart the card says it expired a
   full IMAP access to the mailbox, and IMAP has no label-only or read-only grant. Reading labels, changing message labels and
   creating labels (IMAP `CREATE`, which Gmail maps to a new label) therefore need **no new permission and no reconnection**; the
   existing connection already allowed them. Least privilege is enforced by the code above (the only writes are `CREATE` of the
-  namespace labels on the card and `±X-GM-LABELS` on named UIDs, after confirmation; there is no `DELETE`, `RENAME`, `EXPUNGE`,
+  namespace labels on the card (including the `ORBIT` / `Nova` marker root) and `±X-GM-LABELS` on named UIDs, after confirmation; there is no `DELETE`, `RENAME`, `EXPUNGE`,
   flag change or `APPEND` in this feature), not by the credential. This is the unavoidable breadth of the existing connector,
   unchanged by this feature.
 - **If the platform moves to the Gmail API (OAuth)**, the least scopes would be: creating and listing labels with
@@ -156,6 +197,23 @@ was changed. Proposals are in memory: after a restart the card says it expired a
   Not done here; no account was reauthorized.
 - **Fail closed**: no connected account, no `X-GM-EXT-1` (not Gmail), a read-only All Mail, or no configured namespace (for
   creation) refuses with nothing written.
+
+## Rolling out assistant attribution to ORBIT and Nova (not done by this change)
+
+Nothing is deployed, synced or merged into the instance repos by this change, and no live mail is touched or backfilled.
+
+- **`DragonflyAI-sh/orbit`** (persona id `orbit`, marker `ORBIT`) and **`DragonflyAI-sh/nova`** (persona id `nova`, marker
+  `Nova`): merge the Platform sync pull request that brings this change (docs/platform-sync.md). No persona, role, credential or
+  environment change and no Gmail reconnection is needed. If a persona sets `"emailLabelNamespace"`, that value is the marker.
+- **Before deploying**, the owner can check Gmail for a label that differs from the marker only in capitalization (`Orbit`,
+  `NOVA`, …): with one present, label adds are refused with a message saying so until it is renamed or removed.
+- **Deploying restarts the service**, which expires any open label card; ask for it again and the new card shows the marker.
+- **Check after deploy** (owner, own mailbox, one message): ask the bot to add an existing label to one message you pick; the card
+  shows the `marker` row and the message; Confirm; Gmail shows both labels on that message (and `ORBIT` / `Nova` in the label
+  list, created the first time). Ask to remove the category label: the card has no marker and the marker stays. Ask to remove
+  the marker: it is removed.
+- **Rolling back**: revert the platform sync. Markers already applied stay in Gmail (nothing deletes them); remove them in Gmail
+  (search `label:ORBIT` / `label:Nova`) if wanted. Older builds add no marker.
 
 ## Adopting it in the instance repos (not done by this change)
 

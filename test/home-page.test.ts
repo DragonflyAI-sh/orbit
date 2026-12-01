@@ -425,7 +425,7 @@ test("browser: the newest reply's confirmation card and photo gallery work on Ho
   await send("show me the garden and propose a job");
   await until(`document.querySelector("#alog [data-latest] .proposal button")`);
   const counts = () => page.evaluate(() => ({
-    confirm: [...document.querySelectorAll("#alog button")].filter((b) => b.textContent === "Confirm" && (b as HTMLElement).getClientRects().length).length,
+    confirm: [...document.querySelectorAll("#alog button")].filter((b) => b.textContent === "Start build" && (b as HTMLElement).getClientRects().length).length,
     inDom: document.querySelectorAll("#alog .proposal").length,
     galleries: [...document.querySelectorAll("#alog .gallery")].filter((g) => (g as HTMLElement).getClientRects().length).length,
     imgs: [...document.querySelectorAll("#alog .gallery img")].filter((g) => (g as HTMLElement).getClientRects().length).length,
@@ -436,7 +436,7 @@ test("browser: the newest reply's confirmation card and photo gallery work on Ho
   assert.deepEqual(await counts(), { confirm: 1, inDom: 1, galleries: 1, imgs: 1 }, "the Assistant shows the same card and gallery, not a copy");
   await page.click("#hometab");
   await until(`document.body.dataset.tab === "home"`);
-  await page.click("#alog [data-latest] .proposal button:text-is('Confirm')");
+  await page.click("#alog [data-latest] .proposal button:text-is('Start build')");
   await until(`!document.querySelector("#alog .proposal button:not(:disabled)")`);
   await page.waitForTimeout(200);
   assert.equal(confirms, 1, "one click, one confirmation");

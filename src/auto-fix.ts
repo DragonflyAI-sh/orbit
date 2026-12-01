@@ -1,5 +1,6 @@
 import type { AutoFixProposal, Proposals } from "./agent.ts";
 import type { AutoFixRecord, Job, Jobs } from "./jobs.ts";
+import { isFollowUpJob } from "./jobs.ts";
 import { credential } from "./launcher.ts";
 import type { Notifier } from "./notify.ts";
 import { redact } from "./ops/protocol.ts";
@@ -307,10 +308,14 @@ type Deps = {
   notify: Notifier;
   port?: PrHealthPort;
   config: AutoFixConfig;
+  // The admin follow-up engine (src/follow-ups.ts) owns this job's PR right now (a merge-prep or review-repair round is in flight, or its
+  // executor is checking the PR): auto-fix neither reads nor proposes for it until that ends, so one PR never gets two fix jobs at once.
+  // Returns the follow-up key that holds it, or undefined.
+  deferTo?: (workId: string) => string | undefined;
   now?: () => Date;
 };
 
-const isWork = (j: Job) => j.kind !== "review" && j.kind !== "research";
+const isWork = (j: Job) => j.kind !== "review" && j.kind !== "research" && !isFollowUpJob(j);
 const TERMINAL = new Set<AutoFixRecord["state"]>(["proposed", "escalated", "closed", "expired", "lapsed"]);
 const age = (now: Date, at: string | undefined) => (at ? now.getTime() - new Date(at).getTime() : Infinity);
 
@@ -444,6 +449,7 @@ export function autoFixer(d: Deps) {
         if (!m) continue;
         const rec = work.autoFix;
         if (rec && TERMINAL.has(rec.state)) continue;
+        if (d.deferTo?.(work.id)) continue;
         if (!rec) {
           if (!reviewSettled(work, t)) continue;
           if (age(t, work.pr.at) > WATCH_MS) continue; // opened before the watch could see it: left alone, nothing recorded

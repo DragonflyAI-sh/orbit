@@ -896,8 +896,9 @@
   .tag { display: block; font-size: var(--text-2xs); margin-top: 4px; }
   .calls { display: block; margin-top: 6px; font-size: var(--text-xs); color: var(--muted); }
   .calls div { margin-top: 2px; }
-  /* Confirmation cards: a card with a gold edge (it is waiting for Rai), the proposal as its title, the exact brief or
-     command in an inset block, then the actions in their own row: Confirm (primary) first, Cancel (secondary) beside it.
+  /* Confirmation cards: a card with a gold edge (it is waiting for Rai), the request as its title, the exact command or
+     message in an inset block (job cards keep it under Details), then the actions in their own row: the main action
+     (Confirm, Start build, Send update...) first as primary, Cancel (secondary) beside it.
      Once answered, the actions are replaced by the result and the gold edge goes quiet. */
   .proposal { margin-top: var(--space-2); padding: var(--space-3); display: flex; flex-direction: column; align-items: stretch; gap: var(--space-2); white-space: normal;
               border: 1px solid color-mix(in srgb, var(--attention) 55%, var(--line)); border-left: 3px solid var(--attention); border-radius: var(--radius-lg);
@@ -906,6 +907,17 @@
   .proposal pre { margin: 0; padding: var(--space-2) 10px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow-y: auto; overscroll-behavior: contain;
                   font: var(--text-xs)/var(--leading-code) var(--font-mono); background: var(--surface-2); border: var(--border); border-radius: var(--radius-sm); }
   .proposal .pactions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+  /* Job cards (build, research, fix, update): the question as the title, one plain sentence under it, and the technical
+     record (full brief, routine, ids, expiry) in a "Details" disclosure that starts closed. */
+  .proposal .psum { line-height: 1.45; overflow-wrap: anywhere; }
+  .proposal .pdetails { font-size: var(--text-sm); color: var(--muted); overflow-wrap: anywhere; }
+  .proposal .pdetails > summary { display: list-item; width: max-content; max-width: 100%; min-height: 32px; padding: 6px 2px; cursor: pointer;
+                                  color: var(--accent-2); font-weight: 600; border-radius: var(--radius-xs); }
+  .proposal .pdetails > summary:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
+  .proposal .pdetails[open] > summary { margin-bottom: var(--space-1); }
+  .proposal .pdetails .pdrow { margin-top: 2px; }
+  .proposal .pdetails .pdkey { color: var(--fg); font-weight: 600; }
+  .proposal .pdetails pre { margin-top: 4px; color: var(--fg); }
   [hidden] { display: none !important; }
   /* Photo attachments (docs/photos.md): the tray of photos waiting to be sent, and photos shown in stored messages. */
   form { flex-wrap: wrap; }
@@ -1752,17 +1764,22 @@
     const mread = p.kind === "email_mark_read";
     const ops = p.kind === "ops_admin" || sysop || vault || ws || mail || mread || esend;
     const md = p.display || {};
-    head.textContent = esend ? `Proposed email ${p.action === "reply" ? "reply" : "message"}: it will be SENT from ${md.From} to everyone listed below when you click Confirm and send. Check every line. Nothing has been sent yet.` : mread ? `Proposed: ${p.summary} Nothing has been marked yet. Sender names and subjects below are other people's text.` : mail ? `Proposed Gmail label change: ${p.summary} Nothing has been changed${md.namespace ? " and no label has been created" : ""} yet.` : ws ? `Proposed workspace ${p.action === "exec" ? "command" : "change"}: ${p.summary} Nothing has been done yet.` : vault ? `Proposed vault change: ${p.summary} Nothing has been written yet.` : ops ? `Proposed server action: ${p.summary} Nothing has been done yet.` : steer ? `Proposed steer for job ${p.job}. Nothing has been sent yet.` : p.lane === "research" ? `Proposed RESEARCH job on routine "${p.routine}" (internet research, no repository access). Nothing has launched yet.` : p.autoFix ? `ORBIT proposes an auto-fix job on routine "${p.routine}" for ${p.autoFix.prUrl} (${p.autoFix.reason === "conflict" ? "merge conflict" : p.autoFix.reason === "checks" ? "failed CI checks" : "failed CI checks and a merge conflict"}; attempt ${p.autoFix.attempt} of ${p.autoFix.maxRetries}). Nothing has launched yet.` : `Proposed job on routine "${p.routine}". Nothing has launched yet.`;
+    const job = jobCardCopy(p);
+    head.textContent = job ? job.question : esend ? `Proposed email ${p.action === "reply" ? "reply" : "message"}: it will be SENT from ${md.From} to everyone listed below when you click Confirm and send. Check every line. Nothing has been sent yet.` : mread ? `Proposed: ${p.summary} Nothing has been marked yet. Sender names and subjects below are other people's text.` : mail ? `Proposed Gmail label change: ${p.summary} Nothing has been changed${md.namespace ? " and no label has been created" : ""} yet.` : ws ? `Proposed workspace ${p.action === "exec" ? "command" : "change"}: ${p.summary} Nothing has been done yet.` : vault ? `Proposed vault change: ${p.summary} Nothing has been written yet.` : ops ? `Proposed server action: ${p.summary} Nothing has been done yet.` : steer ? `Proposed steer for job ${p.job}. Nothing has been sent yet.` : p.lane === "research" ? `Proposed RESEARCH job on routine "${p.routine}" (internet research, no repository access). Nothing has launched yet.` : p.autoFix ? `ORBIT proposes an auto-fix job on routine "${p.routine}" for ${p.autoFix.prUrl} (${p.autoFix.reason === "conflict" ? "merge conflict" : p.autoFix.reason === "checks" ? "failed CI checks" : "failed CI checks and a merge conflict"}; attempt ${p.autoFix.attempt} of ${p.autoFix.maxRetries}). Nothing has launched yet.` : `Proposed job on routine "${p.routine}". Nothing has launched yet.`;
     const brief = document.createElement("pre");
     brief.tabIndex = 0;
     brief.textContent = esend ? `${Object.entries(md).filter(([k]) => k !== "Body").map(([k, v]) => `${k}: ${v}`).join("\n")}\n\n${md.Body ?? ""}\n\n(expires ${p.expiresAt}; digest ${String(p.digest).slice(7, 23)})` : mread ? `${Object.entries(p.display || {}).map(([k, v]) => `${k}: ${v}`).join("\n")}\n\ndigest ${p.digest.slice(7, 23)}` : mail ? `${Object.entries(p.display || {}).map(([k, v]) => `${k}: ${v}`).join("\n")}\n\ndigest ${p.digest.slice(0, 16)}` : ws ? `${Object.entries(p.display || {}).map(([k, v]) => `${k}: ${v}`).join("\n")}\n\n${(p.warnings || []).map((w) => `! ${w}`).join("\n\n")}\n\ndigest ${p.digest.slice(7, 23)}` : vault ? `${Object.entries(p.display || {}).map(([k, v]) => `${k}: ${v}`).join("\n")}\n\ndigest ${p.digest.slice(0, 16)}` : sysop ? `${p.display ? Object.entries(p.display).map(([k, v]) => `${k}=${v}`).join("\n") : p.action}\n\n${(p.warnings || []).map((w) => `! ${w}`).join("\n\n")}\n\ndigest ${p.digest.slice(0, 16)}` : ops ? (p.display ? Object.entries(p.display).map(([k, v]) => `${k}=${v}`).join("\n") : p.action) + `\n\ndigest ${p.digest.slice(0, 16)}`  : steer ? p.text : p.brief + (p.context && p.context.length ? "\n\n! This proposal names vault context from an older ORBIT build. Launch-time vault context is no longer supported, so confirming it will be refused; ask for a new launch that names the notes in the brief." : "");
+    // A job card shows the question, one sentence and any warning up front; the full brief and ids go under Details.
+    const mk = (tag, props, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+    const lead = job ? [mk("div", { className: "psum", textContent: job.what }), ...job.warnings.map((w) => mk("div", { className: "dup", textContent: w }))] : [];
+    const body = job ? jobCardDetails(job, mk) : brief;
     const status = document.createElement("div");
     const dups = (p.duplicates || []).map((d) => Object.assign(document.createElement("div"), { className: "dup", textContent: `Possible duplicate: this brief is ${Math.round(d.similarity * 100)}% similar to job ${d.job} (${d.state}), launched ${d.launchedAt || "recently"}. Check before confirming.` }));
     // The answer replaces the buttons; a keyboard user who pressed one lands on the answer instead of the page body.
     let hadFocus = false;
     const done = (text) => {
       const result = Object.assign(document.createElement("div"), { textContent: text, tabIndex: -1 });
-      box.replaceChildren(head, brief, result);
+      box.replaceChildren(head, ...lead, result, body);
       if (hadFocus) result.focus({ preventScroll: true });
       if (after) after();
     };
@@ -1776,17 +1793,17 @@
           : { method: "POST" });
         const body = await res.json();
         if (!res.ok && esend && verb === "confirm") return done(String(body.error || "Not sent."));
-        if (!res.ok) return done(`${verb === "confirm" ? (ops ? (mread ? "Not marked" : mail ? "Not changed" : ws ? "Not done" : vault ? "Not saved" : "Not dispatched") : steer ? "Steer failed" : "Launch failed") : "Not cancelled"}: ${body.error}`);
-        done(verb === "cancel" ? "Cancelled. Nothing was sent." : esend ? `Gmail accepted the email for delivery (send ${String(body.opId).slice(0, 8)}, ${body.recipients} recipient${body.recipients === 1 ? "" : "s"}). That is not proof of delivery; it is in Gmail's Sent folder, and any bounce arrives in your inbox.` : mread ? String(body.note || body.outcome || "Done.") : mail ? String(body.message || "Confirmed; no result was reported. Check Gmail before assuming anything changed.") : ws && String(p.action).startsWith("ws_") ? String(body.message || body.status || "Done.") : ws ? (p.action === "exec" ? `Accepted as run ${body.opId} (${body.state}). Nothing is verified yet: ask ORBIT for its status.` : `Written: ${body.path} is now version ${String(body.version).slice(7, 19)}.`) : vault ? `Committed and pushed. ORBIT read the remote branch back: it points at commit ${String(body.commit).slice(0, 7)}.` : ops ? "Dispatched to the server helper. This is NOT verified yet: ORBIT will report the verified result when it has it (ask it for the operations)." : steer ? `Steer ${body.steer.n} queued for ${body.steered}; the job picks it up at its next check-in.` : `Launched job ${body.id}${body.launch?.sessionUrl ? " · " + body.launch.sessionUrl : ""}. Ask ORBIT for its status.`);
+        if (!res.ok) return done(`${verb === "confirm" ? (job ? job.failed : ops ? (mread ? "Not marked" : mail ? "Not changed" : ws ? "Not done" : vault ? "Not saved" : "Not dispatched") : steer ? "Steer failed" : "Launch failed") : "Not cancelled"}: ${body.error}`);
+        done(verb === "cancel" ? (job ? job.cancelled : "Cancelled. Nothing was sent.") : esend ? `Gmail accepted the email for delivery (send ${String(body.opId).slice(0, 8)}, ${body.recipients} recipient${body.recipients === 1 ? "" : "s"}). That is not proof of delivery; it is in Gmail's Sent folder, and any bounce arrives in your inbox.` : mread ? String(body.note || body.outcome || "Done.") : mail ? String(body.message || "Confirmed; no result was reported. Check Gmail before assuming anything changed.") : ws && String(p.action).startsWith("ws_") ? String(body.message || body.status || "Done.") : ws ? (p.action === "exec" ? `Accepted as run ${body.opId} (${body.state}). Nothing is verified yet: ask ORBIT for its status.` : `Written: ${body.path} is now version ${String(body.version).slice(7, 19)}.`) : vault ? `Committed and pushed. ORBIT read the remote branch back: it points at commit ${String(body.commit).slice(0, 7)}.` : ops ? "Dispatched to the server helper. This is NOT verified yet: ORBIT will report the verified result when it has it (ask it for the operations)." : steer ? `Update queued for ${body.steered} (steer ${body.steer.n}); it reads it at its next check-in.` : `Launched job ${body.id}${body.launch?.sessionUrl ? " · " + body.launch.sessionUrl : ""}. Ask ORBIT for its status.`);
       } catch { done("ORBIT did not answer."); }
     };
-    const confirm = Object.assign(document.createElement("button"), { type: "button", textContent: esend ? "Confirm and send" : "Confirm" });
+    const confirm = Object.assign(document.createElement("button"), { type: "button", textContent: job ? job.primary : esend ? "Confirm and send" : "Confirm" });
     const cancel = Object.assign(document.createElement("button"), { type: "button", textContent: "Cancel", className: "cancel" });
     confirm.addEventListener("click", () => act("confirm"));
     cancel.addEventListener("click", () => act("cancel"));
     const actions = Object.assign(document.createElement("div"), { className: "pactions" });
     actions.append(confirm, cancel);
-    box.append(head, ...dups, brief, actions, status);
+    box.append(head, ...lead, ...dups, body, actions, status);
     el.append(box);
   }
 
@@ -1948,6 +1965,11 @@
     // After Confirm/Cancel, reload the same thread (if it is still the one showing) without moving the reader.
     if (card.state === "open") { showProposal(holder, card, () => { if (current?.id === threadId) loadThread(threadId, true); }); return holder; }
     const head = el("div", {}, ...cardTitle(card));
+    const job = jobCardCopy(card);
+    if (job) {
+      holder.append(el("div", { className: "proposal closed" }, head, el("div", { className: "psum", textContent: job.what }), ...cardStateNodes(card, el), jobCardDetails(job, el)));
+      return holder;
+    }
     holder.append(el("div", { className: "proposal closed" }, head, ...(card.brief || card.text ? [el("pre", { tabIndex: 0, textContent: String(card.brief ?? card.text).slice(0, 1200) + (card.context && card.context.length ? `\n\nVault context (legacy launch-time export, no longer supported): ${card.context.join(", ")}` : "") })] : []), ...cardStateNodes(card, el)));
     return holder;
   }
@@ -4507,7 +4529,78 @@
   }
   function cardTitle(card) {
     const what = card.kind === "email_send" ? `email: ${card.summary || card.action}` : card.kind === "email_mark_read" ? `mark as read: ${card.summary || card.action}` : card.kind === "email_labels" ? `Gmail label change: ${card.summary || card.action}` : card.kind === "workspace_op" ? `workspace ${card.action === "exec" ? "command" : "change"}: ${card.summary || card.action}` : card.kind === "vault_edit" ? `vault change: ${card.summary || card.action}` : card.kind === "job_steer" ? `steer for job ${card.job}` : card.kind === "job_launch" ? `${card.lane === "research" ? "research " : ""}job on routine "${card.routine}"` : `server action: ${card.summary || card.action}`;
+    const job = jobCardCopy(card);
+    if (job) return [`${job.label} · ${CARD_STATE_TEXT[card.state] || card.state}.`];
     return [`Proposed ${what}. ${CARD_STATE_TEXT[card.state] || card.state}.`];
+  }
+  // Job confirmation cards (a build or research launch, an auto-fix launch, an update to a running job): a short question,
+  // one plain sentence saying what will happen, and a clear main action. The full brief, the routine, ids and the expiry
+  // sit under a "Details" disclosure that starts closed. Anything that changes the decision (a duplicate, a card that will
+  // be refused) stays visible above it. Other confirmation kinds (Gmail, server, vault, workspace) keep their own cards.
+  // Stored text only ever reaches the page as text; the summary is bounded so a long brief never becomes the card's copy.
+  function clipText(s, n) {
+    const t = String(s ?? "").replace(/\s+/g, " ").trim();
+    if (t.length <= n) return t;
+    const cut = t.slice(0, n - 1), sp = cut.lastIndexOf(" ");
+    return (sp > n * 0.6 ? cut.slice(0, sp) : cut).replace(/[\s,;:.\-–—]+$/, "") + "…";
+  }
+  // The first sentence of the first non-empty line, without Markdown heading, list or quote marks.
+  function briefGist(text, n = 160) {
+    const line = String(text ?? "").split("\n").map((l) => l.replace(/^\s*(#{1,6}|[-*+>]|\d+[.)])\s+/, "").replace(/\*\*|__|`/g, "").trim()).find((l) => l) || "";
+    const sentence = line.match(/^.*?[.!?](?=\s|$)/)?.[0] || line;
+    return clipText(sentence, n);
+  }
+  const AUTOFIX_REASON = { conflict: "a merge conflict", checks: "failed CI checks" };
+  function jobCardCopy(card) {
+    if (!card || (card.kind !== "job_launch" && card.kind !== "job_steer")) return null;
+    const details = [];
+    const add = (label, value) => { if (value !== undefined && value !== null && String(value) !== "") details.push([label, String(value)]); };
+    const warnings = [];
+    if (card.kind === "job_steer") {
+      const job = String(card.job || "").trim();
+      const gist = clipText(card.text, 160);
+      add("Job", job || "not recorded");
+      add("Expires", card.expiresAt);
+      add("Reference", card.id);
+      return { question: "Send this update?", label: job ? `Update for job ${job}` : "Update for a job",
+        what: `${job ? `Send job ${job}` : "Send the job"} ${gist ? `this message: “${gist}”` : "a message"}. It reads it at its next check-in.`,
+        primary: "Send update", failed: "Update not sent", cancelled: "Cancelled. Nothing was sent.",
+        warnings, details, full: card.text ? { label: "Full message", text: String(card.text) } : null };
+    }
+    const routine = String(card.routine || "").trim();
+    const where = routine ? ` in ${routine}` : "";
+    const gist = briefGist(card.brief);
+    let question, label, what, primary;
+    if (card.autoFix) {
+      const a = card.autoFix;
+      const why = AUTOFIX_REASON[a.reason] || "failed CI checks and a merge conflict";
+      question = "Start this fix?"; label = `Fix build${where}`; primary = "Start fix";
+      what = `Run a build${where} to fix ${why} on ${a.prUrl || "the pull request"}${a.attempt ? ` (attempt ${a.attempt}${a.maxRetries ? ` of ${a.maxRetries}` : ""})` : ""}.`;
+      add("Pull request", a.prUrl);
+    } else if (card.lane === "research") {
+      question = "Start this research?"; label = "Research"; primary = "Start research";
+      what = gist ? `Research on the internet, with no repository access: ${gist}` : "Research on the internet, with no repository access.";
+    } else {
+      question = "Start this build?"; label = `Build${where}`; primary = "Start build";
+      what = gist ? `Run a build${where}: ${gist}` : `Run a build${where}.`;
+    }
+    if (card.context && card.context.length) {
+      warnings.push("This request was made by an older ORBIT that copied vault notes at launch. That is no longer supported, so starting it will be refused: ask for a new one that names the notes in the brief.");
+      add("Vault notes (older format)", card.context.join(", "));
+    }
+    add("Kind", card.autoFix ? "Build (auto-fix)" : card.lane === "research" ? "Research (internet only)" : "Build");
+    add("Routine", routine || "not recorded");
+    add("Expires", card.expiresAt);
+    add("Reference", card.id);
+    return { question, label, what, primary, failed: "Launch failed", cancelled: "Cancelled. Nothing was started.", warnings, details,
+      full: card.brief ? { label: card.briefMasked ? "Full brief (secret-shaped values masked)" : "Full brief", text: String(card.brief) } : null };
+  }
+  // The "Details" disclosure: a native <details>, so it is a real button for keyboard and screen readers, closed by default.
+  function jobCardDetails(copy, mk) {
+    const when = (v) => { const d = new Date(v); return Number.isNaN(d.getTime()) ? v : d.toLocaleString(); };
+    const rows = copy.details.map(([k, v]) => mk("div", { className: "pdrow" }, mk("span", { className: "pdkey", textContent: `${k}: ` }), mk("span", { textContent: k === "Expires" ? when(v) : v })));
+    const full = copy.full ? [mk("div", { className: "pdkey", textContent: copy.full.label }), mk("pre", { tabIndex: 0, textContent: copy.full.text })] : [mk("div", { className: "pdrow", textContent: "No brief was stored with this card." })];
+    return mk("details", { className: "pdetails" }, mk("summary", { textContent: "Details" }), ...rows, ...full);
   }
   // What a decided card says. The live line comes from ORBIT's own job and operation records at the time the thread was
   // loaded; a confirmed card never says "done" on its own.
@@ -4516,7 +4609,7 @@
     const line = (text, cls) => out.push(mk("div", { className: `cardstate${cls ? " " + cls : ""}`, textContent: text }));
     if (card.state === "confirmed") {
       const id = card.outcome?.jobId || card.outcome?.opId;
-      if (card.kind === "job_steer") line(card.outcome?.steerN ? `Steer ${card.outcome.steerN} queued for ${card.job}.` : "Confirmed, but no result was recorded.");
+      if (card.kind === "job_steer") line(card.outcome?.steerN ? `Update queued for ${card.job} (steer ${card.outcome.steerN}); it reads it at its next check-in.` : "Confirmed, but no result was recorded.");
       else if (card.kind === "email_send") line(card.outcome?.opId ? `Send ${card.outcome.opId.slice(0, 8)} (see the record line for Gmail's answer).` : "Confirmed, but no send was recorded: nothing was sent by it.", card.outcome?.opId ? "" : "bad");
       else if (card.kind === "email_mark_read") line(card.outcome?.httpStatus === 200 ? "Confirmed: every message on the card is read now (checked in Gmail at confirmation; any that were unread were marked and read back)." : "Confirmed, but not every message was verified as read.", card.outcome?.httpStatus === 200 ? "" : "bad");
       else if (card.kind === "email_labels" && card.outcome?.labels) {

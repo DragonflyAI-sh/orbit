@@ -161,28 +161,29 @@ test("ORBIT first use: one card previews the parent, the child and the exact mes
   assert.deepEqual(writes(x.fake.commands), [], "no CREATE, SELECT or STORE at proposal time");
   assert.deepEqual([x.fake.creates, x.fake.stores, x.fake.created], [[], [], []]);
   const p = x.peek(r.value.proposalId);
-  assert.equal(p.summary, 'Create label "ORBIT/Needs reply" (and its parent "ORBIT"), then add label "ORBIT/Needs reply" (new) to 2 messages in ra…@example.com.');
+  assert.equal(p.summary, 'Create label "ORBIT/Needs reply" (and its parent "ORBIT"), then add label "ORBIT/Needs reply" (new) to 2 messages in ra…@example.com. Each one also gets this assistant\'s "ORBIT" marker.');
   assert.match(p.display.namespace!, /^ORBIT \(this instance's own label namespace/);
   assert.match(p.display["create parent"]!, /^"ORBIT" \(new; created first/);
   assert.equal(p.display["create 1"], '"ORBIT/Needs reply" (new label)');
-  assert.equal(p.display.change, 'add "ORBIT/Needs reply" (new)');
+  assert.equal(p.display.change, 'add "ORBIT/Needs reply" (new), "ORBIT" (automatic marker)');
+  assert.match(p.display.marker!, /^"ORBIT" added automatically to every message below.*\(created first, as the parent above\)$/);
   assert.equal(p.display.messages, "2 (2 would change)");
   assert.match(p.display["message 1"]!, new RegExp(`^${id(201)} · 2026-11-30 · .*Can you reply by Friday\\?`));
   assert.match(p.display["message 2"]!, new RegExp(`^${id(203)} · .*ACTION REQUIRED`));
   assert.equal(p.display["message 3"], undefined, "only the named messages");
-  assert.match(p.display.limits!, /Only the labels listed to create, and only these messages/);
-  assert.equal(p.digest, digestOfLabelChange({ address: USER, validity: VALIDITY, uids: [201, 203], op: "add", labels: ["ORBIT/Needs reply"], create: { parent: "ORBIT", children: ["ORBIT/Needs reply"] }, namespace: "ORBIT" }));
+  assert.match(p.display.limits!, /Only these messages, these labels and the "ORBIT" marker \(created only if missing\)/);
+  assert.equal(p.digest, digestOfLabelChange({ address: USER, validity: VALIDITY, uids: [201, 203], op: "add", labels: ["ORBIT/Needs reply"], create: { parent: "ORBIT", children: ["ORBIT/Needs reply"] }, namespace: "ORBIT", marker: "ORBIT" }));
   assert.notEqual(p.digest, digestOfLabelChange({ address: USER, validity: VALIDITY, uids: [201, 203], op: "add", labels: ["ORBIT/Needs reply"] }), "the creation is bound by the digest");
 
   const out = await x.labeler.confirm(x.take(p.id));
   assert.equal(out.code, 200, JSON.stringify(out.body));
   assert.equal(out.body.verified, true);
   assert.deepEqual(x.fake.creates, ["ORBIT", "ORBIT/Needs reply"], "parent first, then the child; nothing else");
-  assert.deepEqual(x.fake.stores, ['UID STORE 201 +X-GM-LABELS ("ORBIT/Needs reply")', 'UID STORE 203 +X-GM-LABELS ("ORBIT/Needs reply")']);
+  assert.deepEqual(x.fake.stores, ['UID STORE 201 +X-GM-LABELS ("ORBIT/Needs reply" "ORBIT")', 'UID STORE 203 +X-GM-LABELS ("ORBIT/Needs reply" "ORBIT")']);
   assert.deepEqual(x.fake.created, [], "no label was made implicitly by a STORE");
   assert.deepEqual((out.body.created as any[]).map((c) => [c.name, c.role, c.outcome]), [["ORBIT", "parent", "created"], ["ORBIT/Needs reply", "child", "created"]]);
   assert.deepEqual(out.body.labels, { changed: 2, already: 0, notFound: 0, failed: 0, unverified: 0, unknown: 0, notAttempted: 0, created: 2, reused: 0, notCreated: 0 });
-  assert.match(String(out.body.message), /^Created "ORBIT" and "ORBIT\/Needs reply" \(Gmail lists them\)\. Gmail shows "ORBIT\/Needs reply" now on 2 messages \(read back\)\.$/);
+  assert.match(String(out.body.message), /^Created "ORBIT" and "ORBIT\/Needs reply" \(Gmail lists them\)\. Gmail shows "ORBIT\/Needs reply" and the "ORBIT" marker now on 2 messages \(read back\)\.$/);
   assert.deepEqual(labelsOf(x, 202), ["\\Inbox"], "an unnamed message is untouched");
   assert.equal(x.messages.every((m) => !m.seen), true, "nothing marked read");
   assert.ok(!x.fake.commands.includes("DELETE") && !x.fake.commands.includes("RENAME") && !x.fake.commands.includes("APPEND"));
@@ -212,10 +213,10 @@ test("existing and new labels in one card; an existing parent is reused and only
   assert.equal(r.value.parentCreated, false);
   assert.equal(p.display.parent, '"ORBIT" (already exists; reused)');
   assert.equal(p.display["create parent"], undefined);
-  assert.equal(p.display.change, 'add "Clients", "ORBIT/Worth a look" (new)');
+  assert.equal(p.display.change, 'add "Clients", "ORBIT/Worth a look" (new), "ORBIT" (automatic marker)');
   await x.labeler.confirm(x.take(p.id));
   assert.deepEqual(x.fake.creates, ["ORBIT/Worth a look"], "the parent is not created again");
-  assert.deepEqual(x.fake.stores, ['UID STORE 202 +X-GM-LABELS ("Clients" "ORBIT/Worth a look")']);
+  assert.deepEqual(x.fake.stores, ['UID STORE 202 +X-GM-LABELS ("Clients" "ORBIT/Worth a look" "ORBIT")']);
 });
 
 // ---- Reuse, duplicates, ambiguity and races ----
@@ -227,11 +228,11 @@ test("reuse: an existing label (or the same name in another capitalization) is r
   assert.deepEqual(r.value.reused, ["ORBIT/Needs reply", "ORBIT/promotions"]);
   const p = x.peek(r.value.proposalId);
   assert.match(p.display["reuse 2"]!, /"ORBIT\/promotions" already exists in Gmail: reused, not created again \(asked as "ORBIT\/Promotions"\)/);
-  assert.match(p.display.limits!, /no label or filter is created/);
-  assert.equal(p.digest, digestOfLabelChange({ address: USER, validity: VALIDITY, uids: [201], op: "add", labels: ["ORBIT/Needs reply", "ORBIT/promotions"] }), "nothing to create: an ordinary change");
+  assert.match(p.display.limits!, /^Only these messages, these labels and the "ORBIT" marker\. .*no other label is created/);
+  assert.equal(p.digest, digestOfLabelChange({ address: USER, validity: VALIDITY, uids: [201], op: "add", labels: ["ORBIT/Needs reply", "ORBIT/promotions"], namespace: "ORBIT", marker: "ORBIT" }), "nothing to create: an ordinary change with the marker");
   await x.labeler.confirm(x.take(p.id));
   assert.deepEqual(x.fake.creates, []);
-  assert.deepEqual(x.fake.stores, ['UID STORE 201 +X-GM-LABELS ("ORBIT/Needs reply" "ORBIT/promotions")']);
+  assert.deepEqual(x.fake.stores, ['UID STORE 201 +X-GM-LABELS ("ORBIT/Needs reply" "ORBIT/promotions" "ORBIT")']);
   await assert.rejects(x.propose({ op: "add", labels: [], message_ids: [], create_labels: ["ORBIT/Needs reply"] }), /already exists in Gmail, so there is nothing to create/);
 });
 
@@ -259,7 +260,7 @@ test("races: a label made between proposal and Confirm is reused; a concurrent C
   assert.equal(oa.code, 200, JSON.stringify(oa.body));
   assert.deepEqual(a.fake.creates, []);
   assert.deepEqual((oa.body.created as any[]).map((c) => c.outcome), ["existed", "existed"]);
-  assert.deepEqual(a.fake.stores, ['UID STORE 201 +X-GM-LABELS ("ORBIT/Needs reply")']);
+  assert.deepEqual(a.fake.stores, ['UID STORE 201 +X-GM-LABELS ("ORBIT/Needs reply" "ORBIT")']);
   assert.equal(a.fake.labels.filter((l) => l === "ORBIT/Needs reply").length, 1, "no duplicate");
 
   // Made at the same moment as our CREATE: Gmail answers NO [ALREADYEXISTS], the list shows it, and it is reused.
@@ -403,8 +404,8 @@ test("partial failure: CREATE accepted but not listed, or the connection drops d
 
 // ---- Backward compatibility ----
 
-test("backward compatibility: existing add/remove of custom labels is unchanged (shape, digest v1, limits, never creates)", async () => {
-  const x = await setup({ labels: ["Clients", "Invoices"] });
+test("backward compatibility: with no namespace, add/remove of custom labels is unchanged (shape, digest v1, limits, never creates, no marker)", async () => {
+  const x = await setup({ labels: ["Clients", "Invoices"], namespace: undefined });
   const r = await x.propose({ op: "add", labels: ["Invoices"], message_ids: [id(201)] });
   const p = x.peek(r.value.proposalId);
   assert.equal(p.summary, 'Add label "Invoices" to 1 message in ra…@example.com.');
@@ -414,8 +415,11 @@ test("backward compatibility: existing add/remove of custom labels is unchanged 
   const out = await x.labeler.confirm(x.take(p.id));
   assert.deepEqual(out.body.labels, { changed: 1, already: 0, notFound: 0, failed: 0, unverified: 0, unknown: 0, notAttempted: 0 });
   assert.equal(out.body.created, undefined);
+  assert.deepEqual(x.fake.stores, ['UID STORE 201 +X-GM-LABELS ("Invoices")'], "no marker without a configured namespace");
   // An unknown label is still refused rather than created, even one inside the namespace.
-  await assert.rejects(x.propose({ op: "add", labels: ["ORBIT/New"], message_ids: [id(201)] }), /not one of your Gmail labels \(labels are never created from this list; to make a new one, name it in create_labels as "ORBIT\/<name>"\)/);
+  await assert.rejects(x.propose({ op: "add", labels: ["ORBIT/New"], message_ids: [id(201)] }), /not one of your Gmail labels \(labels are never created from this list\)/);
+  const orbit = await setup({ labels: ["Clients", "Invoices"] });
+  await assert.rejects(orbit.propose({ op: "add", labels: ["ORBIT/New"], message_ids: [id(201)] }), /not one of your Gmail labels \(labels are never created from this list; to make a new one, name it in create_labels as "ORBIT\/<name>"\)/);
   const rm = await x.propose({ op: "remove", labels: ["Invoices"], message_ids: [id(201)] });
   await x.labeler.confirm(x.take(rm.value.proposalId));
   assert.deepEqual(x.fake.creates, []);

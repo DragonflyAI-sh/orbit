@@ -226,24 +226,24 @@ test("browser: an open card keeps its inner scroll and keyboard focus across pol
     t.messages.push({ id: "c1", role: "assistant", at: "t", text: "Two proposals.", status: "done", provenance: "live", source: "s", cards: ["p1", "p2"] });
   });
   await poll();
-  await page.evaluate(() => { const pre = document.querySelector("#log .proposal pre") as HTMLElement; pre.scrollTop = 150; (document.querySelectorAll("#log .proposal button")[0] as HTMLElement).focus(); });
+  await page.evaluate(() => { (document.querySelector("#log .proposal details") as HTMLDetailsElement).open = true; const pre = document.querySelector("#log .proposal pre") as HTMLElement; pre.scrollTop = 150; (document.querySelectorAll("#log .proposal button")[0] as HTMLElement).focus(); });
   bump(T1, (t) => t.messages.push({ id: "c2", role: "user", at: "t", text: "unrelated" }));
   for (let i = 0; i < 3; i++) await poll();
-  assert.deepEqual(await page.evaluate(() => ({ scroll: (document.querySelector("#log .proposal pre") as HTMLElement).scrollTop, focus: document.activeElement?.textContent, inCard: Boolean(document.activeElement?.closest(".proposal")) })), { scroll: 150, focus: "Confirm", inCard: true });
+  assert.deepEqual(await page.evaluate(() => ({ scroll: (document.querySelector("#log .proposal pre") as HTMLElement).scrollTop, focus: document.activeElement?.textContent, inCard: Boolean(document.activeElement?.closest(".proposal")) })), { scroll: 150, focus: "Start build", inCard: true });
   // Confirm by keyboard: one request, the answer replaces the buttons and takes focus; the reload shows the confirmed card.
   bump(T1, (t) => { Object.assign(t.cards[0]!, { state: "confirmed", outcome: { jobId: "orbit-job-1" }, live: { source: "jobs", found: true, state: "launched" } }); });
   await page.keyboard.press("Enter");
   await page.waitForFunction(() => /Record now \(jobs\): launched/.test(document.getElementById("log")!.textContent!));
   assert.equal(confirms, 1, "one click, one request: no duplicate handlers");
-  const state = await page.evaluate(() => ({ confirmButtons: [...document.querySelectorAll("#log button")].filter((b) => b.textContent === "Confirm").length, cards: document.querySelectorAll("#log .cardwrap").length, focusInLog: document.getElementById("log")!.contains(document.activeElement) }));
+  const state = await page.evaluate(() => ({ confirmButtons: [...document.querySelectorAll("#log button")].filter((b) => b.textContent === "Start build").length, cards: document.querySelectorAll("#log .cardwrap").length, focusInLog: document.getElementById("log")!.contains(document.activeElement) }));
   assert.deepEqual(state, { confirmButtons: 1, cards: 2, focusInLog: true }, "only the still-open card has a Confirm button; focus stays in the thread");
   // A failed confirmation says so; then the other device expires the card and the button goes away.
   confirmAnswer = { status: 409, body: { error: "routine refused" } };
-  await page.evaluate(() => ([...document.querySelectorAll("#log button")].find((b) => b.textContent === "Confirm") as HTMLElement).click());
+  await page.evaluate(() => ([...document.querySelectorAll("#log button")].find((b) => b.textContent === "Start build") as HTMLElement).click());
   await page.waitForFunction(() => /Launch failed: routine refused/.test(document.getElementById("log")!.textContent!));
   bump(T1, (t) => { t.cards[1]!.state = "expired"; });
   await poll();
-  assert.deepEqual(await page.evaluate(() => ({ confirm: [...document.querySelectorAll("#log button")].filter((b) => b.textContent === "Confirm").length, expired: /Expired: nothing was done/.test(document.getElementById("log")!.textContent!) })), { confirm: 0, expired: true });
+  assert.deepEqual(await page.evaluate(() => ({ confirm: [...document.querySelectorAll("#log button")].filter((b) => b.textContent === "Start build").length, expired: /Expired: nothing was done/.test(document.getElementById("log")!.textContent!) })), { confirm: 0, expired: true });
   // The live state of the confirmed card changes with no new revision: shown, in that card only.
   const firstMsg = await page.evaluateHandle(() => document.querySelector("#log .msg"));
   threads[T1]!.cards[0]!.live = { source: "jobs", found: true, state: "done/ok" };
