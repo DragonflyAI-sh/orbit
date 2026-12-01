@@ -74,7 +74,7 @@ import { photoSearchTool, photoSemantic as semanticSearch } from "./photo-semant
 import type { SemanticSources } from "./photo-semantic.ts";
 import type { Embedder } from "./embeddings.ts";
 import { nowNote, ZONE } from "./time.ts";
-import { PERSONA, personaPage, personaText } from "./persona.ts";
+import { labelNamespaceOf, PERSONA, personaPage, personaText } from "./persona.ts";
 import type { ChannelTurn } from "./discord.ts";
 import { calendarTools } from "./calendar-tools.ts";
 import { checkCalendarUrl, maskCalendarUrl } from "./calendar.ts";
@@ -252,6 +252,9 @@ export type Deps = {
   abortGraceMs?: number;
   // What this install may do (src/policy.ts InstanceRole). From the persona by default (trusted startup configuration); tests pass it.
   role?: InstanceRole;
+  // The Gmail label namespace this install may create labels in (docs/email-labels.md, "Creating labels"). From the persona by default
+  // (labelNamespaceOf: trusted startup configuration); tests pass it, and null means none (label creation is refused).
+  labelNamespace?: string | null;
 };
 
 export function withStaleness(status: PortStatus, now: Date): PortStatus {
@@ -357,6 +360,7 @@ export function buildServer({
   toolDeadlineMs,
   abortGraceMs,
   role = PERSONA.role,
+  labelNamespace = labelNamespaceOf(PERSONA),
 }: Deps): Server {
   // Every policy decision in this server is made for this install's role: a standard install refuses the admin ports and their chat
   // tools for everyone, at tool registration (prepare) and again at dispatch (allowAgent) and on every route (owned).
@@ -437,7 +441,7 @@ export function buildServer({
   // Photos are loaded per conversation scope: a chat thread's turn can only read that thread's attachments, the Assistant's only its own.
   const chatScope = (threadId: string) => `chat:${threadId}`;
   // Gmail labels (docs/email-labels.md): the owner's own labels, proposals for exact batches, and their confirmation. Every install.
-  const emailLabels = integrations ? emailLabeler({ mail: integrations.email, proposals, now }) : undefined;
+  const emailLabels = integrations ? emailLabeler({ mail: integrations.email, proposals, now, namespace: labelNamespace ?? undefined }) : undefined;
   const svc = threadService({ threads, model, proposals, jobs, admin: adminOps, sys: sysOps, workspace, workspaceAdmin, recent, emailSend: integrations?.send, now, toolDeadlineMs, abortGraceMs, origin: chatSessionId, photos: (tid, aid) => attachments.read(aid, chatScope(tid)), galleries: (tid, g) => display.galleries(chatSessionId(tid), g) });
 
   // The Assistant (docs/assistant.md): one server-owned rolling conversation in its own chunk store, run by the same turn code as

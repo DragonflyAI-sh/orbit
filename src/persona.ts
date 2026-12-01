@@ -1,7 +1,8 @@
 // The instance's identity: who this agent is, whose it is, how it looks and where it listens by default. The platform code
 // has no identity of its own; everything personal lives in a persona directory, loaded once at startup:
 //
-//   persona/persona.json   id, role, name, expansion, owner, ownerPronouns, protectedTag, zone, port, ingressPort, url, themeColor, discord, vault
+//   persona/persona.json   id, role, name, expansion, owner, ownerPronouns, protectedTag, zone, port, ingressPort, url, themeColor, discord, vault,
+//                          emailLabelNamespace
 //   persona/personality.md the model's identity and voice (the first lines of every system prompt)
 //   persona/avatar.png     the page's logo and icon
 //   persona/theme.css      optional CSS layered over the base palette (custom properties such as --accent)
@@ -36,11 +37,30 @@ export type Persona = {
   discord?: { channelId?: string; ownerUserId?: string };
   // The instance's own vault repository (src/vault/clone.ts): written with the <id>.github-vault credential.
   vault?: { remote: string };
+  // The one Gmail label namespace this instance may create labels in (docs/email-labels.md, "Creating labels"): the parent label and its
+  // direct children "<namespace>/<name>". Explicit here, or the built-in default for the instance id (EMAIL_LABEL_NAMESPACES); absent
+  // for any other instance, which then cannot create labels at all (fail closed). Never taken from a request or the model.
+  emailLabelNamespace?: string;
   personality: string;
   avatar?: Buffer;
   themeCss: string;
   dir: string;
 };
+
+// The built-in label namespaces of the two known installs, by persona id: ORBIT creates under "ORBIT", Nova under "Nova". Another
+// install has none unless its persona.json sets emailLabelNamespace.
+export const EMAIL_LABEL_NAMESPACES: Readonly<Record<string, string>> = Object.freeze({ orbit: "ORBIT", nova: "Nova" });
+// A namespace is one plain label name: a letter, then letters, digits, "_" or "-" (at most 30), never one of Gmail's own names.
+export const LABEL_NAMESPACE = /^[A-Za-z][A-Za-z0-9_-]{0,29}$/;
+const RESERVED_NAMESPACES = new Set(["inbox", "spam", "junk", "trash", "bin", "sent", "draft", "drafts", "important", "starred", "unread", "read", "chat", "chats", "snoozed", "scheduled", "outbox", "muted", "category", "categories", "gmail", "imap", "notes"]);
+export function validLabelNamespace(v: unknown): v is string {
+  return typeof v === "string" && LABEL_NAMESPACE.test(v) && !RESERVED_NAMESPACES.has(v.toLowerCase());
+}
+// The namespace this persona may create Gmail labels in, or undefined (no label creation).
+export function labelNamespaceOf(p: Pick<Persona, "id" | "emailLabelNamespace">): string | undefined {
+  const v = p.emailLabelNamespace ?? EMAIL_LABEL_NAMESPACES[p.id];
+  return validLabelNamespace(v) ? v : undefined;
+}
 
 const ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const HEX = /^#[0-9a-fA-F]{6}$/;
@@ -117,6 +137,8 @@ export function loadPersona(dir = personaDir()): Persona {
   if (vj !== undefined && (typeof vj !== "object" || vj === null || Array.isArray(vj))) fail(dir, "vault must be an object");
   const vr = (vj as Record<string, unknown> | undefined)?.remote;
   if (vr !== undefined && (typeof vr !== "string" || !/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?(\.git)?$/.test(vr))) fail(dir, "vault.remote must be https://github.com/<owner>/<repo>.git");
+  const ns = json.emailLabelNamespace;
+  if (ns !== undefined && ns !== null && !validLabelNamespace(ns)) fail(dir, "emailLabelNamespace must be one plain label name (a letter, then letters, digits, _ or -, at most 30), not a Gmail system name");
   const role = (str("role", /^(admin|standard)$/) ?? DEFAULT_PERSONA.role) as Persona["role"];
   const owner = str("owner", /^[\p{L}\p{N} ._-]{1,60}$/u) ?? DEFAULT_PERSONA.owner;
   const pronouns = str("ownerPronouns", /^(she|he|they)$/) as Persona["ownerPronouns"];
@@ -129,6 +151,7 @@ export function loadPersona(dir = personaDir()): Persona {
     role,
     ...(discord.channelId || discord.ownerUserId ? { discord } : {}),
     ...(typeof vr === "string" ? { vault: { remote: vr } } : {}),
+    ...(typeof ns === "string" ? { emailLabelNamespace: ns } : {}),
     name: str("name", /^[\p{L}\p{N} ._-]{1,40}$/u) ?? DEFAULT_PERSONA.name,
     expansion: str("expansion"),
     owner,
