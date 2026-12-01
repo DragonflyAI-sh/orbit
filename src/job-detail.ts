@@ -316,7 +316,8 @@ function launchStages(job: Job): Stage[] {
   if (origin === "chat-proposal" || job.work) {
     stages.push({ key: "proposed", label: "Proposed", status: "done", evidence: `Chat proposal ${job.work?.proposal ?? l?.dispatch?.proposal ?? "(id not recorded)"}.` });
     stages.push({ key: "confirmed", label: "Confirmed by Rai", status: "done", at: job.createdAt, evidence: "A job is registered only after the confirmation click." });
-  } else if (origin === "orbit-review") stages.push({ key: "confirmed", label: "Started by ORBIT", status: "done", at: job.createdAt, evidence: "ORBIT launches one review per pull request it opens; no confirmation click." });
+  } else if (origin === "orbit-follow-up") stages.push({ key: "confirmed", label: "Started by ORBIT (follow-up policy)", status: "done", at: job.createdAt, evidence: job.followUp?.policy === "review-repair" ? "Launched by the opt-in review-repair policy after a verified blocking review of the exact head, for its recorded findings only; no confirmation click (docs/follow-up-policies.md)." : "Launched by the opt-in review-merge-prep policy after a verified non-blocking review; no confirmation click (docs/follow-up-policies.md)." });
+  else if (origin === "orbit-review") stages.push({ key: "confirmed", label: "Started by ORBIT", status: "done", at: job.createdAt, evidence: "ORBIT launches one review per pull request it opens; no confirmation click." });
   else if (origin === "owner-route") stages.push({ key: "confirmed", label: "Launched by Rai", status: "done", at: job.createdAt, evidence: "Rai's own /jobs/launch request." });
   else stages.push({ key: "confirmed", label: "Origin", status: "unknown", at: job.createdAt, evidence: l ? "Launched before ORBIT recorded how a launch started (no work-session link and no dispatch snapshot)." : "Registered without a launch (POST /jobs)." });
   if (!l) return stages;

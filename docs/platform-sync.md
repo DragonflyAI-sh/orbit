@@ -1,6 +1,6 @@
 # Platform sync token
 
-Instance repos (orbit, nova, ...) get platform changes through the **Platform sync** workflow (`.github/workflows/platform-sync.yml`): every hour at :23, and on demand, it runs `tools/sync-platform.sh`, tests the result and opens or updates one pull request from the branch `platform-sync`. Merging is a person's decision.
+Instance repos (orbit, nova, ...) get platform changes through the **Platform sync** workflow (`.github/workflows/platform-sync.yml`): every hour at :23, and on demand, it runs `tools/sync-platform.sh`, tests the result and opens or updates one pull request from the branch `platform-sync`. Merging is a person's decision. A manual or API dispatch may pin the platform commit with the `ref` input (a full 40-character agent-platform commit) and tag the run with `request`; ORBIT's opt-in platform-sync follow-up uses both (`docs/follow-up-policies.md`). Scheduled runs take no inputs and sync to `main`.
 
 ## Why it needs its own token
 

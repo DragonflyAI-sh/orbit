@@ -156,17 +156,19 @@ test("browser: the session picker is anchored under its button and inside the sc
   }
 });
 
-test("browser: confirmation cards put Confirm (primary) and Cancel (secondary) in one row, and Confirm shows a busy state while waiting", { skip }, async () => {
+test("browser: confirmation cards put the main action (primary) and Cancel (secondary) in one row, and the main action shows a busy state while waiting", { skip }, async () => {
   const { page, ctx } = await open(1280, 800, "/#assistant");
   const look = await page.evaluate(() => {
     const card = document.querySelector("#alog .proposal")!, [ok, no] = [...card.querySelectorAll(".pactions button")] as HTMLElement[];
     const cs = (e: Element) => getComputedStyle(e);
-    return { title: card.querySelector(".ptitle")?.textContent, okBg: cs(ok!).backgroundImage, noBg: cs(no!).backgroundImage, noBorder: cs(no!).borderTopWidth,
+    return { title: card.querySelector(".ptitle")?.textContent, sum: card.querySelector(".psum")?.textContent, details: (card.querySelector("details.pdetails") as HTMLDetailsElement | null)?.open, okBg: cs(ok!).backgroundImage, noBg: cs(no!).backgroundImage, noBorder: cs(no!).borderTopWidth,
       sameRow: Math.abs(ok!.getBoundingClientRect().top - no!.getBoundingClientRect().top) < 1, h: ok!.getBoundingClientRect().height, texts: [ok!.textContent, no!.textContent] };
   });
-  assert.match(look.title!, /^Proposed job on routine "orbit"\. Nothing has launched yet\.$/, "the truthful wording is kept, as the card's title");
-  assert.deepEqual(look.texts, ["Confirm", "Cancel"]);
-  assert.match(look.okBg, /linear-gradient/, "Confirm is primary");
+  assert.equal(look.title, "Start this build?", "a short question as the card's title");
+  assert.match(look.sum!, /^Run a build in orbit/, "one plain sentence says what will happen");
+  assert.equal(look.details, false, "the brief and ids are under a closed Details disclosure");
+  assert.deepEqual(look.texts, ["Start build", "Cancel"]);
+  assert.match(look.okBg, /linear-gradient/, "the main action is primary");
   assert.equal(look.noBg, "none", "Cancel is secondary");
   assert.equal(look.noBorder, "1px");
   assert.equal(look.sameRow, true);
@@ -182,6 +184,32 @@ test("browser: confirmation cards put Confirm (primary) and Cancel (secondary) i
   await page.waitForFunction(() => /Launch failed: synthetic refusal/.test(document.querySelector("#alog .proposal")!.textContent!));
   assert.equal(await page.$$eval("#alog .proposal button", (b: unknown[]) => b.length), 0, "the answer replaces the buttons");
   await ctx.close();
+});
+
+test("browser: a job card's Details disclosure is closed by default and opens and closes from the keyboard, on a phone and on a desktop", { skip }, async () => {
+  for (const [w, h] of [[320, 640], [1280, 800]] as const) {
+    const { page, ctx } = await open(w, h, "/#assistant");
+    await page.waitForSelector("#alog .proposal .pdetails");
+    const state = () => page.evaluate(() => {
+      const d = document.querySelector("#alog .proposal .pdetails") as HTMLDetailsElement, pre = d.querySelector("pre") as HTMLElement | null;
+      const b = [...document.querySelectorAll("#alog .proposal .pactions button")].map((x) => x.getBoundingClientRect());
+      return { open: d.open, preShown: Boolean(pre && pre.checkVisibility() && pre.getBoundingClientRect().height > 0), focus: document.activeElement?.tagName, buttonsIn: b.length === 2 && b.every((r) => r.left >= 0 && r.right <= document.documentElement.clientWidth) };
+    });
+    const { focus: _f, ...first } = await state();
+    assert.deepEqual(first, { open: false, preShown: false, buttonsIn: true }, `${w}px: closed, the brief hidden, both buttons on screen`);
+    await page.focus("#alog .proposal .pdetails > summary");
+    await page.keyboard.press("Enter");
+    let s = await state();
+    assert.equal(s.open, true, `${w}px: Enter opens Details`);
+    assert.equal(s.preShown, true, `${w}px: the full brief shows`);
+    assert.equal(s.focus, "SUMMARY");
+    assert.equal(s.buttonsIn, true);
+    assert.equal(await sideways(page), false, `${w}px: no sideways scroll with Details open`);
+    await page.keyboard.press("Space");
+    s = await state();
+    assert.equal(s.open, false, `${w}px: Space closes it again`);
+    await ctx.close();
+  }
 });
 
 test("browser: reduced motion stops the busy spinner", { skip }, async () => {

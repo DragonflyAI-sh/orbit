@@ -1,6 +1,7 @@
 import { credential } from "./launcher.ts";
 import type { JobLauncher } from "./job-launch.ts";
 import type { Job, Jobs, Verdict } from "./jobs.ts";
+import { isFollowUpJob } from "./jobs.ts";
 import type { Notifier } from "./notify.ts";
 import { MAX_DELIVERY_ATTEMPTS, githubCaller, httpFailure, postParts } from "./pull-requests.ts";
 import type { CommentPort } from "./pull-requests.ts";
@@ -15,12 +16,14 @@ type Fetch = typeof fetch;
 const RETRY_GAP_MS = 2 * 60_000;
 const PR_URL = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)$/;
 
-export function reviewBrief(workJob: string, repo: string, prUrl: string): string {
+// `headSha`: pin the review to that exact commit (a follow-up review of a new head, src/follow-ups.ts). Absent: the branch as it is.
+export function reviewBrief(workJob: string, repo: string, prUrl: string, headSha?: string): string {
+  const pin = headSha ? ` at exactly commit \`${headSha}\`` : "";
   return `## Goal
-Review pull request ${prUrl} (branch \`orbit/${workJob}\` in ${repo}, opened by job ${workJob}). This is a review-only job.
+Review pull request ${prUrl} (branch \`orbit/${workJob}\` in ${repo}, opened by job ${workJob})${pin}. This is a review-only job.
 
 ## Steps
-1. Read the diff of \`orbit/${workJob}\` against \`main\` in ${repo}, and the PR description.
+1. Read the diff of \`orbit/${workJob}\`${pin} against \`main\` in ${repo}, and the PR description.${headSha ? ` If the branch head is no longer \`${headSha}\`, review \`${headSha}\` anyway and say in the findings that the branch moved.` : ""}
 2. Run the typecheck and the tests on that branch.
 3. Look for correctness bugs, security problems, and claims in the PR body that the code does not back up.
 
@@ -101,7 +104,25 @@ export function githubComments(token: string, fetcher: Fetch = fetch): CommentPo
   };
 }
 
+// The structured internal event a finished review produces (src/follow-ups.ts listens). It is emitted in the same synchronous step that
+// stores the verdict on the review job, never from notification delivery or comment text. Listeners must re-read the job store: the
+// event names the record, the record is the authority.
+export type ReviewCompleted = { id: string; reviewJob: string; work: string; prUrl: string; repo: string; reviewedSha?: string; verdict: Verdict; state: Job["state"]; at: string; followUp?: string };
+
 export function reviewer(jobs: Jobs, launch: JobLauncher, comments: CommentPort | undefined, notify: Notifier, now: () => Date = () => new Date()) {
+  const onCompleted: ((e: ReviewCompleted) => void)[] = [];
+  const emit = (job: Job, verdict: Verdict) => {
+    const r = jobs.get(job.id)?.review;
+    if (!r) return;
+    const e: ReviewCompleted = { id: `review-completed:${job.id}`, reviewJob: job.id, work: r.of, prUrl: r.prUrl, repo: r.repo, ...(r.reviewedSha ? { reviewedSha: r.reviewedSha } : {}), verdict, state: job.state, at: now().toISOString(), ...(r.followUp ? { followUp: r.followUp } : {}) };
+    for (const l of onCompleted) {
+      try {
+        l(e);
+      } catch (err) {
+        console.error(JSON.stringify({ at: new Date().toISOString(), reviewCompleted: String(err) }));
+      }
+    }
+  };
   const unfinished = (work: Job, why: string) => {
     const prUrl = work.pr?.url ?? "(no PR)";
     notify.send(`PR ${prUrl}: the review did not complete: ${why}`, false);
@@ -110,7 +131,7 @@ export function reviewer(jobs: Jobs, launch: JobLauncher, comments: CommentPort 
   // Called once a PR was opened (not found) for a job. Starts at most one review per work job.
   const start = async (work: Job, prUrl: string, headSha?: string): Promise<void> => {
     // Only work jobs are reviewed: never a review, and never a research job (it has no PR).
-    if (work.kind === "review" || work.kind === "research" || work.reviewJob) return;
+    if (work.kind === "review" || work.kind === "research" || isFollowUpJob(work) || work.reviewJob) return;
     const match = PR_URL.exec(prUrl);
     const routine = work.launch?.routine;
     if (!match || !routine) return;
@@ -148,7 +169,9 @@ export function reviewer(jobs: Jobs, launch: JobLauncher, comments: CommentPort 
       const at = review.comment.at;
       const verdict = review.verdict;
       const workId = review.of;
-      const outcome = (change: Partial<NonNullable<Job["reviewJob"]>>) => jobs.setReviewJob(workId, { ...jobs.get(workId)?.reviewJob, id: jobId, at: jobs.get(workId)?.reviewJob?.at ?? at, ...change });
+      const outcome = (change: Partial<NonNullable<Job["reviewJob"]>>) => {
+        if (!review.followUp) jobs.setReviewJob(workId, { ...jobs.get(workId)?.reviewJob, id: jobId, at: jobs.get(workId)?.reviewJob?.at ?? at, ...change });
+      };
       const save = (c: Comment) => {
         jobs.setReview(jobId, { ...jobs.get(jobId)!.review!, comment: c });
         outcome({ commentUrl: c.url, error: c.error });
@@ -191,11 +214,15 @@ export function reviewer(jobs: Jobs, launch: JobLauncher, comments: CommentPort 
     if (!review || review.comment) return;
     const at = now().toISOString();
     const workId = review.of;
-    const outcome = (change: Partial<NonNullable<Job["reviewJob"]>>) => jobs.setReviewJob(workId, { ...jobs.get(workId)?.reviewJob, id: job.id, at: jobs.get(workId)?.reviewJob?.at ?? at, ...change });
+    // A follow-up review of a new head (review.followUp) never replaces the work job's canonical review outcome.
+    const outcome = (change: Partial<NonNullable<Job["reviewJob"]>>) => {
+      if (!review.followUp) jobs.setReviewJob(workId, { ...jobs.get(workId)?.reviewJob, id: job.id, at: jobs.get(workId)?.reviewJob?.at ?? at, ...change });
+    };
     if (job.state !== "done") {
       const error = `the review job ${job.state === "blocked" ? "is blocked" : "failed"}`;
       jobs.setReview(job.id, { ...review, comment: { at, error } });
       outcome({ error });
+      emit(job, "no verdict");
       notify.send(`PR ${review.prUrl}: the review did not complete: ${error}. Job ${job.id}.`, false);
       return;
     }
@@ -205,6 +232,7 @@ export function reviewer(jobs: Jobs, launch: JobLauncher, comments: CommentPort 
       const reason = "the review was too large for ORBIT to read its verdict";
       jobs.setReview(job.id, { ...review, verdict: "no verdict", verdictReason: reason, comment: { at, error } });
       outcome({ verdict: "no verdict", verdictReason: reason, error });
+      emit(job, "no verdict");
       notify.send(`PR ${review.prUrl}: review done, no verdict, but ${error}`, true);
       return;
     }
@@ -212,6 +240,7 @@ export function reviewer(jobs: Jobs, launch: JobLauncher, comments: CommentPort 
     // The structured verdict is stored before anything is posted, and claims the posting before any await.
     jobs.setReview(job.id, { ...review, verdict, ...(reason ? { verdictReason: reason } : {}), comment: { at } });
     outcome({ verdict, ...(reason ? { verdictReason: reason } : {}) });
+    emit(job, verdict);
     await deliver(job.id);
   };
 
@@ -223,6 +252,10 @@ export function reviewer(jobs: Jobs, launch: JobLauncher, comments: CommentPort 
   });
   return {
     start,
+    // Subscribes to the structured review-completed event (src/follow-ups.ts).
+    onCompleted(listener: (e: ReviewCompleted) => void): void {
+      onCompleted.push(listener);
+    },
     // Retries comment parts that failed, at most MAX_DELIVERY_ATTEMPTS times each, RETRY_GAP_MS apart.
     async retry(): Promise<void> {
       for (const job of jobs.all()) {

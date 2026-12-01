@@ -1,4 +1,5 @@
 import type { Job, Jobs, TitleSource } from "./jobs.ts";
+import { isFollowUpJob } from "./jobs.ts";
 import { credential } from "./launcher.ts";
 import type { Notifier } from "./notify.ts";
 import { PART_CHARS, partMarker, splitText, wrapPart } from "./split-text.ts";
@@ -212,7 +213,7 @@ export function pullRequestOpener(jobs: Jobs, repos: Map<string, string>, pulls:
   };
 
   const handle = async (job: Job, summary: string): Promise<void> => {
-    if (job.kind === "research" || job.kind === "review") return;
+    if (job.kind === "research" || job.kind === "review" || isFollowUpJob(job)) return;
     const repo = job.launch?.routine ? repos.get(job.launch.routine) : undefined;
     if (!repo) return;
     const at = now().toISOString();
@@ -258,7 +259,8 @@ export function pullRequestOpener(jobs: Jobs, repos: Map<string, string>, pulls:
   };
   jobs.onSummary((job, fullText, complete) => {
     // Review and research jobs never open a pull request (a research job has no code branch and no project repository).
-    if (job.kind === "review" || job.kind === "research" || job.state !== "done" || job.pr) return;
+    // A merge-prep or review-repair job (src/follow-ups.ts) never opens one either: ORBIT's follow-up executor handles its branch.
+    if (job.kind === "review" || job.kind === "research" || isFollowUpJob(job) || job.state !== "done" || job.pr) return;
     // A partial summary is not acted on: git completes it and this listener runs again with the whole text.
     if (!complete && job.summary?.state !== "oversize") return;
     void handle(job, fullText ?? "").catch((err) => console.error(JSON.stringify({ at: new Date().toISOString(), pr: String(err) })));

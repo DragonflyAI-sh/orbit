@@ -2,7 +2,9 @@ name: Platform sync
 
 # Instance repos only (orbit, nova, ...: a repo with PLATFORM_COMMIT). Every hour, and on demand, brings this instance to the
 # newest agent-platform main with tools/sync-platform.sh, runs typecheck and tests, and opens (or updates) one pull request,
-# branch platform-sync. Merging stays a person's decision; the merge commit's own Delivery checks then gate the deploy.
+# branch platform-sync. A manual or API dispatch may pin the platform commit with the `ref` input (a full 40-character commit of
+# agent-platform; anything else is refused) and tag the run with `request` (ORBIT's platform-sync follow-up uses it to find its
+# run; docs/follow-up-policies.md). Scheduled runs take neither and sync to main, as before. Merging stays a person's decision; the merge commit's own Delivery checks then gate the deploy.
 # Needs the repository setting "Allow GitHub Actions to create and approve pull requests" (Settings > Actions > General).
 #
 # Token: the repository secret PLATFORM_SYNC_TOKEN (a fine-grained token for this repo with Contents, Pull requests and Workflows
@@ -14,6 +16,17 @@ on:
   schedule:
     - cron: "23 * * * *"
   workflow_dispatch:
+    inputs:
+      ref:
+        description: "agent-platform commit to sync to (full 40-character SHA). Empty: main."
+        required: false
+        default: ""
+      request:
+        description: "Optional request id, shown in the run name (letters, digits, dash; at most 40)."
+        required: false
+        default: ""
+
+run-name: "Platform sync ${{ inputs.ref || 'main' }}${{ inputs.request && format(' [{0}]', inputs.request) || '' }}"
 
 permissions:
   contents: write
@@ -38,13 +51,22 @@ jobs:
           else echo "::warning title=PLATFORM_SYNC_TOKEN not set::Using the built-in token. GitHub starts no Delivery checks for the pull request it opens (close and reopen it to start them), and platform changes to workflow files cannot be pushed. See docs/platform-sync.md."; fi
       - name: Bring the platform up to date
         id: sync
+        env:
+          REF_INPUT: ${{ inputs.ref }}
+          REQUEST_INPUT: ${{ inputs.request }}
         run: |
+          ref="main"
+          if [ -n "$REF_INPUT" ]; then
+            if ! printf '%s' "$REF_INPUT" | grep -Eq '^[0-9a-f]{40}$'; then echo "::error::ref must be a full 40-character lowercase commit id"; exit 1; fi
+            ref="$REF_INPUT"
+          fi
+          if [ -n "$REQUEST_INPUT" ] && ! printf '%s' "$REQUEST_INPUT" | grep -Eq '^[A-Za-z0-9-]{1,40}$'; then echo "::error::request must be letters, digits and dashes, at most 40"; exit 1; fi
           if [ ! -f PLATFORM_COMMIT ]; then echo "Not an instance repo; nothing to sync."; echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
           old="$(tr -d '[:space:]' < PLATFORM_COMMIT)"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -q -B platform-sync
-          tools/sync-platform.sh main
+          tools/sync-platform.sh "$ref"
           new="$(tr -d '[:space:]' < PLATFORM_COMMIT)"
           if git diff --cached --quiet; then echo "Already on agent-platform ${new:0:7}."; echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
           git commit -q -m "Sync platform ${new:0:7}" -m "agent-platform ${old:0:7}..${new:0:7}: https://github.com/DragonflyAI-sh/agent-platform/compare/${old}...${new}"

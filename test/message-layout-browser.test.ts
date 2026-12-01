@@ -174,7 +174,7 @@ for (const surface of ["assistant", "chat"] as const) {
     assert.equal(await page.$eval(`${sel} .msg.orbit .md pre code`, (e: Element) => e.textContent), "const x = 1;");
     assert.equal(await page.$$eval(`${sel} .msg.orbit .md table td`, (es: Element[]) => es.map((e) => e.textContent).join(",")), "1,2");
     assert.equal(await page.$$eval(`${sel} .msg.user .photos img`, (es: Element[]) => es.length), 1);
-    assert.deepEqual(await page.$$eval(`${sel} .proposal button`, (es: Element[]) => es.map((e) => e.textContent)), ["Confirm", "Cancel"]);
+    assert.deepEqual(await page.$$eval(`${sel} .proposal button`, (es: Element[]) => es.map((e) => e.textContent)), ["Start build", "Cancel"]);
     const pending = await page.$eval(`${sel} .msg:last-child`, (n: Element) => [...n.children].filter((c) => !c.matches(".mavatar, .mhead")).map((c) => c.textContent).join(""));
     assert.equal(pending, "Working…");
   });

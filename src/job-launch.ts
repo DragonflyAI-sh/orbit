@@ -1,4 +1,4 @@
-import type { Job, Jobs } from "./jobs.ts";
+import type { FollowUpLink, Job, Jobs } from "./jobs.ts";
 import { jobProgress } from "./job-progress.ts";
 import { processLaunches } from "./launch-evidence.ts";
 import type { LaunchTracker } from "./launch-evidence.ts";
@@ -32,7 +32,9 @@ export type LaunchResult = { code: number; body: unknown };
 // `lane`: the lane the confirmed proposal was made for. When given, a routine of the other lane is refused (a build proposal can never
 // launch on a research routine, or the reverse, even if the configuration changed after it was proposed). Absent: the owner's direct
 // /jobs/launch route and ORBIT's review launches, where the routine name alone decides.
-export type JobLauncher = (routineName: string, briefText: string, review?: NonNullable<Job["review"]>, work?: JobWorkLink, lane?: Lane) => Promise<LaunchResult>;
+// `followUp`: a merge-prep job ORBIT launches itself under the opt-in review-merge-prep policy (src/follow-ups.ts); it is marked in the
+// same write as its launch record and never opens a PR. Absent on every other path.
+export type JobLauncher = (routineName: string, briefText: string, review?: NonNullable<Job["review"]>, work?: JobWorkLink, lane?: Lane, followUp?: FollowUpLink) => Promise<LaunchResult>;
 
 // The research lane (src/research.ts): its own routines (never the build ones) and the runner tool the listener serves.
 export type ResearchLaunch = { routines: Map<string, Routine>; tool?: ResearchTool; unavailable?: string };
@@ -48,13 +50,13 @@ export function jobLauncher(deps: { jobs?: Jobs; control?: ControlRepo; routines
     const health = jobs!.health(job);
     return { ...job, health, progress: jobProgress(job, health) };
   };
-  return async (routineName, briefText, review, work, lane) => {
+  return async (routineName, briefText, review, work, lane, followUp) => {
     if (!jobs) return { code: 503, body: { error: "Jobs are not enabled." } };
     // A name in both lanes is refused outright (src/research.ts refuses that configuration too): never guess which lane was meant.
     if (routines.has(routineName) && researchRoutines.has(routineName)) return { code: 409, body: { error: `Routine ${routineName} is configured in both the build and the research lane; nothing was launched.` } };
     if (researchRoutines.has(routineName)) {
       if (lane === "build") return { code: 409, body: { error: `${routineName} is a research routine; a build launch cannot use it. Nothing was launched.` } };
-      if (review) return { code: 409, body: { error: "A review cannot run on a research routine. Nothing was launched." } };
+      if (review || followUp) return { code: 409, body: { error: `A ${review ? "review" : "merge-prep job"} cannot run on a research routine. Nothing was launched.` } };
       return launchResearch(researchRoutines.get(routineName)!, briefText, work);
     }
     if (lane === "research") {
@@ -71,15 +73,16 @@ export function jobLauncher(deps: { jobs?: Jobs; control?: ControlRepo; routines
     if ("error" in registered) return { code: 400, body: { error: registered.error } };
     inFlight.begin(id);
     try {
-      return await launchBuild(id, registered.token, routine, briefText, review, work);
+      return await launchBuild(id, registered.token, routine, briefText, review, work, followUp);
     } finally {
       inFlight.end(id);
     }
   };
 
-  async function launchBuild(id: string, token: string, routine: Routine, briefText: string, review?: NonNullable<Job["review"]>, work?: JobWorkLink): Promise<LaunchResult> {
+  async function launchBuild(id: string, token: string, routine: Routine, briefText: string, review?: NonNullable<Job["review"]>, work?: JobWorkLink, followUp?: FollowUpLink): Promise<LaunchResult> {
     if (!jobs || !control) throw new Error("unreachable: checked by the caller");
     if (review) jobs.setReview(id, review);
+    else if (followUp) jobs.setFollowUp(id, followUp);
     const launch: NonNullable<Job["launch"]> = { routine: routine.name, at: new Date().toISOString(), briefWords: briefWords(briefText) };
     // Recorded before the brief write, so ORBIT stopping during it leaves a launch record without a brief commit (provably never fired),
     // not a job with no launch record at all.
@@ -101,7 +104,7 @@ export function jobLauncher(deps: { jobs?: Jobs; control?: ControlRepo; routines
     // Persisted before the request is sent, so a fire cut off by a restart is recorded as started, never as not attempted. The dispatch
     // snapshot is made from this very text and brief, with the token replaced by its label (src/job-inputs.ts).
     const fireStartedAt = new Date().toISOString();
-    const dispatch = dispatchSnapshot({ at: fireStartedAt, lane: "build", origin: review ? "orbit-review" : work ? "chat-proposal" : "owner-route", proposal: work?.proposal, fireText: text, token, brief: briefText.trim() });
+    const dispatch = dispatchSnapshot({ at: fireStartedAt, lane: "build", origin: review ? "orbit-review" : followUp ? "orbit-follow-up" : work ? "chat-proposal" : "owner-route", proposal: work?.proposal, fireText: text, token, brief: briefText.trim() });
     Object.assign(launch, { fireStartedAt, toolCommitSent: commit, dispatch });
     jobs.setLaunch(id, launch);
     try {
