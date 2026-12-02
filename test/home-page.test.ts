@@ -5,10 +5,12 @@ import type { AddressInfo } from "node:net";
 import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { planOverview } from "../src/plan.ts";
+import { DEFAULT_PERSONA, personaPage } from "../src/persona.ts";
 import { sidebarView } from "../src/sidebar.ts";
 import { SIDEBAR_NOTES, PLAN_NOW } from "./helpers/shell-fixture.ts";
 import { isPagePath } from "./helpers/sessions-ui.ts";
 import { serveWebAsset } from "./helpers/web-assets.ts";
+import { smallJpeg } from "./jpeg-fixture.ts";
 
 // Home (docs/home.md): the landing view, a simplified presentation of the Assistant's one persistent conversation. The pure
 // helpers (routing, which message Home shows, the Conversation state region) are loaded from the page and always run; the page
@@ -25,6 +27,11 @@ const { pageFor, canonicalAddress } = new Function(`${block("routing")}; return 
   canonicalAddress: (path: string, search: string, hash: string) => string | null;
 };
 const { homeLatest } = new Function(`${block("home-latest")}; return { homeLatest };`)() as { homeLatest: (chunks: unknown[], busy: boolean) => { kind: string; id?: string } };
+const { homeWelcomeLines, homeWelcomeShown, homeWelcome } = new Function(`${block("home-welcome")}; return { homeWelcomeLines, homeWelcomeShown, homeWelcome };`)() as {
+  homeWelcomeLines: (name: unknown) => string[];
+  homeWelcomeShown: (view: unknown, chunks: unknown, sending: boolean) => boolean;
+  homeWelcome: (mk: unknown, name: unknown) => Node;
+};
 const { conversationState } = new Function(`${block("conversation-state")}; return { conversationState };`)() as { conversationState: (mk: unknown, items: unknown) => Node };
 
 test("routing: the root and unknown fragments open Home; #home is Home; #assistant and every other page keep their address", () => {
@@ -118,6 +125,31 @@ test("conversationState: an unobtrusive empty state with nothing to show; no sam
   assert.ok(!texts(box).includes("Nothing to show yet."));
 });
 
+test("homeWelcomeLines: the instance's own display name, or Welcome! without one; never a hard-coded name", () => {
+  assert.deepEqual(homeWelcomeLines("ORBIT"), ["Hi, I’m ORBIT.", "What would you like to work on today?"]);
+  assert.deepEqual(homeWelcomeLines("Nova"), ["Hi, I’m Nova.", "What would you like to work on today?"]);
+  assert.deepEqual(homeWelcomeLines("  Nova \n Two "), ["Hi, I’m Nova Two.", "What would you like to work on today?"], "whitespace collapsed");
+  for (const none of ["", "   ", undefined, null, 7]) assert.deepEqual(homeWelcomeLines(none), ["Welcome!", "What would you like to work on today?"], String(none));
+  assert.doesNotMatch(block("home-welcome"), /ORBIT|Nova/, "the welcome names no instance itself");
+  // Plain text: a name that looks like markup is written as text.
+  const box = homeWelcome(mk, "<b>x</b>") as unknown as Fake;
+  assert.deepEqual(texts(box), ["Hi, I’m <b>x</b>.", "What would you like to work on today?"]);
+  assert.equal(find(box, "b").length, 0);
+});
+
+test("homeWelcomeShown: only when loaded, with no message in any chunk, no archived turn, no reply running and no send waiting", () => {
+  const v = (extra: Record<string, unknown> = {}) => ({ busy: false, archivedChunks: 0, ...extra });
+  const msg = { id: "u1", role: "user", text: "q" };
+  assert.equal(homeWelcomeShown(v(), [], false), true);
+  assert.equal(homeWelcomeShown(v(), [{ seq: 1, messages: [] }], false), true, "an open chunk with no message is still empty");
+  assert.equal(homeWelcomeShown(null, [], false), false, "not loaded yet");
+  assert.equal(homeWelcomeShown(v(), [], true), false, "this page's send is waiting");
+  assert.equal(homeWelcomeShown(v({ busy: true }), [], false), false, "a reply is running");
+  assert.equal(homeWelcomeShown(v({ archivedChunks: 2 }), [], false), false, "archived history");
+  assert.equal(homeWelcomeShown(v(), [{ seq: 1, messages: [msg] }], false), false, "existing history");
+  assert.equal(homeWelcomeShown(v(), [{ seq: 0, messages: [msg] }, { seq: 1, messages: [] }], false), false, "a loaded archived chunk");
+});
+
 // ---- the page in a real browser ---------------------------------------------------------------------------------------
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -145,6 +177,13 @@ let release: () => void = () => {};
 let failNext: { code: number; error: string } | null = null;
 let replyExtra: (n: number) => Msg = () => ({});
 let projectReads: string[] = [];
+let pageHtml = html;
+let getGate: Promise<void> | null = null;
+let releaseGet: () => void = () => {};
+let getFails = 0;
+let uploads = 0;
+let postGate: Promise<void> | null = null;
+let releasePost: () => void = () => {};
 
 const view = () => ({
   session: { schema: 1, id: "assistant", createdAt: AT }, title: "Assistant", persisted: true, problems: [], busy, rev, archivedChunks: archived,
@@ -159,7 +198,7 @@ const server = createServer(async (req, res) => {
   const p = url.pathname;
   const json = (code: number, body: unknown) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
   const read = () => new Promise<any>((r) => { let d = ""; req.on("data", (c) => (d += c)); req.on("end", () => r(d ? JSON.parse(d) : {})); });
-  if (isPagePath(p)) { res.writeHead(200, { "content-type": "text/html" }); return res.end(html); }
+  if (isPagePath(p)) { res.writeHead(200, { "content-type": "text/html" }); return res.end(pageHtml); }
   if (serveWebAsset(p, res)) return;
   for (const f of ["gallery.js", "photos.js", "files.js"]) if (p === `/${f}`) { res.writeHead(200, { "content-type": "text/javascript" }); return res.end(readFileSync(new URL(`../src/web/${f}`, import.meta.url))); }
   if (p === "/avatar.png" || p === `/assistant/photos/${REF}`) { res.writeHead(200, { "content-type": "image/png" }); return res.end(avatar); }
@@ -176,9 +215,15 @@ const server = createServer(async (req, res) => {
   if (p === "/jobs") return json(200, { jobs: [] });
   if (p === "/threads") return json(200, { threads: [], notice: null });
   if (p === "/tasks/attention") return json(404, { error: "none" });
-  if (p === "/assistant") return json(200, { assistant: view() });
+  if (p === "/assistant") {
+    if (getGate) await getGate;
+    if (getFails > 0) { getFails--; return json(503, { error: "restarting" }); }
+    return json(200, { assistant: view() });
+  }
+  if (p === "/assistant/attachments" && req.method === "POST") { req.resume(); await new Promise((r) => req.on("end", r)); return json(201, { attachment: { id: `ph${++uploads}` } }); }
   if (p === "/assistant/messages" && req.method === "POST") {
     const body = await read();
+    if (postGate) await postGate;
     posts.push({ text: body.text, requestId: body.requestId });
     if (failNext) { const f = failNext; failNext = null; return json(f.code, { error: f.error, assistant: view() }); }
     const n = posts.length;
@@ -210,12 +255,19 @@ after(async () => { await browser?.close(); server.close(); });
 
 function reset() {
   owner = true; messages = []; cards = []; busy = false; rev = 1; archived = 0; posts = []; confirms = 0; gate = null; failNext = null; replyExtra = () => ({}); projectReads = [];
+  pageHtml = html; getGate = null; getFails = 0; postGate = null;
 }
 async function open(path = "/", viewport = { width: 1100, height: 760 }) {
   await page?.close();
   problems = [];
   page = await browser.newPage({ viewport });
   page.on("pageerror", (e: Error) => problems.push(e.message));
+  // Counts every time the welcome is put on the page, so a flash (shown, then removed) is caught, not only the final state.
+  await page.addInitScript(() => {
+    (window as any).__welcomes = 0;
+    new MutationObserver((ms) => { for (const m of ms) for (const n of m.addedNodes) if (n instanceof Element && n.classList.contains("homewelcome")) (window as any).__welcomes++; })
+      .observe(document, { childList: true, subtree: true });
+  });
   await page.goto(`${base}${path}`);
   await page.waitForFunction(() => document.readyState === "complete");
 }
@@ -500,4 +552,164 @@ test("browser: a viewer who is not the owner gets no Home or Assistant link and 
   assert.equal(await page.isVisible("#assistanttab"), false);
   assert.equal(await page.isVisible("#alog"), false);
   assert.equal(posts.length, 0);
+});
+
+// ---- Home's welcome for an empty conversation ---------------------------------------------------------------------------
+
+const welcome = () => page.evaluate(() => {
+  const w = document.querySelector("#alog > .homewelcome") as HTMLElement | null;
+  return { shown: Boolean(w && w.getClientRects().length), text: w ? w.innerText.trim().split(/\n+/) : null, count: (window as any).__welcomes as number, state: Boolean(document.querySelector("#alog > .convstate")) };
+});
+
+test("browser: an empty conversation opens on the welcome, with the instance's name, in place of the empty Conversation state", { skip }, async () => {
+  reset();
+  await open("/");
+  await until(`document.querySelector("#alog > .homewelcome")`);
+  let w = await welcome();
+  assert.deepEqual(w.text, ["Hi, I’m ORBIT.", "What would you like to work on today?"]);
+  assert.equal(w.shown, true);
+  assert.equal(w.state, false, "the empty Conversation state card is replaced");
+  assert.equal(w.count, 1);
+  assert.doesNotMatch((await seen()).text!, /Nothing to show yet/);
+  // Another instance: the name it is served with, never ORBIT.
+  pageHtml = personaPage(html, { ...DEFAULT_PERSONA, name: "Nova", owner: "Sam", dir: "" });
+  await open("/");
+  await until(`document.querySelector("#alog > .homewelcome")`);
+  w = await welcome();
+  assert.deepEqual(w.text, ["Hi, I’m Nova.", "What would you like to work on today?"]);
+  // No name on the page: Welcome!
+  pageHtml = html.replace(/<span class="wordmark">[^<]*<\/span>/, `<span class="wordmark"></span>`);
+  await open("/");
+  await until(`document.querySelector("#alog > .homewelcome")`);
+  assert.deepEqual((await welcome()).text, ["Welcome!", "What would you like to work on today?"]);
+  // Home only: the Assistant keeps its own empty note.
+  await page.click("#assistanttab");
+  await until(`document.body.dataset.tab === "assistant"`);
+  assert.equal((await welcome()).shown, false);
+  assert.match((await seen()).text!, /The Assistant conversation is empty/);
+  assert.deepEqual(problems, []);
+});
+
+test("browser: no welcome while loading, with existing or archived history, or while a reply runs elsewhere; none through a reconnect", { skip }, async () => {
+  reset();
+  // Loading: nothing until the conversation is read.
+  getGate = new Promise<void>((r) => { releaseGet = () => { getGate = null; r(); }; });
+  await open("/");
+  await page.waitForTimeout(300);
+  assert.deepEqual(await welcome(), { shown: false, text: null, count: 0, state: false });
+  releaseGet();
+  await until(`document.querySelector("#alog > .homewelcome")`);
+  // Existing history: never shown, not even for a moment, including across a failed read (a restart) and the next good one.
+  messages = [{ id: "u0", role: "user", at: AT, text: "Earlier question" }, { id: "a0", role: "assistant", at: AT, text: "Earlier answer", status: "done" }];
+  await open("/");
+  await until(`document.querySelector("#alog [data-latest]")`);
+  getFails = 1;
+  await page.click("#assistanttab");
+  await until(`document.body.dataset.tab === "assistant"`);
+  await page.click("#hometab");
+  await until(`document.body.dataset.tab === "home"`);
+  await page.waitForTimeout(300);
+  let w = await welcome();
+  assert.equal(w.count, 0);
+  assert.equal(w.state, true, "a conversation with history keeps the Conversation state region");
+  assert.deepEqual((await seen()).visible, ["orbit: Earlier answer"]);
+  // Archived history only: not empty.
+  messages = []; archived = 3; rev++;
+  await open("/");
+  await until(`document.querySelector("#alog .homeidle")`);
+  w = await welcome();
+  assert.equal(w.count, 0);
+  assert.match((await seen()).text!, /Earlier turns are kept/);
+  // A reply running on another device with nothing stored to show: no welcome; when it ends empty and idle, the welcome.
+  archived = 0; busy = true; rev++;
+  await open("/");
+  await until(`document.querySelector("#alog .homeidle")`);
+  assert.equal((await welcome()).count, 0);
+  busy = false; rev++;
+  await page.click("#assistanttab");
+  await page.click("#hometab");
+  await until(`document.querySelector("#alog > .homewelcome")`);
+  assert.deepEqual(problems, []);
+});
+
+test("browser: a valid send hides the welcome at once, before ORBIT answers, by button, keyboard and photo-only send, and it never flashes back", { skip }, async () => {
+  for (const how of ["button", "enter"] as const) {
+    reset();
+    await open("/");
+    await until(`document.querySelector("#alog > .homewelcome")`);
+    // The send's request is held before anything is stored, then the reply is held as pending (busy) before it finishes.
+    postGate = new Promise<void>((r) => { releasePost = () => { postGate = null; r(); }; });
+    hold();
+    await page.fill("#ainput", `hello by ${how}`);
+    if (how === "button") await page.click("#asend"); else await page.press("#ainput", "Enter");
+    await until(`!document.querySelector("#alog > .homewelcome")`);
+    let w = await welcome();
+    assert.equal(w.shown, false, `${how}: hidden while the request has not been answered`);
+    assert.equal(posts.length, 0, "ORBIT has not even received it yet");
+    assert.deepEqual((await seen()).visible, ["orbit: Working…"]);
+    releasePost();
+    for (let i = 0; i < 50 && posts.length === 0; i++) await page.waitForTimeout(20);
+    assert.equal(posts.length, 1);
+    await page.waitForTimeout(200);
+    assert.equal((await seen()).status, "Waiting for the reply…");
+    assert.equal((await welcome()).shown, false, `${how}: hidden while the reply is pending (busy)`);
+    release();
+    await until(`document.querySelector("#alog [data-latest]")?.innerText.includes("Reply number 1")`);
+    w = await welcome();
+    assert.equal(w.shown, false);
+    assert.equal(w.count, 1, `${how}: shown once at open, never again through submit, pending, busy and the reply`);
+    assert.deepEqual(problems, []);
+  }
+  // A photo with no text: the same, hidden the moment it is sent.
+  reset();
+  await open("/");
+  await until(`document.querySelector("#alog > .homewelcome")`);
+  await page.setInputFiles("#apick", [{ name: "a.jpg", mimeType: "image/jpeg", buffer: smallJpeg(1) }]);
+  await until(`!document.getElementById("asend").disabled`);
+  assert.equal((await welcome()).shown, true, "adding a photo is not a send");
+  postGate = new Promise<void>((r) => { releasePost = () => { postGate = null; r(); }; });
+  await page.click("#asend");
+  await until(`!document.querySelector("#alog > .homewelcome")`);
+  assert.equal(posts.length, 0);
+  releasePost();
+  await until(`document.querySelector("#alog [data-latest]")?.innerText.includes("Reply number 1")`);
+  assert.equal((await welcome()).count, 1, "photo-only: never shown again");
+  assert.deepEqual(problems, []);
+  // An empty submit is not a send: the welcome stays.
+  reset();
+  await open("/");
+  await until(`document.querySelector("#alog > .homewelcome")`);
+  await page.fill("#ainput", "   ");
+  await page.press("#ainput", "Enter");
+  await page.waitForTimeout(200);
+  assert.equal((await welcome()).shown, true);
+  assert.equal(posts.length, 0);
+});
+
+test("browser: a refused send on an empty conversation brings the welcome back, with the error still showing and the text kept", { skip }, async () => {
+  reset();
+  await open("/");
+  await until(`document.querySelector("#alog > .homewelcome")`);
+  failNext = { code: 400, error: "That message could not be sent." };
+  postGate = new Promise<void>((r) => { releasePost = () => { postGate = null; r(); }; });
+  await send("refused first message");
+  await until(`!document.querySelector("#alog > .homewelcome")`);
+  releasePost();
+  await until(`document.getElementById("astatus").classList.contains("bad")`);
+  await until(`document.querySelector("#alog > .homewelcome")`);
+  const w = await welcome();
+  assert.equal(w.shown, true, "still empty and idle: the welcome is back");
+  const s = await seen();
+  assert.equal(s.status, "That message could not be sent.");
+  assert.equal(await page.getAttribute("#astatus", "role"), "alert");
+  assert.equal(await page.isVisible("#astatus"), true, "the error is not covered");
+  assert.deepEqual(s.visible, [], "the refused send's bubbles are gone");
+  assert.equal(await page.inputValue("#ainput"), "refused first message");
+  // Refused because a reply started elsewhere: not idle, so no welcome.
+  failNext = { code: 409, error: "The Assistant is busy with another reply." };
+  busy = true;
+  await page.evaluate(() => (document.getElementById("aform") as HTMLFormElement).requestSubmit());
+  await until(`document.getElementById("astatus").textContent === "The Assistant is busy with another reply."`);
+  assert.equal((await welcome()).shown, false);
+  assert.deepEqual(problems, []);
 });

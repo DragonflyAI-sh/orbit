@@ -996,6 +996,10 @@
   .convstate .cstate-empty { margin: 2px 0 0; font-size: var(--text-xs); }
   .convstate ul { margin: 4px 0 0; padding-left: 18px; color: var(--fg); }
   .convstate a { color: var(--accent-2); }
+  .homewelcome { padding: var(--space-3) 0; overflow-wrap: anywhere; }
+  .homewelcome p { margin: 0; }
+  .homewelcome .hw-hi { font-size: var(--text-xl); font-weight: 600; color: var(--fg); }
+  .homewelcome .hw-ask { margin-top: 4px; color: var(--muted); }
   /* The page tabs: a segmented control (navigation, so it looks unlike the action buttons). The track is a quiet surface;
      the current page is a raised card segment in bold with ORBIT's gradient as an underline, and aria-current="page" says
      the same to assistive technology. Other tabs tint on hover. */
@@ -5109,6 +5113,28 @@
   }
   // </conversation-state>
 
+  // <home-welcome>
+  // Home's welcome (docs/home.md): two plain lines in place of the Conversation state region, shown only while the conversation
+  // is truly empty and nothing is on its way. `name` is the instance's own display name as the page shows it (the header
+  // wordmark, set from the persona at serve time); with none the first line is "Welcome!". Text only, never markup.
+  function homeWelcomeLines(name) {
+    const n = typeof name === "string" ? name.replace(/\s+/g, " ").trim().slice(0, 60) : "";
+    return [n ? `Hi, I’m ${n}.` : "Welcome!", "What would you like to work on today?"];
+  }
+  // Whether Home shows the welcome: the conversation is loaded (`view`), holds no message in any chunk the page has (`chunks`:
+  // active and loaded archived ones) and no archived turn on the server, no reply is running (here or on another device), and
+  // this page is not waiting for its own send.
+  function homeWelcomeShown(view, chunks, sending) {
+    if (!view || sending || view.busy) return false;
+    if (typeof view.archivedChunks === "number" && view.archivedChunks > 0) return false;
+    return !(chunks || []).some((c) => (c.messages || []).length > 0);
+  }
+  function homeWelcome(mk, name) {
+    const [hi, ask] = homeWelcomeLines(name);
+    return mk("section", { className: "homewelcome", ariaLabel: "Welcome" }, mk("p", { className: "hw-hi", textContent: hi }), mk("p", { className: "hw-ask", textContent: ask }));
+  }
+  // </home-welcome>
+
   // <assistant-order>
   // Whether a server answer may replace the one drawn. ORBIT's `rev` only ever grows, across restarts and deploys too (it carries an
   // epoch raised at every start: src/assistant-store.ts), so an answer with a lower `rev` is older than what is drawn (a slow poll,
@@ -5160,7 +5186,11 @@
     // While this page's own send waits, an answer that does not hold that turn yet (a poll that left before the send) never
     // puts the previous reply back on Home: it says a reply is in progress instead.
     const latest = asending && !view.busy ? { kind: "waiting" } : homeLatest(view.chunks.slice().sort((a, b) => a.seq - b.seq), view.busy);
-    specs.push({ key: "home:state", sig: "", build: () => { const n = conversationState(el, []); n.classList.add("homeonly"); return n; } });
+    // A truly empty, idle conversation gets the welcome in place of the empty Conversation state region.
+    if (homeWelcomeShown(view, chunks, asending)) {
+      const name = document.querySelector(".brand .wordmark")?.textContent || "";
+      specs.push({ key: "home:welcome", sig: name, build: () => { const n = homeWelcome(el, name); n.classList.add("homeonly"); return n; } });
+    } else specs.push({ key: "home:state", sig: "", build: () => { const n = conversationState(el, []); n.classList.add("homeonly"); return n; } });
     if (latest.kind !== "reply") {
       const t = latest.kind === "waiting" ? "A reply is in progress. It shows here as soon as ORBIT has it."
         : latest.kind === "unanswered" ? "The newest message has no reply yet."
@@ -5276,7 +5306,7 @@
     alog.append(localMessage(el, "user", true, "sending", photoIds.length ? `${text}${text ? "\n" : ""}📷 ${photoIds.length} photo${photoIds.length === 1 ? "" : "s"}` : text), working);
     // Home shows the reply being written in place of the last one, and no note about a missing reply.
     markLatest(null, working);
-    for (const n of alog.querySelectorAll(":scope > .homeidle")) n.remove();
+    for (const n of alog.querySelectorAll(":scope > .homeidle, :scope > .homewelcome")) n.remove();
     alog.scrollTop = alog.scrollHeight;
     // One id per send: if the browser repeats the request after a dropped connection, ORBIT refuses the repeat instead of running it.
     const bytes = new Uint8Array(16);
