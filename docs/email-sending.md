@@ -103,6 +103,29 @@ Both instances get the same code from this repo; nothing in the instance repos h
 - Confirmation is **web only**: Discord turns may propose (the reply says a proposal waits on the web page), but cannot confirm.
 - To roll back: switch sending off on the page, or remove `ORBIT_EMAIL_SEND` and restart. Drafts keep working either way.
 
+## Who can start a send
+
+Only an owner turn (chat, the Assistant, or the owner's Discord) is offered `email_propose_send`, and even then it only makes a card.
+Supervised and automatic task turns (the task runner, which the follow-up schedule starts) and the supervisor wake are offered only
+read-only tools, so the propose tool is withheld there and a call to it is refused before any proposal exists
+(`test/email-send-scope.test.ts`). Text in an email, a task's output or a job's result can never confirm a card.
+
+## Activation and verification checklist (each instance separately)
+
+Minimum permission: the Gmail app password the Email integration already holds (IMAP + SMTP submission). No OAuth scope and no new
+Google permission are added; with sending off, the same credential is only used to read and to save drafts.
+
+1. Operator: set `ORBIT_EMAIL_SEND=on` in that instance's environment (ORBIT: admin install; Nova: standard install) and restart it.
+   Verify: the startup log says `email-send: built (off until the owner switches it on)`; without the variable it says `not built`.
+2. Owner (Rai on ORBIT, Jackie on Nova), on that instance's own web page: Integrations → Email → Sending, type the connected address,
+   "Switch sending on". Verify: `GET /integrations.json` shows the email item with `sending.enabled: true` and the address; a failed
+   sign-in leaves it off with the reason (nothing is sent by the check).
+3. Optional end-to-end check, done by the owner only: ask for an email to your own address, read the card (From, To, Cc, "Sent to
+   exactly", Subject, Body), and press Confirm. Verify the card settles as "accepted by Gmail for delivery" and the message appears
+   in Gmail's Sent folder. Cancel a second card and confirm it never sends.
+4. Switching on one instance never affects the other: each keeps its consent and ledger in its own state directory.
+5. Roll back: "Switch sending off" (or Disconnect) on the page, or remove `ORBIT_EMAIL_SEND` and restart. Drafts keep working.
+
 ## Files
 
 `src/smtp.ts` (transport), `src/email-send.ts` (checks, proposal, confirmation, ledger, tool), `src/server.ts` (routes and card

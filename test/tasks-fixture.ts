@@ -65,14 +65,14 @@ export function driver() {
   return { model, seen, outputs, ctl };
 }
 
-export function stack(o: { dir?: string; turnsMax?: number; vault?: Record<string, string>; taskVault?: TaskVaultPort; followUps?: boolean; extra?: () => Partial<Parameters<typeof buildServer>[0]> } = {}) {
+export function stack(o: { dir?: string; turnsMax?: number; vault?: Record<string, string>; taskVault?: TaskVaultPort; followUps?: boolean; extra?: (ctx: Parameters<NonNullable<NonNullable<Parameters<typeof rig>[0]>["extra"]>>[0]) => Partial<Parameters<typeof buildServer>[0]> } = {}) {
   const dir = o.dir ?? mkdtempSync(join(tmpdir(), "orbit-tasks-srv-"));
   const d = driver();
   const tasks: Tasks = taskStore(taskFile(dir));
   const attachments = attachmentStore(join(dir, "attachments"));
   // The follow-up scheduler, when switched on: never on a timer here (tickMs 0); the test ticks it.
   const sched = { current: undefined as TaskScheduler | undefined };
-  const x = rig({ dir, model: d.model, ...(o.vault ? { vault: o.vault } : {}), extra: () => ({ assistantDir: join(dir, "assistant"), tasks, attachments, ...(o.taskVault ? { taskVault: o.taskVault } : {}), ...(o.turnsMax ? { taskTurnsMax: o.turnsMax } : {}), ...(o.followUps ? { taskFollowUps: { enabled: true, tickMs: 0, onScheduler: (s: TaskScheduler) => (sched.current = s) } } : {}), ...(o.extra?.() ?? {}) }) });
+  const x = rig({ dir, model: d.model, ...(o.vault ? { vault: o.vault } : {}), extra: (ctx) => ({ assistantDir: join(dir, "assistant"), tasks, attachments, ...(o.taskVault ? { taskVault: o.taskVault } : {}), ...(o.turnsMax ? { taskTurnsMax: o.turnsMax } : {}), ...(o.followUps ? { taskFollowUps: { enabled: true, tickMs: 0, onScheduler: (s: TaskScheduler) => (sched.current = s) } } : {}), ...(o.extra?.(ctx) ?? {}) }) });
   const assistantTool = async (name: string, args: unknown) => {
     const before = d.outputs.length;
     const r = await x.api("/assistant/messages", "POST", { text: `tool: ${name} ${JSON.stringify(args)}` });
