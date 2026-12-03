@@ -23,6 +23,13 @@ session, model mode or API: it sends with the Assistant's composer to `POST /ass
   `image`, `timeline`, `next`, `file`, `link`), writes every label as text and keeps a link only when it stays on this page.
   In this first pass nothing feeds it, so it shows its quiet empty state ("Nothing to show yet."). It never infers anything
   from reply text, calls a model or stores anything.
+- **The welcome** (`<home-welcome>` in `src/web/index.html`), in place of the Conversation state region while the conversation
+  is truly empty: two plain lines, "Hi, I’m <name>." (the instance's display name as the header wordmark shows it, set from the
+  persona; "Welcome!" when there is none) and "What would you like to work on today?". It shows only once the conversation is
+  loaded, holds no message (archived turns included), no reply is running here or on another device, and this page is not
+  waiting for its own send. A valid send (Send, Enter, or photos only) removes it at once, before ORBIT answers; it does not
+  come back while the reply is pending or being written, and comes back after a refused send only if the conversation is still
+  empty and idle (the error stays in the status line). A failed read (a restart, a dropped connection) changes nothing drawn.
 - Warnings about the conversation itself (kept in memory only, unreadable stored files) show on Home as on the Assistant.
   The Assistant's task-attention strip, the context divider and "Load earlier messages" are Assistant-only. (Whether Home
   should also show tasks that need attention is an open product question; for now they are seen on `/#assistant`.)
@@ -72,19 +79,23 @@ fresh open of `/`, the page is Home.
 
 ## Tests
 
-`test/home-page.test.ts`. Always run: the routing table, the page-link order, `homeLatest` and `conversationState` (empty
-state, no sample data, text-only labels, same-page links only). In Playwright's Chromium against a scripted fake of ORBIT's
+`test/home-page.test.ts`. Always run: the routing table, the page-link order, `homeLatest`, `conversationState` (empty
+state, no sample data, text-only labels, same-page links only), and the welcome's copy (name, "Welcome!" fallback, text only)
+and when it shows. In Playwright's Chromium against a scripted fake of ORBIT's
 routes (skipped without Playwright): Home as the default with the menu order; deep links, reload, Back/Forward and the
 logo; consecutive sends from Home showing only the newest reply while the Assistant keeps every turn, also after a reload; a
 send held open across switches (one request, no duplicate, draft kept); a reply in progress from another device; a refused
 send; a card and a gallery on the newest reply, present once and confirmed once; sidebar and project parity at desktop and
-320 px; the kept scroll position; and a non-owner falling back to Sessions.
+320 px; the kept scroll position; a non-owner falling back to Sessions; and the welcome: the served persona's name or the
+fallback, none while loading, with existing or archived history, through a failed read or while a reply runs elsewhere, hidden
+before the send's request is answered (button, Enter, photo only) and never flashed back through pending and busy, and back
+after a refused send on an empty conversation with the error showing.
 
 Not covered automatically: a real model streaming into a pending reply (the fake stores the reply when released), real
 iPhone Safari, and screen-reader output. Manual checks on a deployed ORBIT, as the owner:
 
 1. Open `/`: Home is selected, first in the links; the newest Assistant reply shows with no history; the Conversation state
-   region says "Nothing to show yet."
+   region says "Nothing to show yet." (With an empty conversation, the welcome shows instead, with the instance's name.)
 2. Send a message from Home, switch to the Assistant while "Working…" shows, then back: one prompt, one reply.
 3. Open `/#assistant`: the prompt sent from Home is in the transcript.
 4. On a phone, open the sidebar from Home and from the Assistant, pick a project in one and check the other.

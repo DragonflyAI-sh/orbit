@@ -67,7 +67,7 @@ const view = (page: any) => page.evaluate(() => ({
 const drawn = {
   assistant: () => document.body.dataset.tab === "assistant" && /\S/.test(document.getElementById("alog")!.innerText),
   // Home (docs/home.md): the Assistant's conversation showing its newest reply, or its idle note, and the Conversation state region.
-  home: () => document.body.dataset.tab === "home" && !!document.querySelector("#alog > .convstate") && /\S/.test(document.getElementById("alog")!.innerText),
+  home: () => document.body.dataset.tab === "home" && !!document.querySelector("#alog > .convstate, #alog > .homewelcome") && /\S/.test(document.getElementById("alog")!.innerText),
   jobs: () => document.body.dataset.tab === "jobs" && !!document.querySelector("#jobs .jlistview .jstatus") && /\S/.test(document.querySelector("#jobs .jstatus")!.textContent!),
   job: () => document.body.dataset.tab === "jobs" && !!document.querySelector("#jobs .jdetail h2"),
   sessions: () => document.body.dataset.tab === "chat" && !document.getElementById("log")!.hidden && /\S/.test(document.getElementById("tstatus")!.textContent! + document.getElementById("log")!.innerText + document.getElementById("sesstitle")!.textContent!),
