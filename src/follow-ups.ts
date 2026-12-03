@@ -563,22 +563,69 @@ export const MAX_REPAIR_FINDINGS = 8;
 
 export type Triage = { actionable: true; findings: string; items: number } | { actionable: false; blocker: string; decision: string };
 
+// The findings of a review's `## Findings` section, one per entry, and the prose around them.
+//
+// A finding starts at a list marker in the first column ("1." or "-"). Lines indented under it (its sub-points, examples, a suggested
+// fix) and the lines that follow it without a blank line belong to it. When the section numbers its findings, only the numbered
+// entries are findings: an unnumbered list elsewhere (for example "the other claims match: - ...") is prose. A section with no list
+// at all is one finding. `prose` is everything outside the findings: the reviewer's closing remarks, which describe what was checked
+// and are not something to repair.
+export function findingItems(findings: string): { items: string[]; prose: string } {
+  const lines = findings.split("\n");
+  const marker = (l: string) => (/^\d+[.)]\s+\S/.test(l) ? "n" : /^[-*]\s+\S/.test(l) ? "b" : "");
+  const numbered = lines.some((l) => marker(l) === "n");
+  const starts = (l: string) => marker(l) === (numbered ? "n" : "b");
+  if (!lines.some(starts)) return { items: [findings.trim()].filter(Boolean), prose: "" };
+  const items: string[] = [];
+  const prose: string[] = [];
+  let cur: string[] | undefined;
+  let blank = false;
+  for (const l of lines) {
+    if (starts(l)) {
+      if (cur) items.push(cur.join("\n"));
+      cur = [l];
+    } else if (!l.trim()) {
+      blank = true;
+      continue;
+    } else if (cur && (/^\s/.test(l) || !blank)) cur.push(l);
+    else {
+      // A paragraph in the first column after a blank line ends the finding before it.
+      if (cur) items.push(cur.join("\n"));
+      cur = undefined;
+      prose.push(l);
+    }
+    blank = false;
+  }
+  if (cur) items.push(cur.join("\n"));
+  return { items, prose: prose.join("\n") };
+}
+
+// A sentence that says a risk is absent ("I found no security problems", "the token handling is unchanged") is not a finding about it.
+const ASSURANCE = /\b(no|not|none|never|nothing|without|unchanged|unaffected)\b/i;
+
 // Whether a verified blocking review can go to one bounded repair job. Reads only the persisted review summary's `## Findings` section
 // (runner-reported prose, so it only ever narrows what ORBIT does: anything unclear goes to Rai). Deterministic.
+//
+// Each finding is judged on its own text, sub-points included. The prose around the findings is judged too, but a sentence there that
+// only says a risk is absent does not count: a reviewer's "I found no security problems" must not send a typo fix to Rai.
 export function triageFindings(summary: string | undefined): Triage {
   const decide = "fix it yourself, or launch a job with the direction you want";
   if (!summary) return { actionable: false, blocker: "the review's summary is not on record, so its findings cannot be checked", decision: decide };
   const findings = reviewFindings(summary);
   if (!findings) return { actionable: false, blocker: "the blocking review has no `## Findings` section, so there is nothing scoped to repair", decision: decide };
   if (findings.endsWith("…")) return { actionable: false, blocker: "the findings are too long for one bounded repair", decision: "split the work, or launch a job with the parts you want fixed" };
-  const items = findings.split("\n").filter((l) => /^\s*(?:[-*]|\d+[.)])\s+\S/.test(l)).length || 1;
-  if (items > MAX_REPAIR_FINDINGS) return { actionable: false, blocker: `the review lists ${items} findings, more than one bounded repair takes (${MAX_REPAIR_FINDINGS})`, decision: "split the work, or launch a job with the parts you want fixed" };
-  const risky = RISKY.exec(findings);
+  const { items, prose } = findingItems(findings);
+  if (items.length > MAX_REPAIR_FINDINGS) return { actionable: false, blocker: `the review lists ${items.length} findings, more than one bounded repair takes (${MAX_REPAIR_FINDINGS})`, decision: "split the work, or launch a job with the parts you want fixed" };
+  const sentences = prose.split(/(?<=[.!?])\s+|\n/).filter((x) => x.trim());
+  const riskyItem = items.map((x) => RISKY.exec(x)).find(Boolean);
+  const risky = riskyItem ?? sentences.filter((x) => !ASSURANCE.test(x)).map((x) => RISKY.exec(x)).find(Boolean);
   if (risky) return { actionable: false, blocker: `a finding concerns "${risky[0].toLowerCase()}" (security, access, credentials, CI or protection, data or a behaviour change), which ORBIT does not repair on its own`, decision: "decide whether and how that behaviour should change, then fix it or launch a job with your direction" };
-  const direction = DIRECTION.exec(findings);
+  // Code the reviewer quotes is not the reviewer asking: a function called `decide` is not a request for a decision. (The risky
+  // words above are still matched in quoted code: a finding that names `token` handling goes to Rai.)
+  const direction = items.map((x) => DIRECTION.exec(x.replace(/`[^`\n]*`/g, "`code`"))).find(Boolean);
   if (direction) return { actionable: false, blocker: `a finding asks for direction or is uncertain ("${direction[0].trim().slice(0, 40)}")`, decision: "say which direction to take (reply by launching a job with it), or close the PR" };
-  if (!LOCATED.test(findings)) return { actionable: false, blocker: "the findings name no file or line, so the fix is not clearly scoped", decision: decide };
-  return { actionable: true, findings, items };
+  if (!items.some((x) => LOCATED.test(x))) return { actionable: false, blocker: "the findings name no file or line, so the fix is not clearly scoped", decision: decide };
+  return { actionable: true, findings, items: items.length };
 }
 
 // A fenced block that the text inside cannot close.
