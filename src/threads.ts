@@ -92,6 +92,10 @@ export type Card = {
   createdAt: string;
   expiresAt: string;
   decidedAt?: string;
+  // Who decided a confirmed card (docs/confirmations.md): "auto" when the confirmation policy ran it without a click, with the reason
+  // shown to the owner. Absent on a card the owner clicked (and on every card stored before the policy existed).
+  decidedBy?: "auto";
+  autoWhy?: string;
   // Display data (masked). `brief` and `text` can be long.
   routine?: string;
   // "research" on a research_launch card; absent on build launch cards.

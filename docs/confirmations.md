@@ -1,0 +1,119 @@
+# Confirmations
+
+Code: `src/confirm-policy.ts` (the policy), `src/auto-run.ts` (the tool wrapper), `src/server.ts` (`runLaunch`, `settleAuto`, `decideProposal`, `POST /agui`), `src/a2ui.ts` (card surfaces), `src/agui.ts` (AG-UI events), `src/web/a2ui.js` (the page's renderer), `src/thread-service.ts` (`adopt`, `claim`). Tests: `test/confirmations.test.ts`.
+
+## What changed
+
+Every action with an effect outside the conversation used to end at a card with Confirm and Cancel. Most of those clicks told the owner nothing new: he had just asked for the thing, in his own conversation. The confirmation policy keeps the click where a mistake is costly or cannot be taken back, and drops it elsewhere.
+
+| Action | Before | Now |
+|---|---|---|
+| Start a job (`job_launch`, `research_launch`) | card | runs straight away, within the launch limit |
+| Steer a job (`job_steer`) | card | runs straight away |
+| Protected vault edit, research report save (`vault_edit`) | card | runs straight away |
+| Gmail labels add, remove, create (`email_labels`) | card | runs straight away |
+| Mark email as read (`email_mark_read`) | card | runs straight away |
+| Send an email (`email_send`) | card | card, always |
+| Restart, deploy, rollback, vault refresh, config change (`ops_admin`) | card | card, always |
+| OS updates, reboot, Funnel (`ops_sys`) | card | card, always |
+| Workspace write, patch, command and activation (`workspace_op`) | card | card, always |
+
+"Always" is a floor in code (`ALWAYS_ASK`): configuration cannot make those kinds automatic.
+
+A launch still asks when:
+
+- the brief closely matches a job from the last 24 hours (the duplicate warning),
+- ORBIT proposed it itself (an auto-fix launch; those do not come from a tool call in the owner's turn),
+- the launch limit is reached.
+
+## What did not change
+
+An automatic run is the same code path as a click, minus the click. `settleAuto` applies every gate the confirm route applies:
+
+- the turn is the owner's (tools are only offered to the owner, and the wrapper is only installed for him);
+- the `proposals` port, the kind's own port, and the admin install for job kinds (`src/policy.ts`);
+- the proposal is bound to the conversation it was made in, and its card is stored there first;
+- single use: the proposal store's `take()` and the card's open → confirmed compare-and-set;
+- the service's own re-validation (vault pipeline, Gmail account and mailbox checks, digest of the held action);
+- the work-session link, the job record, the audit line (`auto-confirm:<action>`).
+
+The card records who decided: `decidedBy: "auto"` and `autoWhy`, the plain reason shown to the owner. A card the owner clicked has neither.
+
+The tools are not edited (`src/chat-tools.ts` is pinned). `withAutoRun` wraps them, as `withDuplicateWarning` does. The model's tool result then says what happened:
+
+- `status: "done"` or `"failed"`, `confirmation.needed: false`, and the real `outcome`: it already ran;
+- `status: "pending-confirmation"`, `confirmation.needed: true`, `confirmation.why`: a card is waiting.
+
+## Launch limit
+
+At most `ORBIT_AUTO_LAUNCHES_PER_DAY` automatic launches in any 24 hours (default 12, 0 to 200). The next launch gets a card that says so. The count is kept in `<state>/auto-confirm.json`; without a state directory it is in memory and a restart clears it.
+
+This is the usage cap from the bounded-iteration decision (approve work once, within a budget). It is per install, not per task.
+
+## Configuration
+
+Trusted server-side configuration only, read at startup:
+
+| Variable | Meaning |
+|---|---|
+| `ORBIT_AUTO_CONFIRM` | unset: the default kinds. `off`: every proposal asks, as before. A comma-separated list of kinds: only those. Naming an always-ask kind is reported on `/status` and ignored. |
+| `ORBIT_AUTO_LAUNCHES_PER_DAY` | the launch limit. |
+
+`buildServer` takes the policy as `confirmations`. Without it every proposal asks; the existing tests run that way.
+
+## Supervised tasks
+
+A task still asks its supervisor with `task_request`. For a job request the Assistant calls `job_launch` and links the launch with `task_respond link_proposal`, as before. The launch now runs under the policy instead of waiting for a card, and a launch the policy already started can still be linked: the routine and brief binding checks are the same, and a proposal still answers one request only. The request's status goes straight to `confirmed` and then `running`.
+
+A supervised (background) task turn is still offered read-only tools only, so nothing runs automatically from a task's own turn.
+
+## Cards (A2UI)
+
+Each card is described as one A2UI v1.0 `createSurface` message over the basic catalog (`src/a2ui.ts`) and sent with the thread view as `card.a2ui`. The description is built from the stored, masked card, never from model text.
+
+- Open card: title, one-line summary, warnings, the details, the question, and two buttons in plain words ("Send email" / "Don't send"). The confirm button's action is the event `proposal_confirm` with `{proposalId, digest}`; cancel is `proposal_cancel`.
+- Settled card: no buttons, and a status line ("Job started. Done for you, no click needed: you asked for this job in this conversation. Now: running.").
+
+A surface carries no authority. `proposalActionOf` accepts only those two events for that card's own surface; the page turns them into the same owner-checked `POST /chat/proposals/:id/confirm` and `/cancel`.
+
+## AG-UI
+
+Code: `src/agui.ts` (parsing and events, pure), the `POST /agui` route in `src/server.ts`. AG-UI spec 1.0, written by hand.
+
+One run is one `POST /agui` with a RunAgentInput body; the answer is `text/event-stream`, one event object per `data:` line.
+
+| RunAgentInput | What ORBIT does |
+|---|---|
+| `threadId` | the session (chat thread) id. Task sessions are refused: write to those from the page. |
+| `runId` | echoed in `RUN_STARTED` and `RUN_FINISHED`. |
+| `messages` | ORBIT keeps the conversation itself. Only the last message is read, and only when it is the user's and the run answers no interrupt: it starts a turn, the same turn `POST /threads/:id/messages` runs. |
+| `resume` | answers to interrupts: `{interruptId, status: "resolved" \| "cancelled", payload: {digest}}`. `resolved` is Confirm, `cancelled` is Cancel. |
+| `forwardedProps.a2uiAction.userAction` | a button pressed on a card's A2UI surface; checked by `proposalActionOf` and treated as one more answer. |
+
+Events of a run, in order: `RUN_STARTED`; for each answer a `CUSTOM` event `orbit.proposal_result` (the confirm route's status and body) and the card's new surface; for a turn, each tool call (`TOOL_CALL_START`, `_ARGS`, `_END`, `_RESULT` with the call's summary), each card as `ACTIVITY_SNAPSHOT` with `activityType: "a2ui-surface"` and the A2UI message under `content.a2ui_operations`, then the reply (`TEXT_MESSAGE_START`, `_CONTENT`, `_END`); `RUN_FINISHED`.
+
+`RUN_FINISHED.outcome` is `{type: "interrupt", interrupts: [...]}` while any card of the session still waits for the owner, otherwise `{type: "success"}`. An interrupt's `id` is the proposal id, its `reason` is `confirmation`, and `metadata` names the card's kind, surface and digest.
+
+Same rules as the page:
+
+- owner only (`threads.messages`), checked before the stream starts; a refusal is an ordinary HTTP error;
+- an answer is carried out by `decideProposal`, the function behind `POST /chat/proposals/:id/confirm` and `/cancel`: digest, single use, admin port for admin kinds, records;
+- an answer for a card of another session is refused (409) and nothing runs.
+
+Limits of this version: the reply is sent when the turn has finished, not token by token (`svc.turn` does not stream); a `resume` does not have to cover every open interrupt (cards are independent and expire on their own); photos are not accepted; the Assistant and task sessions are not served.
+
+## The page
+
+`src/web/a2ui.js` draws a card from `card.a2ui` (Card, Column, Row, List, Text, Divider, Button; literal values only; text written with `textContent`). It is a preview: open the page once with `?cards=a2ui` to turn it on in that browser, `?cards=classic` to turn it off. Off, or without the script, the page's own card code is used. A waiting card shows its details opened; a settled one folds them away.
+
+## Discord
+
+A waiting card is posted in the instance's Discord channel with its two buttons, built from the same A2UI description, and a press is carried out by `decideProposal` like a click on the page. Server, host and workspace operations get no buttons there, and neither does a card that cannot be shown whole. Details: docs/discord.md, "Confirmations".
+
+## Not built yet
+
+- The page still polls; it does not use `POST /agui` itself. Another AG-UI client can.
+- The A2UI cards are a preview, not the default: the page's browser tests assert the classic cards and could not be run on the laptop this was built on.
+- Token-by-token streaming of replies.
+- Task clarification and blocker requests as answerable A2UI prompts.
+- Making restart, deploy, vault refresh or workspace writes automatic. They are in `ALWAYS_ASK` until Rai decides.

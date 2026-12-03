@@ -907,6 +907,14 @@
   .proposal pre { margin: 0; padding: var(--space-2) 10px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow-y: auto; overscroll-behavior: contain;
                   font: var(--text-xs)/var(--leading-code) var(--font-mono); background: var(--surface-2); border: var(--border); border-radius: var(--radius-sm); }
   .proposal .pactions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+  /* Cards drawn by the A2UI renderer (src/web/a2ui.js): the same card frame, plain text rows and one row of buttons. */
+  .a2ui-column { display: flex; flex-direction: column; gap: var(--space-2); }
+  .a2ui-text { line-height: 1.45; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .a2ui-caption { font-size: var(--text-sm); color: var(--muted); }
+  .a2ui-divider { margin: 0; }
+  .a2ui-list .a2ui-column { gap: 0; margin-top: var(--space-1); }
+  .a2ui-button { width: auto; margin: 0; }
+  .a2ui-button .a2ui-text { white-space: normal; }
   /* Job cards (build, research, fix, update): the question as the title, one plain sentence under it, and the technical
      record (full brief, routine, ids, expiry) in a "Details" disclosure that starts closed. */
   .proposal .psum { line-height: 1.45; overflow-wrap: anywhere; }
@@ -1314,6 +1322,7 @@
 <dialog id="appearance" class="pico" aria-labelledby="aptitle" aria-describedby="apdesc"><form method="dialog" novalidate><h2 id="aptitle">Appearance</h2><p id="apdesc">Changes show on the page as you choose. Save keeps them in this browser only.</p><fieldset id="aplooks"><legend>Look</legend></fieldset><fieldset id="apaccents" class="apgrid"><legend>Accent colour</legend><div id="apcustomrow" class="apcustomrow"><label class="apopt apsw"><input type="radio" name="apaccent" value="custom"><span>Custom</span></label><input type="color" id="apcustom" value="#3d7fe0" aria-label="Custom accent colour" aria-describedby="apaccentmsg"></div><p id="apaccentmsg" class="aperr" role="alert" hidden></p></fieldset><div class="aprow"><label for="apfont">UI font</label><select id="apfont"></select></div><div class="aprow"><label for="apsize">Text size</label><select id="apsize"></select></div><p class="aphint">Code and the file editor stay in the monospace face.</p><p id="apnote" role="status"></p><div class="apbtns"><button type="button" id="apreset" class="btn-secondary">Reset to defaults</button><span class="apgap"></span><button type="button" id="apcancel" class="btn-secondary">Cancel</button><button type="button" id="apsave">Save</button></div></form></dialog>
 <script src="/photos.js"></script>
 <script src="/files.js"></script>
+<script src="/a2ui.js"></script>
 <script src="/gallery.js"></script>
 <script>
   // ---- The app shell's height (docs/web-shell.md). CSS sizes the shell to 100dvh (100vh where dvh is unknown). That is
@@ -1964,8 +1973,38 @@
     log.setAttribute("aria-busy", pending ? "true" : "false");
   }
 
+  // Cards drawn from their A2UI description (src/web/a2ui.js, docs/confirmations.md "Cards"). A preview: on only when this browser
+  // was opened once with ?cards=a2ui (?cards=classic turns it off again). Without a2ui.js, or for a card with no description, the
+  // page's own card code below is used.
+  try {
+    const want = new URLSearchParams(location.search).get("cards");
+    if (want === "a2ui" || want === "classic") localStorage.setItem("orbit.cards", want);
+  } catch {}
+  const a2uiCards = () => { try { return Boolean(window.A2UI) && localStorage.getItem("orbit.cards") === "a2ui"; } catch { return false; } };
+  function renderA2uiCard(card, after) {
+    const problem = el("div", { className: "cardstate bad", role: "status" });
+    const node = window.A2UI.render(card.a2ui, async (msg) => {
+      // The only two things a card's buttons can ask for; the server checks the owner, the digest and single use again.
+      const a = msg.action;
+      const verb = a.name === "proposal_confirm" ? "confirm" : a.name === "proposal_cancel" ? "cancel" : "";
+      if (!verb || a.context.proposalId !== card.id) return;
+      problem.textContent = "";
+      try {
+        const res = await fetch(`/chat/proposals/${card.id}/${verb}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(verb === "confirm" && a.context.digest ? { digest: a.context.digest } : {}) });
+        if (!res.ok) problem.textContent = String((await res.json().catch(() => ({}))).error || `Not done (HTTP ${res.status}).`);
+      } catch { problem.textContent = "ORBIT did not answer. Nothing is known to have changed."; }
+      if (after) after();
+    });
+    if (!node) return null;
+    node.append(problem);
+    return node;
+  }
   function renderCard(card, threadId) {
     const holder = el("div", { className: "cardwrap" });
+    if (card.a2ui && a2uiCards()) {
+      const drawn = renderA2uiCard(card, () => { if (current?.id === threadId) loadThread(threadId, true); });
+      if (drawn) { holder.append(drawn); return holder; }
+    }
     // After Confirm/Cancel, reload the same thread (if it is still the one showing) without moving the reader.
     if (card.state === "open") { showProposal(holder, card, () => { if (current?.id === threadId) loadThread(threadId, true); }); return holder; }
     const head = el("div", {}, ...cardTitle(card));
@@ -4612,6 +4651,8 @@
     const out = [];
     const line = (text, cls) => out.push(mk("div", { className: `cardstate${cls ? " " + cls : ""}`, textContent: text }));
     if (card.state === "confirmed") {
+      // The confirmation policy ran this without a click (docs/confirmations.md): say so, with the reason the server recorded.
+      if (card.decidedBy === "auto") line(`Done for you, no click needed${card.autoWhy ? `: ${card.autoWhy}` : ""}.`);
       const id = card.outcome?.jobId || card.outcome?.opId;
       if (card.kind === "job_steer") line(card.outcome?.steerN ? `Update queued for ${card.job} (steer ${card.outcome.steerN}); it reads it at its next check-in.` : "Confirmed, but no result was recorded.");
       else if (card.kind === "email_send") line(card.outcome?.opId ? `Send ${card.outcome.opId.slice(0, 8)} (see the record line for Gmail's answer).` : "Confirmed, but no send was recorded: nothing was sent by it.", card.outcome?.opId ? "" : "bad");

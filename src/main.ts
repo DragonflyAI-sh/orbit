@@ -45,6 +45,7 @@ import { vaultEdits as newVaultEdits } from "./vault/tools.ts";
 import { emailSender } from "./email-send.ts";
 import { configView } from "./config-view.ts";
 import { decide } from "./policy.ts";
+import { confirmPolicy, parseAutoConfirm } from "./confirm-policy.ts";
 import { jsonStore } from "./store.ts";
 import { threadStore } from "./threads.ts";
 import { attachmentStore } from "./attachments.ts";
@@ -317,14 +318,17 @@ const emailSend = process.env.ORBIT_EMAIL_SEND === "on"
   : undefined;
 console.log(`email-send: ${emailSend ? `built (${emailSend.state().enabled ? "switched on by the owner" : "off until the owner switches it on"})` : "not built (ORBIT_EMAIL_SEND is not on)"}`);
 
+const autoConfirm = parseAutoConfirm(process.env);
+for (const problem of autoConfirm.problems) console.log(JSON.stringify({ at: new Date().toISOString(), event: "auto_confirm_config", problem }));
+const confirmations = confirmPolicy({ config: autoConfirm, store: jsonStore(stateDir, "auto-confirm", { launches: [] as string[] }) });
 buildServer({
   ports: [...MOCK_PORT_NAMES.map((name) => mockPort(name)), ...discordPort],
   integrations: { store: integrationsStore, calendar, email, markRead, ...(emailSend ? { send: emailSend } : {}) },
   channels: {
     describe: "config" in discordSel ? `Web chat at /, and Discord channel ${discordSel.config.channelId} for the owner (turns in the Assistant conversation).` : "off" in discordSel ? undefined : `Web chat at /. ${discordSel.invalid}`,
     mirror: (turn) => discord?.mirror(turn),
-    onTurn: (turn) => {
-      if ("config" in discordSel) discord = discordChannel(discordSel.config, turn, { webUrl: discordUrl, name: PERSONA.name });
+    onTurn: (turn, decide) => {
+      if ("config" in discordSel) discord = discordChannel(discordSel.config, turn, { webUrl: discordUrl, name: PERSONA.name, decide });
     },
   },
   model,
@@ -357,6 +361,8 @@ buildServer({
   // Task status lines reach the vault only through the existing write pipeline, and only when the vault clone exists.
   tasks: taskStore(taskFile(stateDir)),
   taskFollowUps: { enabled: process.env.ORBIT_TASK_FOLLOWUPS === "on" },
+  // The confirmation policy (docs/confirmations.md): which proposals run straight away. ORBIT_AUTO_CONFIRM=off restores a click for everything.
+  confirmations,
   // The opt-in supervisor wake (src/task-wake.ts): off unless the operator sets ORBIT_SUPERVISOR_WAKE=on (no deploy file sets it) AND Rai
   // turns it on from the Assistant page. Its record is <state>/supervisor-wake.json.
   supervisorWake: { enabled: process.env.ORBIT_SUPERVISOR_WAKE === "on", backend: wakeFile(stateDir) },

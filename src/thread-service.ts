@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { ModelProtocolError, runChat, screenReply, TurnInterrupted } from "./agent.ts";
+import { cardSurface, type A2uiMessage } from "./a2ui.ts";
 import type { ChatTool, Proposal, Proposals } from "./agent.ts";
 import type { Jobs } from "./jobs.ts";
 import { ProviderError } from "./chatgpt.ts";
@@ -53,7 +54,7 @@ export type TurnPrep = {
 };
 
 export type Live = { source: "jobs" | "ops-admin" | "ops-sys" | "workspace" | "workspace-admin" | "email-send"; found: boolean; state?: string; health?: string; detail?: string; url?: string; delivered?: boolean };
-export type CardView = Card & { live?: Live };
+export type CardView = Card & { live?: Live; a2ui?: A2uiMessage };
 // `galleries`: the message's stored galleries resolved for the page now (docs/photo-recall.md); the stored refs themselves are not sent.
 export type MessageView = Omit<ThreadMessage, "calls" | "gallery"> & { calls?: (Omit<StoredCall, "output"> & { outputChars: number })[]; galleries?: GalleryView[] };
 // summaryUnusable: a summary is stored but has no usable text, so it is not used and the full thread is sent instead.
@@ -178,7 +179,11 @@ export function threadService(d: {
         const galleries = gallery?.length ? d.galleries?.(id, safeGalleries(gallery)) : undefined;
         return { ...m, ...(calls ? { calls: calls.map(({ output, ...c }) => ({ ...c, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}) };
       }),
-      cards: t.cards.map((c) => ({ ...c, live: liveOf(c) })),
+      // `a2ui`: the card as an A2UI v1.0 surface (src/a2ui.ts, docs/confirmations.md), built from the stored card at view time.
+      cards: t.cards.map((c) => {
+        const live = liveOf(c);
+        return { ...c, live, a2ui: cardSurface(c, live) };
+      }),
     };
   }
 
@@ -363,7 +368,8 @@ export function threadService(d: {
             threads.addCall(id, mid, { callId: call_id, name, arguments: kept.arguments, output: kept.output, ok: record.ok, provenance: record.provenance, source: record.source, summary: kept.summary, at: now().toISOString(), ...(record.interrupted ? { interrupted: record.interrupted } : {}), ...(record.abort ? { abort: record.abort } : {}), ...(record.outcomeUnknown ? { outcomeUnknown: true } : {}), ...(record.notRun ? { notRun: record.notRun } : {}), ...(record.budgetCut ? { budgetCut: record.budgetCut } : {}) });
             const pid = proposalIdOf(output);
             const p = pid ? proposals.peek(pid) : undefined;
-            if (p && (!d.origin || proposals.bind(p.id, d.origin(id)))) threads.addCard(id, mid, cardOf(p));
+            // A card the confirmation policy already stored for this call (adopt, below) is not stored twice.
+            if (p && !threads.card(p.id) && (!d.origin || proposals.bind(p.id, d.origin(id)))) threads.addCard(id, mid, cardOf(p));
             if (display && d.galleries && !shownGalleries.some((g) => g.callId === call_id)) {
               shownGalleries.push({ v: 1, callId: call_id, at: now().toISOString(), refs: display.refs.slice(0, GALLERY_ITEMS_MAX) });
               threads.patchMessage(id, mid, { gallery: [...shownGalleries] });
@@ -415,9 +421,23 @@ export function threadService(d: {
 
     // ---- confirmation routes ----
     // Returns true when the card (if any) moved from open to `to`; false when a card exists and is no longer open. No card is fine.
-    claim(proposalId: string, to: "confirmed" | "cancelled"): boolean {
+    // `auto`: the confirmation policy decided, not a click (docs/confirmations.md); the card records that and the reason shown.
+    claim(proposalId: string, to: "confirmed" | "cancelled", auto?: { why: string }): boolean {
       const tid = threads.threadOfCard(proposalId);
-      return tid ? threads.transitionCard(proposalId, "open", to) : true;
+      return tid ? threads.transitionCard(proposalId, "open", to, auto ? { decidedBy: "auto", autoWhy: maskText(auto.why).slice(0, 300) } : {}) : true;
+    },
+    // Stores the card of a proposal made by a tool call that is still running in this thread's turn, so the confirmation policy can
+    // settle it inside that call (src/auto-run.ts). The proposal is bound to this conversation first, exactly as onCall does; false
+    // when it is bound to another conversation (nothing is stored) or the reply message is gone.
+    adopt(threadId: string, messageId: string, p: Proposal): boolean {
+      if (threads.card(p.id)) return threads.threadOfCard(p.id) === threadId;
+      if (d.origin && !proposals.bind(p.id, d.origin(threadId))) return false;
+      try {
+        threads.addCard(threadId, messageId, cardOf(p));
+        return true;
+      } catch {
+        return false;
+      }
     },
     // The proposal was not in the store: say what the thread's card knows (and mark an open one expired).
     missing(proposalId: string): { code: number; body: unknown } | undefined {
