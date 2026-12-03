@@ -195,7 +195,7 @@ const review = reviewer(jobs, jobLauncher({ jobs, control, routines, notify, pub
 const followUpSettings = followUpConfig(process.env, PERSONA.role);
 const followUpPorts = selectFollowUpPorts(process.env);
 console.log(followUpStartupLog(followUpSettings, followUpPorts.creds));
-const followUp = followUps({ jobs, launch: jobLauncher({ jobs, control, routines, notify, publicJobUrl, commit }), notify, store: jsonStore(stateDir, "follow-ups", emptyFollowUps()), config: followUpSettings, routineRepos, upstream: followUpPorts.upstream, instances: followUpPorts.instances });
+const followUp = followUps({ jobs, launch: jobLauncher({ jobs, control, routines, notify, publicJobUrl, commit }), notify, store: jsonStore(stateDir, "follow-ups", emptyFollowUps()), config: followUpSettings, routineRepos, upstream: followUpPorts.upstream, instances: followUpPorts.instances, instanceMerge: followUpPorts.instanceMerge });
 review.onCompleted(followUp.onReviewCompleted);
 const prs = pullRequestOpener(jobs, parseRoutineRepos(process.env.ORBIT_ROUTINE_REPOS), selectPulls(process.env), notify, () => new Date(), (job, url, headSha) => void review.start(job, url, headSha), selectComments(process.env));
 const reconcile = control ? gitReconciler(jobs, control) : async () => {};

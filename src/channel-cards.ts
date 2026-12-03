@@ -18,8 +18,13 @@ export const CHANNEL_TEXT_MAX = 1900;
 export type ChannelButton = { label: string; style: "primary" | "secondary"; verb: "confirm" | "cancel" };
 // A card as a channel shows it: Markdown text (headings, bold and backslash escapes only) and, while it waits, its two buttons.
 export type ChannelCard = { id: string; kind: CardKind; text: string; buttons: ChannelButton[] };
-// What pressing a button did, in words for the channel, with the card's new text (no buttons: a card is answered once).
-export type ChannelDecision = { ok: boolean; text: string; card?: ChannelCard };
+// What pressing a button did, in words for the channel, with the card's new text (no buttons: a card is answered once). `outcome`
+// picks the mark the channel shows: "sent" only when the provider's acceptance was recorded (an email: Gmail accepted it, which is
+// not proof of delivery), "already" for a card answered before, "expired", "failed" (nothing was done) or "unknown" (it may have run).
+export type ChannelOutcome = "done" | "sent" | "cancelled" | "already" | "expired" | "failed" | "unknown";
+// `open`: after this press the card is still waiting on the server and can be answered here (the press changed nothing: a refusal or
+// a failure before the card was claimed). The channel then keeps the buttons and does not treat the card as answered.
+export type ChannelDecision = { ok: boolean; text: string; outcome?: ChannelOutcome; card?: ChannelCard; open?: boolean };
 export type ChannelDecide = (cardId: string, verb: "confirm" | "cancel") => Promise<ChannelDecision>;
 
 // Whether every part of the card fits unclipped (src/a2ui.ts clips long values for the page, which can scroll).

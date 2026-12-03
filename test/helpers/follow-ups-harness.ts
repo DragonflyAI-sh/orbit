@@ -35,7 +35,8 @@ export type Gh = {
   failReads: number;
 };
 
-export function setup(o: { env?: NodeJS.ProcessEnv; role?: string; merge?: boolean; instances?: Partial<InstancePort> | null; store?: ReturnType<typeof jsonStore<FollowUpState>>; jobsStore?: ReturnType<typeof jsonStore<Job[]>>; clock?: { t: Date } } = {}) {
+// `syncMerge`: give the engine the instance repos' generic port (sync-merge, Policy 3); "no-credential" leaves out its merge method.
+export function setup(o: { env?: NodeJS.ProcessEnv; role?: string; merge?: boolean; syncMerge?: boolean | "no-credential"; instances?: Partial<InstancePort> | null; store?: ReturnType<typeof jsonStore<FollowUpState>>; jobsStore?: ReturnType<typeof jsonStore<Job[]>>; clock?: { t: Date } } = {}) {
   const clock = o.clock ?? { t: new Date("2026-12-01T08:00:00Z") };
   const now = () => clock.t;
   const advance = (ms: number) => (clock.t = new Date(clock.t.getTime() + ms));
@@ -111,6 +112,38 @@ export function setup(o: { env?: NodeJS.ProcessEnv; role?: string; merge?: boole
           checks: async (repo) => inst.checks.get(repo) ?? [],
           ...(o.instances ?? {}),
         };
+  // The instance repos as sync-merge sees them: each sync PR's state, the base's protection, and the merges ORBIT asked for.
+  const im = {
+    pr: new Map<string, Partial<PrSnapshot>>(),
+    protection: new Map<string, Protection>(),
+    merges: [] as { repo: string; pull: number; sha: string; method: string }[],
+    answer: undefined as ((repo: string) => { merged: boolean; sha?: string; message: string }) | undefined,
+    // false: GitHub answers "merged" but the instance's main never shows the commit (so the merge must not be claimed).
+    lands: true,
+  };
+  const instanceMerge: UpstreamPort | undefined = o.syncMerge
+    ? {
+        pr: async (repo) => ({ state: "open", draft: false, base: "main", headRef: "platform-sync", headRepo: repo, headSha: inst.prs.get(repo)?.headSha ?? "9".repeat(40), mergeable: true, mergeableState: "clean", ...im.pr.get(repo) }),
+        checks: async (repo) => inst.checks.get(repo) ?? [],
+        protection: async (repo) => im.protection.get(repo) ?? { protected: true, requiredChecks: ["checks"], requiredApprovals: 0, strict: false, notes: [] },
+        approvals: async () => 0,
+        branchHead: async () => undefined,
+        compare: async () => ({ status: "identical", aheadBy: 0, behindBy: 0 }),
+        ...(o.syncMerge === "no-credential"
+          ? {}
+          : {
+              merge: async (repo: string, pull: number, sha: string, method: string) => {
+                im.merges.push({ repo, pull, sha, method });
+                const ans = im.answer?.(repo) ?? { merged: true, sha: "f".repeat(40), message: "Pull Request successfully merged" };
+                if (ans.merged && im.lands) {
+                  im.pr.set(repo, { ...im.pr.get(repo), state: "merged", mergeCommitSha: ans.sha });
+                  inst.main.set(repo, inst.branch.get(repo)!);
+                }
+                return ans;
+              },
+            }),
+      }
+    : undefined;
   const launches: { routine: string; brief: string; review?: Job["review"]; followUp?: Job["followUp"]; lane?: string }[] = [];
   let n = 0;
   const launch: JobLauncher = async (routine, brief, review, _work, lane, followUp) => {
@@ -124,7 +157,7 @@ export function setup(o: { env?: NodeJS.ProcessEnv; role?: string; merge?: boole
   };
   const store = o.store ?? jsonStore<FollowUpState>(undefined, "f", emptyFollowUps());
   const config: FollowUpConfig = followUpConfig(o.env ?? ON, o.role ?? "admin");
-  const make = () => followUps({ jobs, launch, notify, store, config, routineRepos: new Map([["agent-platform", UP], ["orbit", ORBIT]]), upstream, instances, now });
+  const make = () => followUps({ jobs, launch, notify, store, config, routineRepos: new Map([["agent-platform", UP], ["orbit", ORBIT]]), upstream, instances, ...(instanceMerge ? { instanceMerge } : {}), now });
   const f = make();
 
   // A finished work job whose PR ORBIT opened, and its finished review of head `sha` with `verdict`.
@@ -158,5 +191,5 @@ export function setup(o: { env?: NodeJS.ProcessEnv; role?: string; merge?: boole
   const results = () => texts().filter((t) => t.startsWith("Merge follow-up"));
   const escalations = () => texts().filter((t) => t.startsWith("Review follow-up"));
   const versions = () => texts().filter((t) => t.startsWith("Platform version"));
-  return { f, make, jobs, gh, inst, launches, notes, texts, results, escalations, versions, reviewed, finishJob, settle, advance, proposals, store, clock, now };
+  return { f, make, jobs, gh, inst, im, launches, notes, texts, results, escalations, versions, reviewed, finishJob, settle, advance, proposals, store, clock, now };
 }

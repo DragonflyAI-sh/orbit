@@ -1,12 +1,13 @@
 # Follow-up policies (admin automation)
 
-Three named, narrowly scoped automation policies that act on **structured internal events and GitHub evidence**, never on notifications, Discord text, GitHub comment text or model output. All are **off by default**, run only on the admin install (ORBIT), and once the admin switches one on, it does not ask for a confirmation per event. Code: `src/follow-ups.ts`; tests: `test/follow-ups.test.ts` (mocked GitHub, no real repository or deployment).
+Four named, narrowly scoped automation policies that act on **structured internal events and GitHub evidence**, never on notifications, Discord text, GitHub comment text or model output. All are **off by default**, run only on the admin install (ORBIT), and once the admin switches one on, it does not ask for a confirmation per event. Code: `src/follow-ups.ts`; tests: `test/follow-ups.test.ts` (mocked GitHub, no real repository or deployment).
 
 | Policy | Trigger | What it does |
 | --- | --- | --- |
 | `review-merge-prep` | the review-completed event of an ORBIT review (`src/review.ts`) | verifies the persisted non-blocking verdict for the exact PR head, launches one merge-prep job, then ORBIT's executor re-checks and merges, verifies the merge on GitHub and sends one result notification |
 | `review-repair` (extends `review-merge-prep`) | the same review-completed event, for a verified **blocking** review | clearly actionable, in-scope findings: one bounded repair job, adopted only by the verified fast-forward handoff, then a fresh review and required CI of the new head, then the same merge-prep / executor path; anything else: one notification to Rai naming the PR, head, blocker and the decision needed |
 | `platform-sync` | a verified merge of an eligible agent-platform job PR into the configured branch | one follow-up per instance repo (orbit, nova), each pinned to the same upstream merge commit, through the existing Platform sync workflow; one version notification with each instance's verified outcome |
+| `sync-merge` (extends `platform-sync`) | a platform-sync follow-up whose sync PR is verified, pinned and has passed its checks | ORBIT's executor re-checks that PR and merges it into the instance's protected `main`, then verifies the merge on GitHub; anything that stops it leaves the PR open for Rai, as before |
 
 Nothing else changes. The existing PR review Actions follow-up (one review per ORBIT-opened PR, its comment and notification) works as before and is reused: policy 1 reads the review's persisted record and never launches a duplicate review of the same head. Every chat launch and steer confirmation is unchanged: these policies never create, confirm or skip a proposal card, and there is no generic bypass. Auto-fix proposals (`docs/auto-fix.md`) are unchanged except that auto-fix **defers** to a follow-up that holds a PR (see Policy 1b, coordination). Nova (a standard install) never runs any of them, and no Nova user can reach them.
 
@@ -36,6 +37,8 @@ In `orbit.env` on the admin host (both are off when unset; any value other than 
 | `ORBIT_POLICY_REVIEW_REPAIR` | off | `on` enables `review-repair`; `dry-run` verifies and triages blocking reviews and records what it would do, but launches, writes and notifies nothing. Needs `ORBIT_POLICY_MERGE_PREP=on` (it uses its allowlists, records and executor); otherwise it stays off and the startup line says why |
 | `ORBIT_POLICY_MAX_REPAIR_ROUNDS` | `1` | repair jobs per PR, 1..2 |
 | `ORBIT_POLICY_SYNC_SOURCE` / `_BRANCH` / `_TARGETS` | see above | policy 2 scope |
+| `ORBIT_POLICY_SYNC_MERGE` | off | `on` enables `sync-merge`. Needs `ORBIT_POLICY_PLATFORM_SYNC=on` (it merges only the sync PRs that policy dispatched and verified); otherwise it stays off and the startup line says why |
+| `ORBIT_POLICY_SYNC_MERGE_METHOD` | `merge` | `merge`, `squash` or `rebase` for sync PRs |
 
 A policy only acts on events after it was switched on (its activation time is stored): turning it on never sweeps up older reviews or merges. `review-repair` keeps one activation time across `dry-run` and `on`, so switching from dry-run to on does not act on blocking reviews seen during the dry run. The startup line `follow-up policies: ...` says what is on, the scope, and which credential is missing.
 
@@ -48,6 +51,7 @@ Each is a systemd credential, read per use, never logged, never given to a runne
 | `orbit.github-orbit-prs` (existing) | reading the PR, checks, statuses, reviews, branch protection summary and rules, compares | as today (Pull requests read/write, Contents read) |
 | `orbit.github-merge` (new) | the merge (`PUT /pulls/<n>/merge` with the head SHA) and the fast-forward of `orbit/<job>` to a verified merge-prep or repair commit | Contents read/write and Pull requests read/write on the `ORBIT_POLICY_REPOS` repos only. **Not an admin** and not on a bypass list: GitHub must enforce branch protection against it. |
 | `orbit.github-platform-sync` (new) | dispatching the instance's Platform sync workflow and reading its run, the `platform-sync` branch, the sync PR and its checks | Actions read/write, Contents read, Pull requests read, Checks/Commit statuses read on the instance repos only |
+| `orbit.github-sync-merge` (new, sync-merge only) | the merge of an instance's sync PR (`PUT /pulls/<n>/merge` with the head SHA) | Contents read/write and Pull requests read/write on the instance repos only. **Not an admin** and not on a bypass list: GitHub must enforce each instance's branch protection against it. |
 
 Missing credential: `review-merge-prep` stops blocked and says which one (nothing is merged without `orbit.github-merge`); `review-repair` launches no repair job without `orbit.github-merge` (it could never be adopted) and sends Rai the one decision notification instead; `platform-sync` fails closed per instance and nothing is dispatched.
 
@@ -82,6 +86,22 @@ Missing credential: `review-merge-prep` stops blocked and says which one (nothin
 5. **Version notification.** Once every instance has an outcome, one notification names the upstream repo, merge commit, PR and job, and each instance's outcome, run link and sync PR; it is urgent if any instance failed. It always says that a sync PR or a successful dispatch is not a deployment: merging the sync PR stays a person's decision, and deployment is not verified by this follow-up.
 
 **Workflow contract.** The pinned dispatch needs the `ref` and `request` inputs this change adds to `.github/workflows/platform-sync.yml`. That file is a platform file, so it reaches orbit and nova through their normal Platform sync. Until an instance carries it, GitHub refuses the dispatch (HTTP 422, unexpected inputs) and that instance's follow-up **fails closed** with this requirement in its reason; nothing falls back to an unpinned sync. The workflow validates `ref` (40 lowercase hex) and `request` itself. Scheduled runs are unchanged (no inputs: `main`). The hourly run can replace the `platform-sync` branch with a newer `main`; ORBIT then reports the pinned version as replaced rather than claiming it.
+
+## Policy 3: a verified sync PR → merged into the instance
+
+`sync-merge` extends policy 2; it is not a second pipeline and has no scope of its own. It acts only on a platform-sync follow-up (`sync:<upstream sha>:<instance>`) that reached the point where policy 2 would report `sync-pr-ready`: the Platform sync run succeeded, the open sync PR's branch carries **exactly** the pinned upstream commit, and its checks passed. It never looks for sync PRs itself, so the hourly scheduled sync, a sync PR someone opened by hand and any other PR in an instance repo are never merged by it.
+
+1. **Executor.** Before merging, ORBIT re-reads from GitHub: the PR (open, not a draft, into `main`, its head exactly the one whose checks passed), the platform commit on the `platform-sync` branch (still the pinned one), the base's protection (it must be protected with at least one required check), every check and status on the head, the approvals requirement (ORBIT never approves) and GitHub's `mergeable_state` (`clean` or `has_hooks` only). Pending or missing required checks and an uncomputed mergeability are waited for up to `ORBIT_POLICY_CHECK_WAIT_MINUTES`.
+2. **Merge.** One request per sync PR, with GitHub's head-SHA guard, using `orbit.github-sync-merge`. The record is written as `verifying` before the request, so a restart in between verifies and never merges twice. Protection is never bypassed: the credential is not an admin.
+3. **Verification.** The merge counts only when GitHub shows the PR merged **and** the instance's `main` carries the pinned platform commit (`PLATFORM_COMMIT`). If that does not show within 10 minutes the outcome is `failed`, no merge is claimed and the request is not repeated.
+4. **Outcomes.** `sync-merged` (verified). Left open with the reason, as `sync-pr-ready` ("ORBIT did not merge it: ..."): no credential, a draft, another base, an unprotected base, a required approval, a conflict or a branch that is behind, GitHub reporting it blocked, checks still not ready after the wait, or GitHub refusing the merge. `sync-pr-checks-failed` if a check failed on the re-read. `failed` if the PR moved to another head or platform commit after its checks passed (a later sync replaced the pinned version), was closed, or the merge could not be verified.
+5. **Version notification.** Unchanged in shape: one per upstream merge, once every instance has an outcome. It says `merged into every instance`, `merged into N of M instance(s); the rest are prepared`, or as before. It still says deployment is not verified: merging a sync PR starts the instance's own deploy timer, which this follow-up does not watch.
+
+A sync PR someone else merges while ORBIT waits is verified and reported as merged outside ORBIT.
+
+**What this removes.** With `review-merge-prep`, `platform-sync` and `sync-merge` all on, an ORBIT job PR with a clean review can go from review to both instances' `main` (and so to their deploys) with no click. The gates that remain are evidence, not a person: the review verdict for the exact head, required checks, branch protection on agent-platform and on each instance, and the pinned commit.
+
+**Rollout.** After policy 2 has produced verified `sync-pr-ready` notifications: protect `main` on each instance repo with at least one required check (an instance whose `main` is unprotected is never merged into); install `orbit.github-sync-merge`; set `ORBIT_POLICY_SYNC_MERGE=on` and restart. The startup line shows `sync-merge on (method merge)`, or names the missing credential. Roll back by removing the setting and restarting; open sync PRs then wait for Rai again.
 
 ## Idempotency, restarts, loops, audit
 

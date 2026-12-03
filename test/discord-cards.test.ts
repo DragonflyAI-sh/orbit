@@ -1,15 +1,28 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { mkdtempSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { cardSurface } from "../src/a2ui.ts";
 import { channelCard, CHANNEL_FIELD_MAX } from "../src/channel-cards.ts";
 import type { ChannelDecide } from "../src/channel-cards.ts";
 import { discordChannel } from "../src/discord.ts";
 import type { ChannelTurn } from "../src/discord.ts";
 import type { Card } from "../src/threads.ts";
-import { call, rig, say, scripted } from "./threads-fixture.ts";
+import { call, OWNER, rig, say, scripted } from "./threads-fixture.ts";
+import { emailService } from "../src/email.ts";
+import type { EmailAccount } from "../src/email.ts";
+import { emailSender } from "../src/email-send.ts";
+import { integrationStore } from "../src/integrations.ts";
+import { jsonStore } from "../src/store.ts";
+import { fakeSmtp } from "./helpers/fake-smtp.ts";
+import type { FakeSmtpOptions } from "./helpers/fake-smtp.ts";
+
+const closers: (() => Promise<void> | void)[] = [];
+after(async () => {
+  for (const c of closers) await c();
+});
 
 // Confirmations in Discord (docs/discord.md "Confirmations"): a card the owner may answer in the channel is posted with two buttons,
 // and a press ends in the same confirmation code as the page. A fake gateway and a fake REST API in front of the real server.
@@ -45,10 +58,38 @@ test("no buttons in a channel for host, server and workspace kinds, for a card t
 // ---- the bot in front of the real server ------------------------------------------------------------------------------------------------
 
 type Sent = { method: string; path: string; body: any };
-async function stack(steps: Parameters<typeof scripted>[0], o: { admin?: boolean } = {}) {
+// The mailbox for the email cards: a fake Gmail SMTP server on a local socket (no real email), synthetic credentials built at run time.
+const MAIL_USER = "owner@example.com";
+const MAIL_PASSWORD = "wxyz".repeat(4);
+async function mailbox(dir: string, smtpOpts: Partial<FakeSmtpOptions> = {}) {
+  const smtp = await fakeSmtp({ user: MAIL_USER, pass: MAIL_PASSWORD, ...smtpOpts });
+  closers.push(smtp.close);
+  const store = integrationStore(join(dir, "state"), {});
+  store.set("email", { address: MAIL_USER, password: MAIL_PASSWORD }, "ow…@example.com");
+  const account = (): EmailAccount | undefined => {
+    const v = store.stored("email");
+    return v ? { address: v.address!, password: v.password!, managed: "self" } : undefined;
+  };
+  const mail = emailService(account, { connect: () => connect(1, "127.0.0.1"), deadlineMs: 500 });
+  return { smtp, store, account, mail };
+}
+
+async function stack(steps: Parameters<typeof scripted>[0], o: { admin?: boolean; email?: Partial<FakeSmtpOptions>; failPatch?: boolean; failCallback?: boolean } = {}) {
   const hooks: { turn?: ChannelTurn; decide?: ChannelDecide } = {};
   const dir = mkdtempSync(join(tmpdir(), "discord-cards-"));
-  const x = rig({ dir, model: scripted(steps), ...(o.admin ? { admin: true } : {}), extra: () => ({ assistantDir: join(dir, "assistant"), channels: { onTurn: (turn: ChannelTurn, decide: ChannelDecide) => ((hooks.turn = turn), (hooks.decide = decide)) } }) });
+  const box = o.email ? await mailbox(dir, o.email) : undefined;
+  let sender: ReturnType<typeof emailSender> | undefined;
+  const x = rig({
+    dir,
+    model: scripted(steps),
+    ...(o.admin ? { admin: true } : {}),
+    extra: ({ proposals }) => {
+      if (box) sender = emailSender({ account: box.account, store: box.store, mail: box.mail, proposals, ledger: jsonStore(dir, "email-send", []), instance: "orbit", owner: OWNER, connect: box.smtp.connect, deadlineMs: 1500, log: () => {} });
+      const integrations = box ? { integrations: { store: box.store, calendar: { status: () => ({ port: "calendar", state: "mock", impl: "none", detail: "", verifiedAt: "" }), problems: () => new Map() } as never, email: box.mail, send: sender } } : {};
+      return { assistantDir: join(dir, "assistant"), channels: { onTurn: (turn: ChannelTurn, decide: ChannelDecide) => ((hooks.turn = turn), (hooks.decide = decide)) }, ...integrations };
+    },
+  });
+  if (sender) await sender.enable(MAIL_USER, OWNER);
   assert.ok(hooks.turn && hooks.decide, "the server handed the channel its turn and decide hooks");
   const sent: Sent[] = [];
   let n = 0;
@@ -75,6 +116,8 @@ async function stack(steps: Parameters<typeof scripted>[0], o: { admin?: boolean
   const fakeFetch = (async (url: string, init: any) => {
     const path = url.replace("https://discord.com/api/v10", "");
     sent.push({ method: init.method ?? "GET", path, body: init.body ? JSON.parse(init.body) : undefined });
+    if (o.failPatch && init.method === "PATCH") return new Response(JSON.stringify({ message: "Unknown Message" }), { status: 500 });
+    if (o.failCallback && /\/callback$/.test(path)) return new Response(JSON.stringify({ message: "Unknown interaction" }), { status: 404 });
     if (path === "/gateway/bot") return new Response(JSON.stringify({ url: "wss://gateway.discord.gg" }), { status: 200 });
     return new Response(JSON.stringify({ id: `posted-${++n}` }), { status: 200 });
   }) as typeof fetch;
@@ -90,16 +133,21 @@ async function stack(steps: Parameters<typeof scripted>[0], o: { admin?: boolean
     await new Promise((r) => setTimeout(r, 20));
     await ch.idle();
   };
-  const press = async (customId: string, o: { user?: string; channel?: string; message?: string } = {}) => {
-    ws.receive({ op: 0, s: ++seq, t: "INTERACTION_CREATE", d: { id: `i${seq}`, token: `tok${seq}`, type: 3, channel_id: o.channel ?? CHANNEL, member: { user: { id: o.user ?? OWNER_ID } }, message: { id: o.message ?? "posted-2", content: "🔒 card" }, data: { component_type: 2, custom_id: customId } } });
-    await new Promise((r) => setTimeout(r, 20));
-    await ch.idle();
+  // A press as Discord delivers it (a DM carries `user`, a server channel `member`). `wait: false` delivers it without waiting, so
+  // several presses can arrive while the first is still being decided.
+  const press = async (customId: string, o: { user?: string; channel?: string; message?: string; dm?: boolean; components?: unknown[]; wait?: boolean } = {}) => {
+    const who = { id: o.user ?? OWNER_ID };
+    ws.receive({ op: 0, s: ++seq, t: "INTERACTION_CREATE", d: { id: `i${seq}`, token: `tok${seq}`, type: 3, channel_id: o.channel ?? CHANNEL, ...(o.dm ? { user: who } : { member: { user: who } }), message: { id: o.message ?? "posted-2", content: "🔒 card", ...(o.components ? { components: o.components } : {}) }, data: { component_type: 2, custom_id: customId } } });
+    if (o.wait !== false) {
+      await new Promise((r) => setTimeout(r, 20));
+      await ch.idle();
+    }
     return `i${seq}`;
   };
   const posts = () => sent.filter((s) => s.method === "POST" && s.path === `/channels/${CHANNEL}/messages`);
   const callbacks = () => sent.filter((s) => /^\/interactions\/.+\/callback$/.test(s.path));
   const patches = () => sent.filter((s) => s.method === "PATCH");
-  return { x, ch, sent, say: say_, press, posts, callbacks, patches };
+  return { x, ch, sent, say: say_, press, posts, callbacks, patches, smtp: box?.smtp, decide: hooks.decide! };
 }
 const LAUNCH = [{ text: "", calls: [call("job_launch", { routine: "orbit", brief: "Build the garden sensor CSV exporter with tests." })] }, say("It is waiting for you.")];
 
@@ -128,18 +176,25 @@ test("a waiting launch is posted as a card with buttons; only the owner's press 
   assert.equal(s.patches().length, 0);
 
   const before = s.callbacks().length;
-  await s.press(yes.custom_id);
-  assert.deepEqual(s.callbacks()[before]!.body, { type: 6 }, "acknowledged at once, as a deferred update");
+  await s.press(yes.custom_id, { components: cardPost.components });
+  const ack = s.callbacks()[before]!.body;
+  assert.equal(ack.type, 7, "acknowledged at once by updating the card's own message");
+  assert.match(ack.data.content, /⏳ In progress/);
+  assert.deepEqual(ack.data.components[0].components.map((b: any) => b.disabled), [true, true], "both buttons are disabled while it runs");
   assert.equal(s.x.fired.length, 1, "launched once");
   const patch = s.patches().at(-1)!;
   assert.equal(patch.path, `/channels/${CHANNEL}/messages/posted-2`);
   assert.deepEqual(patch.body.components, [], "the buttons are gone");
   assert.match(patch.body.content, /Job started\. You confirmed this/);
   assert.match(patch.body.content, /✅ Done\./);
+  assert.ok(s.sent.indexOf(s.callbacks()[before]!) < s.sent.indexOf(patch), "the acknowledgement went before the result");
 
+  const patches = s.patches().length;
   await s.press(yes.custom_id);
   assert.equal(s.x.fired.length, 1, "a second press launches nothing");
-  assert.match(s.patches().at(-1)!.body.content, /⚠️ This was already done/);
+  assert.equal(s.patches().length, patches, "and leaves the answered card as it is");
+  assert.equal(s.callbacks().at(-1)!.body.data.flags, 64);
+  assert.match(s.callbacks().at(-1)!.body.data.content, /Already answered: ✅ Done\.\nNothing was done again\./);
   s.ch.stop();
 });
 
@@ -167,4 +222,179 @@ test("a server operation gets no buttons in the channel: it waits on the web pag
   assert.equal(s.x.proposals.list().length, 1, "the proposal is still open for the web page");
   assert.match(s.patches().at(-1)!.body.content, /confirmed on the web page only/);
   s.ch.stop();
+});
+
+// ---- an email sent from Discord (the reported symptom: a Confirm that sent the email but showed a misleading result) ----------------
+
+const EMAIL = [{ text: "", calls: [call("email_propose_send", { to: "alex@example.com", subject: "Saturday", body: "See you at 10." })] }, say("Proposed. Not sent until you confirm.")];
+async function emailCard(o: Parameters<typeof stack>[1] = {}) {
+  const s = await stack(EMAIL, { email: {}, ...o });
+  await s.say("email Alex that I'll see him at 10");
+  const cardPost = s.posts().at(-1)!.body;
+  assert.match(cardPost.content, /^🔒 \*\*Send an email\*\*/, JSON.stringify(s.posts().map((p) => p.body.content)));
+  const [yes, no] = cardPost.components[0].components;
+  return { s, cardPost, yes, no, id: String(yes.custom_id).split(":")[2]! };
+}
+
+test("email, first press in a DM: acknowledged at once with the buttons disabled, sent once, and shown as Sent only on Gmail's recorded acceptance", async () => {
+  const { s, cardPost, yes } = await emailCard();
+  assert.equal(s.smtp!.transactions.length, 0, "nothing is sent before the press");
+  await s.press(yes.custom_id, { dm: true, components: cardPost.components });
+  const ack = s.callbacks().at(-1)!.body;
+  assert.equal(ack.type, 7);
+  assert.match(ack.data.content, /⏳ In progress/);
+  assert.ok(ack.data.components[0].components.every((b: any) => b.disabled === true));
+  assert.equal(s.smtp!.transactions.length, 1, "sent once");
+  const patch = s.patches().at(-1)!;
+  assert.deepEqual(patch.body.components, []);
+  assert.match(patch.body.content, /✅ Sent: Gmail accepted the message for delivery \(not proof of delivery/);
+  assert.doesNotMatch(patch.body.content, /⚠️/);
+  s.ch.stop();
+});
+
+test("email, repeated and concurrent presses (Confirm twice, then Cancel) while it is being sent: one send, an in-progress answer, and the result is not overwritten", async () => {
+  const { s, yes, no } = await emailCard();
+  await s.press(yes.custom_id, { wait: false });
+  await s.press(yes.custom_id, { wait: false });
+  await s.press(no.custom_id, { wait: false });
+  await new Promise((r) => setTimeout(r, 20));
+  await s.ch.idle();
+  assert.equal(s.smtp!.transactions.length, 1, "exactly one send");
+  const cbs = s.callbacks().slice(-3).map((c) => c.body);
+  assert.equal(cbs[0].type, 7);
+  for (const c of cbs.slice(1)) {
+    assert.equal(c.type, 4);
+    assert.equal(c.data.flags, 64, "answered privately");
+    assert.match(c.data.content, /⏳ In progress: this is already being handled\. Nothing will run twice/);
+  }
+  assert.equal(s.patches().length, 1, "one result written on the card");
+  assert.match(s.patches()[0]!.body.content, /✅ Sent:/);
+
+  // A later press on the answered card: privately "already", nothing sent, the card keeps its result.
+  await s.press(yes.custom_id);
+  assert.equal(s.smtp!.transactions.length, 1);
+  assert.equal(s.patches().length, 1);
+  assert.match(s.callbacks().at(-1)!.body.data.content, /Already answered: ✅ Sent:/);
+  // After a restart (no memory in the channel) the server answers from its records: Already sent, nothing sent again.
+  const again = await s.decide(String(yes.custom_id).split(":")[2]!, "confirm");
+  assert.equal(again.outcome, "already");
+  assert.match(again.text, /^Already sent: Gmail accepted it earlier \(not proof of delivery\)\. Nothing was sent again\.$/);
+  assert.equal(s.smtp!.transactions.length, 1);
+  s.ch.stop();
+});
+
+test("email, expired confirmation: nothing is sent and the card says Expired", async () => {
+  const { s, yes, id } = await emailCard();
+  assert.ok(s.x.proposals.take(id), "the proposal is gone (expired, or lost in a restart)");
+  await s.press(yes.custom_id);
+  assert.equal(s.smtp!.transactions.length, 0);
+  const patch = s.patches().at(-1)!;
+  assert.deepEqual(patch.body.components, []);
+  assert.match(patch.body.content, /⌛ Expired: this proposal expired or was lost in a restart\. Nothing was done\./i);
+  assert.doesNotMatch(patch.body.content, /✅|Sent:/);
+  s.ch.stop();
+});
+
+test("email, Discord update failure after Gmail accepted it: never sent again, and the result is posted as a new message", async () => {
+  const { s, yes, id } = await emailCard({ failPatch: true, failCallback: true });
+  await s.press(yes.custom_id);
+  assert.equal(s.smtp!.transactions.length, 1, "the acknowledgement and the card edit both failed: still exactly one send");
+  assert.equal(s.patches().length, 1, "the card edit was tried once, never retried by deciding again");
+  assert.match(s.posts().at(-1)!.body.content, /^✅ Sent: Gmail accepted the message for delivery/);
+  await s.press(yes.custom_id);
+  assert.equal(s.smtp!.transactions.length, 1, "a press after the failed update sends nothing");
+  const again = await s.decide(id, "confirm");
+  assert.equal(again.outcome, "already");
+  assert.match(again.text, /^Already sent/);
+  assert.equal(s.smtp!.transactions.length, 1);
+  s.ch.stop();
+});
+
+test("email, Gmail gives no answer: the card says the outcome is unknown, never Sent, and nothing is retried", async () => {
+  const { s, yes } = await emailCard({ email: { endOfData: "hang" } });
+  await s.press(yes.custom_id);
+  assert.equal(s.smtp!.transactions.length, 1);
+  const patch = s.patches().at(-1)!;
+  assert.match(patch.body.content, /⚠️ Outcome UNKNOWN/);
+  assert.doesNotMatch(patch.body.content, /✅|Sent:/);
+  s.ch.stop();
+});
+
+// ---- review of PR 24: what is said about a card whose result is not on record, and a press that changed nothing ------------------------
+
+test("email, a press while another confirmation is still sending: 'in progress or unknown', never 'not sent'", async () => {
+  const { s, yes, id } = await emailCard({ email: { endOfData: "hang" } });
+  // The first confirmation is in flight (Gmail has not answered): the card is claimed and has no recorded result yet.
+  await s.press(yes.custom_id, { wait: false });
+  await new Promise((r) => setTimeout(r, 20));
+  // A second decision reaching the server meanwhile (the web page, or a channel that restarted and lost its in-flight memory).
+  const during = await s.decide(id, "confirm");
+  assert.equal(during.ok, false);
+  assert.equal(during.outcome, "unknown");
+  assert.match(during.text, /being sent right now, or its outcome is unknown\. Check Gmail's Sent folder/);
+  assert.doesNotMatch(during.text, /not sent/);
+  assert.notEqual(during.open, true, "the card is claimed, so it is not offered again");
+  await s.ch.idle();
+  assert.equal(s.smtp!.transactions.length, 1, "still one send");
+  s.ch.stop();
+});
+
+test("a press that changed nothing on the server keeps the card's buttons and is not remembered as an answer", async () => {
+  const calls: string[] = [];
+  let fail = true;
+  const sent: { method: string; path: string; body: any }[] = [];
+  const sockets: any[] = [];
+  class Sock {
+    listeners: Record<string, ((ev: any) => void)[]> = {};
+    constructor() {
+      sockets.push(this);
+    }
+    send() {}
+    close() {}
+    addEventListener(type: string, fn: (ev: any) => void) {
+      (this.listeners[type] ??= []).push(fn);
+    }
+    receive(p: object) {
+      for (const fn of this.listeners.message ?? []) fn({ data: JSON.stringify(p) });
+    }
+  }
+  const fakeFetch = (async (url: string, init: any) => {
+    const path = url.replace("https://discord.com/api/v10", "");
+    sent.push({ method: init.method ?? "GET", path, body: init.body ? JSON.parse(init.body) : undefined });
+    return new Response(JSON.stringify(path === "/gateway/bot" ? { url: "wss://gateway.discord.gg" } : { id: "posted-1" }), { status: 200 });
+  }) as typeof fetch;
+  // The server's answer to a press that changed nothing: failed, and the card is still open and answerable there.
+  const decide: ChannelDecide = async (cardId, verb) => {
+    calls.push(`${verb}:${cardId}`);
+    return fail ? { ok: false, outcome: "failed", text: "Not done: jobs are not available right now.", open: true } : { ok: true, outcome: "done", text: "Done." };
+  };
+  const ch = discordChannel({ token: "tok", channelId: CHANNEL, ownerId: OWNER_ID }, async () => ({ reply: "ok" }), { fetch: fakeFetch, WebSocket: Sock as any, random: () => 0.5, log: () => undefined, decide });
+  ch.start();
+  for (let i = 0; i < 200 && !sockets.length; i++) await new Promise((r) => setTimeout(r, 5));
+  const ws = sockets[0]!;
+  ws.receive({ op: 10, d: { heartbeat_interval: 3_600_000 } });
+  ws.receive({ op: 0, s: 1, t: "READY", d: { session_id: "s1", resume_gateway_url: "wss://resume.discord.gg", user: { id: "999999999999999999", username: "Orbit" } } });
+  const buttons = [{ type: 1, components: [{ type: 2, style: 1, label: "Start job", custom_id: `orbit:confirm:${ID}` }, { type: 2, style: 2, label: "Not now", custom_id: `orbit:cancel:${ID}` }] }];
+  let seq = 1;
+  const press = async () => {
+    ws.receive({ op: 0, s: ++seq, t: "INTERACTION_CREATE", d: { id: `i${seq}`, token: `t${seq}`, type: 3, channel_id: CHANNEL, member: { user: { id: OWNER_ID } }, message: { id: "m1", content: "🔒 **Start a job**", components: buttons }, data: { component_type: 2, custom_id: `orbit:confirm:${ID}` } } });
+    await new Promise((r) => setTimeout(r, 20));
+    await ch.idle();
+  };
+  await press();
+  const first = sent.filter((x) => x.method === "PATCH").at(-1)!.body;
+  assert.match(first.content, /⚠️ Not done: jobs are not available right now\.\nThis is still waiting: you can press again\./);
+  assert.deepEqual(first.components, buttons, "the buttons are back, enabled");
+  // The second press reaches the server again (it is not answered from a cache), and this time it runs.
+  fail = false;
+  await press();
+  assert.deepEqual(calls, [`confirm:${ID}`, `confirm:${ID}`]);
+  const second = sent.filter((x) => x.method === "PATCH").at(-1)!.body;
+  assert.match(second.content, /✅ Done\./);
+  assert.deepEqual(second.components, [], "answered: the buttons are gone");
+  // Now it is answered: a third press is answered privately from memory and never reaches the server.
+  await press();
+  assert.equal(calls.length, 2);
+  assert.match(sent.filter((x) => /callback$/.test(x.path)).at(-1)!.body.data.content, /Already answered: ✅ Done\./);
+  ch.stop();
 });
