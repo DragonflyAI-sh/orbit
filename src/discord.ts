@@ -8,9 +8,9 @@
 //
 // It speaks the Discord Gateway (v10, JSON) over Node's built-in WebSocket and the REST API over fetch: no dependency. Messages from
 // anyone but the owner, from bots (itself included), from other channels, edits and DMs are ignored and never reach the model.
-// Turns run one at a time, in arrival order. Confirmations (launches, server operations, protected vault writes) are never possible
-// from Discord: the reply says how many are waiting and links the web page, where they are confirmed as always.
-import type { ChannelCard, ChannelDecide } from "./channel-cards.ts";
+// Turns run one at a time, in arrival order. A card of a kind a channel may confirm is posted with Confirm and Cancel buttons
+// (src/channel-cards.ts); any other card waits on the web page, and the reply says how many are waiting there.
+import type { ChannelCard, ChannelDecide, ChannelOutcome } from "./channel-cards.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { splitText } from "./split-text.ts";
@@ -156,39 +156,81 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
     }
   }
 
-  // A pressed button (INTERACTION_CREATE, a message component). Discord wants an answer within 3 seconds, so the press is
-  // acknowledged at once (a deferred update: the message stays as it is), and the decision runs in the channel's queue, behind any
-  // turn in progress. Then the card's message is rewritten with what happened and loses its buttons: a card is answered once.
-  // Anyone but the owner, in any channel but this one, changes nothing.
+  // A pressed button (INTERACTION_CREATE, a message component). Discord wants an answer within 3 seconds, so the first valid press
+  // is answered at once with an update of the card's own message (UPDATE_MESSAGE): the buttons are disabled and the message says the
+  // decision is in progress. The decision then runs in the channel's queue, behind any turn in progress, exactly once: the card is
+  // marked in progress here before anything is queued, so a repeated or concurrent press is answered privately ("in progress" or
+  // "already answered") and never reaches the server's decision code. When the decision is made, the message is rewritten with
+  // what happened and loses its buttons. A failure to update Discord never runs the decision again: the result is posted as a new
+  // message instead. Anyone but the owner, in any channel but this one, changes nothing.
+  const inFlight = new Set<string>();
+  const answered = new Map<string, string>(); // card id -> the result line shown, for presses after it was answered
+  const remember = (cardId: string, line: string) => {
+    answered.set(cardId, line);
+    if (answered.size > 200) answered.delete(answered.keys().next().value!);
+  };
+  const MARK: Record<ChannelOutcome, string> = { done: "✅", sent: "✅", cancelled: "🚫", already: "ℹ️", expired: "⌛", failed: "⚠️", unknown: "⚠️" };
+  const disabled = (rows: unknown) =>
+    Array.isArray(rows) ? rows.map((r: any) => ({ type: 1, components: (Array.isArray(r?.components) ? r.components : []).map((c: any) => ({ ...c, disabled: true })) })) : [];
   function pressed(d: any) {
     if (d?.type !== 3 || d?.data?.component_type !== 2 || d?.channel_id !== config.channelId) return;
     const m = BUTTON_ID.exec(typeof d.data.custom_id === "string" ? d.data.custom_id : "");
     const who = d.member?.user?.id ?? d.user?.id;
-    const answer = (body: unknown) => rest("POST", `/interactions/${d.id}/${d.token}/callback`, body).catch(() => undefined);
-    if (!m || !o.decide) return void answer({ type: 4, data: { content: "That button is not one of mine.", flags: 64 } });
+    // One attempt only: an answer later than Discord's 3 seconds is useless, and a failure is logged, never hidden.
+    const answer = async (body: unknown): Promise<boolean> => {
+      const res = await rest("POST", `/interactions/${d.id}/${d.token}/callback`, body, 3).catch((e) => e as Error);
+      const ok = !(res instanceof Error) && res.ok;
+      if (!ok) log("interaction_answer_failed", { type: (body as { type?: number }).type, status: res instanceof Error ? res.message.slice(0, 120) : res.status });
+      return ok;
+    };
+    const privately = (content: string) => void answer({ type: 4, data: { content, flags: 64, allowed_mentions: { parse: [] } } });
+    if (!m || !o.decide) return privately("That button is not one of mine.");
     if (who !== config.ownerId) {
       log("ignored_non_owner_press", { author: String(who).slice(0, 20) });
-      return void answer({ type: 4, data: { content: "Only the owner of this channel can answer that.", flags: 64 } });
+      return privately("Only the owner of this channel can answer that.");
     }
     const messageId = String(d.message?.id ?? "");
     const before = typeof d.message?.content === "string" ? d.message.content : "";
     const [, verb, cardId] = m as unknown as [string, "confirm" | "cancel", string];
-    void answer({ type: 6 });
+    if (inFlight.has(cardId)) {
+      log("press_in_progress", { card: cardId, verb });
+      return privately("⏳ In progress: this is already being handled. Nothing will run twice; the result will appear on the card.");
+    }
+    const done = answered.get(cardId);
+    if (done) {
+      log("press_already_answered", { card: cardId, verb });
+      return privately(`ℹ️ Already answered: ${done.slice(0, 1500)}\nNothing was done again.`);
+    }
+    inFlight.add(cardId);
+    const working = verb === "confirm" ? "⏳ In progress: confirmed, working on it. The result will appear here." : "⏳ In progress: cancelling.";
+    const acked = answer({ type: 7, data: { content: `${before}\n\n${working}`.slice(0, MAX_CONTENT), allowed_mentions: { parse: [] }, components: disabled(d.message?.components) } });
     queue = queue
       .then(async () => {
         let out: Awaited<ReturnType<ChannelDecide>>;
         try {
           out = await o.decide!(cardId, verb);
         } catch (e) {
-          out = { ok: false, text: `ORBIT could not finish this (${e instanceof Error ? e.message.slice(0, 160) : "error"}). Check the web page before trying again.` };
+          out = { ok: false, outcome: "unknown", text: `ORBIT could not finish this (${e instanceof Error ? e.message.slice(0, 160) : "error"}). The outcome is unknown: check the web page before trying again.` };
         }
-        log("card_answered", { card: cardId, verb, ok: out.ok });
-        const text = `${out.card ? out.card.text : before.replace(/^🔒 /, "")}\n\n${out.ok ? (verb === "confirm" ? "✅" : "🚫") : "⚠️"} ${out.text}`;
-        const res = messageId ? await rest("PATCH", `/channels/${config.channelId}/messages/${messageId}`, { content: text.slice(0, MAX_CONTENT), allowed_mentions: { parse: [] }, components: [] }).catch((e) => e as Error) : new Error("no message id");
-        // The decision stands whether or not the message could be rewritten: say it in a new message instead.
-        if (res instanceof Error || !res.ok) await post(`${out.ok ? "✅" : "⚠️"} ${out.text}`);
+        log("card_answered", { card: cardId, verb, ok: out.ok, outcome: out.outcome });
+        const line = `${MARK[out.outcome ?? (out.ok ? (verb === "confirm" ? "done" : "cancelled") : "failed")]} ${out.text}`;
+        // A press that changed nothing on the server (the card is still open there) is not an answer: it is not remembered, and the
+        // card keeps its buttons, so the owner can press again and the server decides again from its own record.
+        const stillOpen = out.open === true;
+        if (!stillOpen) remember(cardId, line);
+        inFlight.delete(cardId);
+        // The edit goes after the acknowledgement, so it can never be overtaken by it.
+        await acked;
+        const text = `${out.card ? out.card.text : before.replace(/^🔒 /, "")}\n\n${line}`;
+        const res = messageId ? await rest("PATCH", `/channels/${config.channelId}/messages/${messageId}`, { content: (stillOpen ? `${before}\n\n${line}\nThis is still waiting: you can press again.` : text).slice(0, MAX_CONTENT), allowed_mentions: { parse: [] }, components: stillOpen && Array.isArray(d.message?.components) ? d.message.components : [] }).catch((e) => e as Error) : new Error("no message id");
+        // The decision stands whether or not the message could be rewritten: say it in a new message instead (never decide again).
+        if (res instanceof Error || !res.ok) {
+          log("card_update_failed", { card: cardId, status: res instanceof Error ? res.message.slice(0, 120) : res.status });
+          await post(line);
+        }
       })
-      .catch((e) => log("press_failed", { detail: e instanceof Error ? e.message.slice(0, 200) : "error" }));
+      .catch((e) => log("press_failed", { detail: e instanceof Error ? e.message.slice(0, 200) : "error" }))
+      .finally(() => inFlight.delete(cardId));
   }
 
   // Attachments (owner messages only, docs/discord.md): images become photos on the turn, fetched as JPEG at most 1,600 px on the
