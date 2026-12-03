@@ -7,10 +7,24 @@ An instance can take a Discord channel as a second front door to its **Assistant
 - **Who it answers.** Only the owner's messages in that channel are run, and they are owner turns with the same tools, policy and storage as the web page. Messages from anyone else, from bots (itself included) and from other channels are ignored and never reach the model, as are edits, DMs and system messages. A message from someone else is logged with only the author's id.
 - **Replies.** The reply posts as a Discord reply to your message. A long reply is split into ordered messages of at most 2,000 characters that, joined, are exactly the reply. Mentions in replies never ping anyone, and the channel shows "typing…" while a turn runs.
 - **Order.** Turns run one at a time, in order. If the web page already has a reply running, the Discord message is refused with a note to send it again, never queued silently. The same happens in the other direction.
-- **Confirmations stay on the web page.** A turn that makes proposals (a launch, a server operation, a protected vault write) says how many are waiting and links the page. Nothing can be confirmed from Discord.
+- **Confirmations.** Most things you ask for now run without a confirmation (docs/confirmations.md). A card that still waits is posted in the channel after the reply, with the same wording as the page and two buttons, for example "Send email" and "Don't send". Pressing one is carried out by the same code as the page's Confirm and Cancel, and the message is rewritten with what happened and loses its buttons. See "Confirmations" below for what can and cannot be answered here.
 - **Photos and files.** Attached images become photos on the turn, the same as uploads on the page. They are fetched as JPEG at most 1,600 px on the long edge through Discord's media proxy, which converts PNG, WebP and HEIC. A photo still over 1 MB is refused, and at most 10 are sent per message. Small text files (up to 64 KB: .txt, .md, .csv, .json, .log, .yaml and similar) are added to the message as quoted text. Any other file is named in the reply as not read. Only Discord's own CDN hosts are fetched, and never with the bot token.
 - **The same conversation as the web page.** A turn sent from the page's Assistant tab is shown in the channel too: your message, quoted and marked "From the web page", then the reply. So the channel and the tab show the same conversation, in order.
 - **Alerts.** With no webhook installed, notifications (a part going down, a job finishing) are posted in the channel by the bot. Quiet hours apply as they do for the webhook. ORBIT keeps its webhook if one is installed.
+
+## Confirmations
+
+Code: `src/channel-cards.ts` (the card as channel text and buttons, from its A2UI description), `src/discord.ts` (`postCard`, `pressed`), `src/server.ts` (`channelDecide`, `decideProposal`). Tests: `test/discord-cards.test.ts`.
+
+- **What gets buttons here.** Job launches and steers, protected vault edits, Gmail labels, mark-as-read and sending an email. Under the default confirmation policy most of these already run without a card; a card appears when the policy asks (a duplicate-looking launch, the launch limit, automatic runs turned off) and always for an email.
+- **What never does.** Server, host and workspace operations (restart, deploy, rollback, config, OS updates, reboot, Funnel, workspace writes and commands). They wait on the web page, and the reply says how many are waiting there, as before. A Discord account is a different identity check from the page's.
+- **Only what you can read in full.** A card whose content does not fit a Discord message unclipped (a field over 1,200 characters, or the whole card over 1,900) gets no buttons here and waits on the web page. You never confirm from Discord something you could not read there.
+- **Who can press.** Only the owner, in the configured channel. Anyone else gets a private "Only the owner of this channel can answer that." and nothing changes.
+- **Once.** The press is acknowledged at once and the decision runs in order behind any turn in progress. A second press, or a press on a card already answered on the web page or expired, changes nothing and the message says so.
+- **What a button carries.** Only the card's id and confirm or cancel. What runs is decided by the server from its own stored card and its digest, never by anything in the Discord message.
+- **Not yet.** A card answered on the web page keeps its buttons in Discord until someone presses one (the press then says it was already answered).
+
+No new bot permission or scope is needed; button presses arrive on the connection the bot already has.
 
 ## Configuration
 

@@ -10,6 +10,7 @@
 // anyone but the owner, from bots (itself included), from other channels, edits and DMs are ignored and never reach the model.
 // Turns run one at a time, in arrival order. Confirmations (launches, server operations, protected vault writes) are never possible
 // from Discord: the reply says how many are waiting and links the web page, where they are confirmed as always.
+import type { ChannelCard, ChannelDecide } from "./channel-cards.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { splitText } from "./split-text.ts";
@@ -37,7 +38,9 @@ const FATAL: Record<number, string> = {
   4014: "Discord refused the intents: turn on Message Content Intent on the app's Bot page, then restart.",
 };
 
-export type ChannelTurnResult = { reply?: string; error?: string; busy?: boolean; proposals?: number };
+// `proposals`: cards that wait on the web page only. `cards`: cards the owner may answer here, shown with their buttons
+// (src/channel-cards.ts, docs/discord.md "Confirmations").
+export type ChannelTurnResult = { reply?: string; error?: string; busy?: boolean; proposals?: number; cards?: ChannelCard[] };
 // `photos`: JPEG bytes from the message's image attachments (the server checks and stores them like a page upload).
 export type ChannelTurn = (text: string, extra?: { photos?: Buffer[] }) => Promise<ChannelTurnResult>;
 
@@ -78,7 +81,7 @@ type Deps = {
 
 export type DiscordChannel = ReturnType<typeof discordChannel>;
 
-export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { webUrl?: string; name?: string } & Deps = {}) {
+export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { webUrl?: string; name?: string; decide?: ChannelDecide } & Deps = {}) {
   const http = o.fetch ?? fetch;
   const Socket = o.WebSocket ?? (globalThis.WebSocket as unknown as new (url: string) => WS);
   const now = o.now ?? (() => new Date());
@@ -139,6 +142,54 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
   }
 
   const typing = () => void rest("POST", `/channels/${config.channelId}/typing`).catch(() => undefined);
+
+  // A card the owner may answer here: its text and one row of two buttons. The button ids name the card and the answer only; what
+  // the answer does is decided by the server from its own stored card (src/server.ts channelDecide), never by anything in Discord.
+  const BUTTON_ID = /^orbit:(confirm|cancel):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+  async function postCard(card: ChannelCard): Promise<void> {
+    if (!o.decide || card.buttons.length !== 2) return;
+    const components = [{ type: 1, components: card.buttons.map((b) => ({ type: 2, style: b.style === "primary" ? 1 : 2, label: b.label.slice(0, 80), custom_id: `orbit:${b.verb}:${card.id}` })) }];
+    const res = await rest("POST", `/channels/${config.channelId}/messages`, { content: `🔒 ${card.text}`.slice(0, MAX_CONTENT), allowed_mentions: { parse: [] }, components }).catch((e) => e as Error);
+    if (res instanceof Error || !res.ok) {
+      log("card_post_failed", { card: card.id, status: res instanceof Error ? res.message.slice(0, 120) : res.status });
+      await post(`🔒 A confirmation is waiting, but it could not be shown here. Answer it on${o.webUrl ? ` ${o.webUrl}` : " the web page"}. Nothing has run yet.`);
+    }
+  }
+
+  // A pressed button (INTERACTION_CREATE, a message component). Discord wants an answer within 3 seconds, so the press is
+  // acknowledged at once (a deferred update: the message stays as it is), and the decision runs in the channel's queue, behind any
+  // turn in progress. Then the card's message is rewritten with what happened and loses its buttons: a card is answered once.
+  // Anyone but the owner, in any channel but this one, changes nothing.
+  function pressed(d: any) {
+    if (d?.type !== 3 || d?.data?.component_type !== 2 || d?.channel_id !== config.channelId) return;
+    const m = BUTTON_ID.exec(typeof d.data.custom_id === "string" ? d.data.custom_id : "");
+    const who = d.member?.user?.id ?? d.user?.id;
+    const answer = (body: unknown) => rest("POST", `/interactions/${d.id}/${d.token}/callback`, body).catch(() => undefined);
+    if (!m || !o.decide) return void answer({ type: 4, data: { content: "That button is not one of mine.", flags: 64 } });
+    if (who !== config.ownerId) {
+      log("ignored_non_owner_press", { author: String(who).slice(0, 20) });
+      return void answer({ type: 4, data: { content: "Only the owner of this channel can answer that.", flags: 64 } });
+    }
+    const messageId = String(d.message?.id ?? "");
+    const before = typeof d.message?.content === "string" ? d.message.content : "";
+    const [, verb, cardId] = m as unknown as [string, "confirm" | "cancel", string];
+    void answer({ type: 6 });
+    queue = queue
+      .then(async () => {
+        let out: Awaited<ReturnType<ChannelDecide>>;
+        try {
+          out = await o.decide!(cardId, verb);
+        } catch (e) {
+          out = { ok: false, text: `ORBIT could not finish this (${e instanceof Error ? e.message.slice(0, 160) : "error"}). Check the web page before trying again.` };
+        }
+        log("card_answered", { card: cardId, verb, ok: out.ok });
+        const text = `${out.card ? out.card.text : before.replace(/^🔒 /, "")}\n\n${out.ok ? (verb === "confirm" ? "✅" : "🚫") : "⚠️"} ${out.text}`;
+        const res = messageId ? await rest("PATCH", `/channels/${config.channelId}/messages/${messageId}`, { content: text.slice(0, MAX_CONTENT), allowed_mentions: { parse: [] }, components: [] }).catch((e) => e as Error) : new Error("no message id");
+        // The decision stands whether or not the message could be rewritten: say it in a new message instead.
+        if (res instanceof Error || !res.ok) await post(`${out.ok ? "✅" : "⚠️"} ${out.text}`);
+      })
+      .catch((e) => log("press_failed", { detail: e instanceof Error ? e.message.slice(0, 200) : "error" }));
+  }
 
   // Attachments (owner messages only, docs/discord.md): images become photos on the turn, fetched as JPEG at most 1,600 px on the
   // long edge through Discord's media proxy (it converts PNG, WebP and HEIC), and refused if still over 1 MB; small text files
@@ -226,6 +277,8 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
       if (out.error) lines.push(`${out.reply ? "\n\n" : ""}⚠️ ${out.error}`);
       if (!out.reply && !out.error) lines.push("(The turn finished without a reply.)");
       if (out.proposals) lines.push(`\n\n🔒 ${out.proposals === 1 ? "1 proposal is" : `${out.proposals} proposals are`} waiting for your confirmation on${web}. Nothing has run yet.`);
+      // Cards that can be answered here follow as their own messages (postCard); without a decide hook they wait on the web page too.
+      if (out.cards?.length && !o.decide) lines.push(`\n\n🔒 ${out.cards.length === 1 ? "1 proposal is" : `${out.cards.length} proposals are`} waiting for your confirmation on${web}. Nothing has run yet.`);
     }
     return lines.join("");
   }
@@ -256,6 +309,7 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
     const lines = [formatResult(out)];
     if (files.notes.length) lines.push(`\n\n📎 ${files.notes.join(" ")}`);
     await post(lines.join(""), message.id);
+    for (const card of out.cards ?? []) await postCard(card);
   }
 
   function dispatch(t: string, d: any) {
@@ -278,7 +332,7 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
       if (d.type !== 0 && d.type !== 19) return; // default messages and replies only
       const message = { id: String(d.id), content: typeof d.content === "string" ? d.content : "", attachments: Array.isArray(d.attachments) ? d.attachments : [] };
       queue = queue.then(() => handle(message)).catch((e) => log("handle_failed", { detail: e instanceof Error ? e.message.slice(0, 200) : "error" }));
-    }
+    } else if (t === "INTERACTION_CREATE") pressed(d);
   }
 
   function stopHeartbeat() {
@@ -418,13 +472,13 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
     // A turn from the web page's Assistant tab, shown in the channel too (same conversation): the owner's message, quoted and
     // marked as sent from the web, then the reply. Queued behind Discord turns so the channel keeps the conversation's order;
     // skipped while the bot is not connected.
-    mirror(turn: { text: string; photos: number; reply?: string; error?: string; proposals: number }) {
+    mirror(turn: { text: string; photos: number; reply?: string; error?: string; proposals: number; cards?: ChannelCard[] }) {
       if (state === "down") return;
       const said = turn.text.trim() ? turn.text.trim().split("\n").map((l) => `> ${l}`).join("\n") : "> (photos only)";
       const photos = turn.photos ? `\n> 📷 ${turn.photos === 1 ? "1 photo" : `${turn.photos} photos`}` : "";
       queue = queue
         .then(async () => {
-          if (await post(`🌐 **From the web page:**\n${said}${photos}`)) await post(formatResult(turn));
+          if (await post(`🌐 **From the web page:**\n${said}${photos}`) && (await post(formatResult(turn)))) for (const card of turn.cards ?? []) await postCard(card);
         })
         .catch((e) => log("mirror_failed", { detail: e instanceof Error ? e.message.slice(0, 200) : "error" }));
     },

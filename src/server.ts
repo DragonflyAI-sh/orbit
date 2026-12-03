@@ -42,6 +42,11 @@ import type { JobInput, Scheduler } from "./schedule.ts";
 import { parseJob } from "./schedule.ts";
 import type { Watch } from "./watch.ts";
 import { findDuplicates, withDuplicateWarning } from "./duplicates.ts";
+import { proposalActionOf } from "./a2ui.ts";
+import { channelCard, type ChannelCard, type ChannelDecide } from "./channel-cards.ts";
+import { cardActivity, messageEvents, parseRunInput, proposalResult, runError, runFinished, runStarted, sse, SSE_KEEPALIVE, type AguiEvent } from "./agui.ts";
+import { withAutoRun, type AutoSettle } from "./auto-run.ts";
+import type { ConfirmPolicy } from "./confirm-policy.ts";
 import { recentContext, stateRecentContext } from "./recent-context.ts";
 import type { RecentContextPort } from "./recent-context.ts";
 import { threadService } from "./thread-service.ts";
@@ -96,7 +101,7 @@ import type { WorkspaceService } from "./workspace/service.ts";
 import { WORKSPACE_ADMIN_TOOL_NAMES } from "./workspace/admin.ts";
 import type { WorkspaceAdmin } from "./workspace/admin.ts";
 import { AUTO_GLOBAL_PER_DAY_DEFAULT, isTaskId, parseCreate, TaskError, taskFile, taskStore } from "./tasks.ts";
-import type { Observers, Provenance, Tasks } from "./tasks.ts";
+import type { LinkableProposal, Observers, Provenance, Tasks } from "./tasks.ts";
 import { isTaskToolName, TASK_ASSISTANT_TOOL_NAMES, TASK_TURNS_MAX_CONCURRENT, taskSupervisor } from "./task-supervisor.ts";
 import { taskScheduler } from "./task-scheduler.ts";
 import { taskRouter } from "./task-routing.ts";
@@ -121,6 +126,8 @@ const helpImages = new Map(["gcal-1-integrate.png", "gcal-2-secret.png"].map((f)
 const integrationsPage = personaPage(readFileSync(new URL("./web/integrations.html", import.meta.url), "utf8"));
 const photosJs = personaText(readFileSync(new URL("./web/photos.js", import.meta.url), "utf8"));
 const filesJs = personaText(readFileSync(new URL("./web/files.js", import.meta.url), "utf8"));
+// The page's A2UI renderer for proposal cards (src/web/a2ui.js, docs/confirmations.md). No persona text in it.
+const a2uiJs = readFileSync(new URL("./web/a2ui.js", import.meta.url), "utf8");
 const galleryJs = personaText(readFileSync(new URL("./web/gallery.js", import.meta.url), "utf8"));
 const appearanceJs = personaText(readFileSync(new URL("./web/appearance.js", import.meta.url), "utf8"));
 // The page's component library: ORBIT's scoped build of Pico CSS, vendored (src/web/vendor/pico/README.md). Served from
@@ -240,10 +247,12 @@ export type Deps = {
   // `markRead`: the owner-confirmed mark-as-read proposals (src/email-read-status.ts, docs/email-mark-read.md). Absent: no such tool.
   integrations?: { store: IntegrationStore; calendar: CalendarReader; email: EmailService; send?: EmailSender; markRead?: EmailReadMarker };
   channels?: {
-    onTurn?: (turn: ChannelTurn) => void;
+    // `decide`: what a channel calls when its owner presses a card's button (src/channel-cards.ts).
+    onTurn?: (turn: ChannelTurn, decide: ChannelDecide) => void;
     describe?: string;
     // A turn sent from the web page's Assistant tab, so the channel can show it too (the channel is the same conversation).
-    mirror?: (turn: { text: string; photos: number; reply?: string; error?: string; proposals: number }) => void;
+    // `proposals`: cards that wait on the web page only; `cards`: cards the channel may show with their buttons.
+    mirror?: (turn: { text: string; photos: number; reply?: string; error?: string; proposals: number; cards?: ChannelCard[] }) => void;
   };
   // The clock for thread cards and the recent-context note. Tests inject one; it must be the clock the proposals use.
   now?: () => Date;
@@ -255,6 +264,9 @@ export type Deps = {
   // The Gmail label namespace this install may create labels in (docs/email-labels.md, "Creating labels"). From the persona by default
   // (labelNamespaceOf: trusted startup configuration); tests pass it, and null means none (label creation is refused).
   labelNamespace?: string | null;
+  // The confirmation policy (src/confirm-policy.ts, docs/confirmations.md): which proposals run straight away instead of waiting for
+  // a click. Absent: every proposal waits for the owner's Confirm, exactly as before the policy existed.
+  confirmations?: ConfirmPolicy;
 };
 
 export function withStaleness(status: PortStatus, now: Date): PortStatus {
@@ -361,6 +373,7 @@ export function buildServer({
   abortGraceMs,
   role = PERSONA.role,
   labelNamespace = labelNamespaceOf(PERSONA),
+  confirmations,
 }: Deps): Server {
   // Every policy decision in this server is made for this install's role: a standard install refuses the admin ports and their chat
   // tools for everyone, at tool registration (prepare) and again at dispatch (allowAgent) and on every route (owned).
@@ -580,6 +593,9 @@ export function buildServer({
     // Only an open job_launch proposal bound to the Assistant (made by its own job_launch call) can answer a task's job request.
     linkable: (pid) => {
       const p = proposals.peek(pid);
+      // A launch the confirmation policy already started from the Assistant can be linked too: the same routine and brief checks apply.
+      const started = p ? undefined : autoLaunched.get(pid);
+      if (started) return { ok: true, proposal: started };
       if (!p) return { ok: false, why: "no open proposal has that id (it was never made, already used, or expired)" };
       if (p.kind !== "job_launch") return { ok: false, why: "that proposal is not a job launch" };
       if (p.origin !== assistantSessionId()) return { ok: false, why: "that proposal was not made in the Assistant" };
@@ -708,6 +724,144 @@ export function buildServer({
     };
   };
 
+  // ---- Carrying out a confirmed proposal. The owner's click (POST /chat/proposals/:id/confirm) and the confirmation policy
+  // (settleAuto, docs/confirmations.md) both end in the same code, so an automatic run checks, records and reports exactly what a
+  // click does. `spent`: the proposal was taken (single use); false means nothing ran and it is still open.
+  type Settled = { code: number; body: unknown };
+  const GONE = { error: "No open proposal with that id. It was already confirmed, cancelled or expired." };
+  const USED = { error: "This proposal was already used. Nothing was done again." };
+  // A launch (docs/adr/0002-work-sessions.md). Everything that can refuse it without spending the proposal runs first: the origin check,
+  // the work-session store, and an optional attachment to an existing work session (owner's request body only; never the model). Then
+  // take() and the card's compare-and-set make it single use, the link is written (`launching`) before any external step, the job is
+  // registered carrying the link in the same write, and the launcher's result is recorded on both.
+  const runLaunch = async (open: Proposal & { kind: "job_launch" }, attach: unknown, auto?: { why: string }): Promise<Settled & { spent: boolean }> => {
+    if (!jobs) return { code: 503, body: { error: "Jobs are not enabled." }, spent: false };
+    const origin = originOf(open);
+    if ("conflict" in origin) return { code: 409, body: { error: "This proposal's recorded conversation does not match the conversation that stores its card. Nothing was done." }, spent: false };
+    let plan;
+    try {
+      work.check();
+      plan = work.plan(attach, origin, jobsReader, (j) => recon.view(j));
+    } catch (e) {
+      if (e instanceof WorkError) return { code: e.code, body: { error: e.message }, spent: false };
+      throw e;
+    }
+    const taken = proposals.take(open.id);
+    if (!taken || taken.kind !== "job_launch") {
+      const known = cardSvc(open.id).missing(open.id);
+      return known ? { code: known.code, body: { ...(known.body as object), ...(safeLink(open.id) ? { work: safeLink(open.id) } : {}) }, spent: false } : { code: 404, body: GONE, spent: false };
+    }
+    if (!cardSvc(taken.id).claim(taken.id, "confirmed", auto)) return { code: 409, body: USED, spent: true };
+    if (hasLegacyContext((taken as { context?: unknown }).context)) {
+      const refused = { code: 409, body: { error: LEGACY_CONTEXT_ERROR, context: { refused: true, reason: "unsupported" } } };
+      cardSvc(taken.id).settle(taken.id, refused);
+      return { ...refused, spent: true };
+    }
+    let link: RunLink;
+    try {
+      link = work.begin(taken.id, origin, plan);
+    } catch (e) {
+      const refused = { code: 503, body: { error: `Not launched: the work-session record could not be written (${e instanceof WorkError ? e.message : "write failed"}). Nothing was sent to a runner.` } };
+      cardSvc(taken.id).settle(taken.id, refused);
+      return { ...refused, spent: true };
+    }
+    let result: Settled;
+    try {
+      // The proposal's lane is enforced by the launcher: a build card never launches on a research routine, or the reverse.
+      result = await launchJob(taken.routine, taken.brief, undefined, { proposal: taken.id, workSession: link.workSession, origin: origin.session }, taken.lane === "research" ? "research" : "build");
+    } catch (e) {
+      // The launcher threw: whether a job was registered or fired is not known here. The job store is read (never retried) and
+      // the link says what it shows: no job means nothing was sent; a job without a fire result is ambiguous.
+      let after: RunLink | undefined;
+      try {
+        work.reconcile(jobsReader, taken.id);
+        after = work.linkOf(taken.id);
+      } catch {
+        after = undefined;
+      }
+      result = { code: 500, body: { error: `The launch did not complete normally (${e instanceof Error ? e.message.slice(0, 200) : "error"}). It was not retried.`, ...(after?.launch.job ? { job: { id: after.launch.job } } : {}), outcome: after?.launch.state ?? "unknown" } };
+      cardSvc(taken.id).settle(taken.id, result);
+      return { code: result.code, body: { ...(result.body as object), work: linkView(after) ?? { workSession: link.workSession, launch: { state: "unknown" } } }, spent: true };
+    }
+    let recorded: RunLink | undefined;
+    try {
+      recorded = work.settle(taken.id, result);
+    } catch {
+      // The link stays `launching`; the job carries its link, so the next start reconciles it from the job store.
+      recorded = undefined;
+    }
+    cardSvc(taken.id).settle(taken.id, result);
+    return { code: result.code, body: { ...(result.body as object), work: linkView(recorded) ?? { ...linkView(link), note: "The launch result could not be written to the work-session record; it is reconciled from the job store at the next start." } }, spent: true };
+  };
+
+  // Launches the confirmation policy started from the Assistant, kept so a task's job request can still be linked to one after it
+  // ran (taskSupervisor.linkable below): what the proposal store held for it, copied at the moment it was taken. In memory, newest 50.
+  const autoLaunched = new Map<string, LinkableProposal>();
+  // The confirmation policy's run of a proposal a tool call just made (src/auto-run.ts). The turn is the owner's own (tools are only
+  // offered to the owner, and the wrapper is only installed for him), and every gate the click route applies is applied again here:
+  // the proposals port, the kind's own port, the admin install for admin kinds, the conversation binding, single use (take plus the
+  // card's compare-and-set), and the service's own re-validation of the held action against the digest. The card is stored first, so
+  // what ran is on record in the conversation it was asked in, marked as decided by the policy with the reason.
+  const settleAuto: AutoSettle = async (p, turn, why) => {
+    const inAssistant = turn.conversation === assistantSessionId();
+    const threadId = inAssistant ? ASSISTANT_ID : /^chat:[0-9a-f-]+$/.test(turn.conversation) ? turn.conversation.slice(5) : undefined;
+    if (!threadId) return { ran: false, why: "this conversation cannot hold a card" };
+    const port = p.kind === "vault_edit" ? "vault" : p.kind === "email_labels" || p.kind === "email_mark_read" ? "integrations" : proposalPort(p.kind);
+    for (const gate of [decide("proposals", "confirm", true), decide(port, "confirm", true)]) if (!gate.allow) return { ran: false, why: gate.reason };
+    const service = inAssistant ? asvc : svc;
+    if (!service.adopt(threadId, turn.replyMessage, p)) return { ran: false, why: "its card could not be stored in this conversation" };
+    const auto = { why };
+    const note = (action: string) => audit(port, `auto-confirm:${action}`, { allow: true, reason: `confirmation policy ran proposal ${p.id} without a click (${why})` });
+    const finish = (r: Settled) => (service.settle(p.id, r), { ran: true as const, code: r.code, body: r.body });
+    const taken = () => {
+      const t = proposals.take(p.id);
+      return t && t.kind === p.kind && service.claim(p.id, "confirmed", auto) ? t : undefined;
+    };
+    const lost = { ran: false as const, why: "the proposal was used or withdrawn meanwhile" };
+    if (p.kind === "job_launch") {
+      const held: LinkableProposal = { id: p.id, kind: "job_launch", lane: p.lane === "research" ? "research" : "build", routine: p.routine, brief: p.brief, origin: turn.conversation, createdAt: p.createdAt, auto: true };
+      note(p.lane === "research" ? "research_launch" : "job_launch");
+      const r = await runLaunch(p, undefined, auto);
+      if (!r.spent) return { ran: false, why: String((r.body as { error?: unknown }).error ?? "the launch could not be started") };
+      if (inAssistant) {
+        autoLaunched.set(p.id, held);
+        while (autoLaunched.size > 50) autoLaunched.delete(autoLaunched.keys().next().value!);
+      }
+      return { ran: true, code: r.code, body: r.body };
+    }
+    if (p.kind === "job_steer") {
+      if (!jobs) return { ran: false, why: "jobs are not enabled" };
+      const t = taken();
+      if (!t || t.kind !== "job_steer") return lost;
+      note("job_steer");
+      const steer = jobs.steer(t.job, t.text, { source: "proposal", proposal: t.id });
+      return finish(steer ? { code: 201, body: { steered: t.job, steer } } : { code: 404, body: { error: "That job no longer exists." } });
+    }
+    if (p.kind === "vault_edit") {
+      if (!vaultEdits) return { ran: false, why: "vault writes are not enabled" };
+      const t = taken();
+      if (!t || t.kind !== "vault_edit") return lost;
+      note(`vault_edit:${t.action}`);
+      return finish(await vaultEdits.confirm(t));
+    }
+    if (p.kind === "email_labels") {
+      if (!emailLabels) return { ran: false, why: "email is not enabled" };
+      const t = taken();
+      if (!t || t.kind !== "email_labels") return lost;
+      note(`email_labels:${t.action}`);
+      return finish(await emailLabels.confirm(t));
+    }
+    if (p.kind === "email_mark_read") {
+      if (!integrations?.markRead) return { ran: false, why: "email is not enabled" };
+      const t = taken();
+      if (!t || t.kind !== "email_mark_read") return lost;
+      note("email_mark_read");
+      // The marker checks that the mailbox owner who was asked is the one deciding: the configured owner, whose turn this is.
+      return finish(await integrations.markRead.confirm(t, owner));
+    }
+    return { ran: false, why: "this kind of action always asks first" };
+  };
+
   const isOwnerOf = async (req: IncomingMessage) => Boolean(owner) && (await identify(req)) === owner;
   const audit = (port: string, action: string, decision: { allow: boolean; reason: string }) =>
     console.log(JSON.stringify({ at: new Date().toISOString(), port, action, ...decision }));
@@ -753,6 +907,8 @@ export function buildServer({
       offered.splice(0, offered.length, ...offered.filter((t) => !adminPortOfTool(t.name)));
       current.push("jobs, job steering, server operations, workspace tools, pull-request inspection and the config view are not available on this install (a standard install); do not offer, propose or claim any of them");
     }
+    // The confirmation policy (docs/confirmations.md): the owner's own tools may run a proposal straight away instead of leaving a card.
+    if (confirmations && isOwner && offered.length) offered.splice(0, offered.length, ...withAutoRun(offered, { proposals, policy: confirmations, settle: settleAuto }));
     if (!offered.length) {
       current.push(
         !isOwner
@@ -872,6 +1028,233 @@ export function buildServer({
   // channel has already proven the sender is the owner (its own configured account); a reply already running is reported as
   // busy, never queued.
   const hasRefsIn = (msgs: { attachments?: AttachmentRef[] }[], refs: AttachmentRef[]) => msgs.some((m) => m.attachments?.some((a) => a.id === refs[0]?.id));
+  // ---- decideProposal: the one place a Confirm or Cancel is carried out. The page's POST /chat/proposals/:id/(confirm|cancel), the
+  // AG-UI endpoint's `resume` and a channel's buttons (Discord, docs/discord.md) all call it. `gate` is the caller's owner check for
+  // a policy port; `who` is the login of the person deciding, as the caller established it (the request's identity on the web, the
+  // configured owner for a channel that verified its owner itself); SENT means the caller's helper already answered the request.
+  const SENT = "sent" as const;
+  type Gate = (port: string, action: string) => Promise<Settled | typeof SENT | undefined>;
+  const decideProposal = async (pid: string, confirming: boolean, getInput: () => Promise<Record<string, unknown> | undefined>, gate: Gate, who: () => Promise<string | undefined>): Promise<Settled | typeof SENT> => {
+    {
+      const no = await gate("proposals", confirming ? "confirm" : "cancel");
+      if (no) return no;
+    }
+    const gone = { error: "No open proposal with that id. It was already confirmed, cancelled or expired." };
+    const open = proposals.peek(pid);
+    // Approving a job launch or steer, a server operation or a workspace operation is a privileged action: it also needs that
+    // admin port (owner AND admin install). The decision comes from the stored proposal's kind, never from the request.
+    if (open && isAdminProposalKind(open.kind)) {
+      const no = await gate(proposalPort(open.kind), confirming ? "confirm" : "cancel");
+      if (no) return no;
+    }
+    if (!open) {
+      // A proposal shown in a thread keeps its card: it says what became of it instead of a bare 404.
+      const known = cardSvc(pid).missing(pid);
+      // A repeated confirmation is answered from the records (and the work link, if one was recorded): nothing runs again.
+      const run = known ? safeLink(pid) : undefined;
+      if (known) return { code: known.code, body: run ? { ...(known.body as object), work: run } : known.body };
+    }
+    // Single use has two guards that must agree: the proposal store's take() and the thread card's open -> confirmed/cancelled
+    // compare-and-set. Both are synchronous, so of any number of concurrent requests exactly one gets past them.
+    const claimed = (id: string, to: "confirmed" | "cancelled"): boolean => cardSvc(id).claim(id, to);
+    const alreadyUsed = (): Settled => ({ code: 409, body: USED });
+    if (open?.kind === "ops_admin" && confirming) {
+      // A server operation is confirmed against the digest of the exact action and settings shown on the card. A missing or
+      // different digest changes nothing and leaves the proposal open.
+      const input = await getInput();
+      if (!input) return SENT;
+      if (input.digest !== open.digest) return { code: 409, body: { error: "The confirmation does not match this proposal's digest. Nothing was done." } };
+      if (!adminOps) return { code: 503, body: { error: "Server operations are not enabled." } };
+      const taken = proposals.take(open.id);
+      if (!taken || taken.kind !== "ops_admin") return { code: 404, body: gone };
+      if (!claimed(taken.id, "confirmed")) return alreadyUsed();
+      audit("ops", `confirm:${taken.action}`, { allow: true, reason: `owner confirmed proposal ${taken.id} (digest ${taken.digest.slice(0, 12)})` });
+      const result = await adminOps.confirm(taken);
+      cardSvc(taken.id).settle(taken.id, result);
+      return { code: result.code, body: result.body };
+    }
+    if (open?.kind === "ops_sys" && confirming) {
+      // Tier 3 is confirmed the same way, against the digest of the exact action and target on the card, separately for every
+      // action. The helper checks the digest again, and the expiry, at the privileged boundary.
+      const input = await getInput();
+      if (!input) return SENT;
+      if (input.digest !== open.digest) return { code: 409, body: { error: "The confirmation does not match this proposal's digest. Nothing was done." } };
+      if (!sysOps) return { code: 503, body: { error: "Tier 3 server operations are not enabled." } };
+      const taken = proposals.take(open.id);
+      if (!taken || taken.kind !== "ops_sys") return { code: 404, body: gone };
+      if (!claimed(taken.id, "confirmed")) return alreadyUsed();
+      audit("ops", `confirm:${taken.action}`, { allow: true, reason: `owner confirmed proposal ${taken.id} (digest ${taken.digest.slice(0, 12)})` });
+      const result = await sysOps.confirm(taken);
+      cardSvc(taken.id).settle(taken.id, result);
+      return { code: result.code, body: result.body };
+    }
+    if (open?.kind === "vault_edit" && confirming) {
+      // A protected vault edit is confirmed against the digest of the exact edit and the reasons shown, then validated again
+      // (path rules, secret check, preconditions, policy) by the same pipeline a direct write uses. Owner only, via the policy port.
+      {
+        const no = await gate("vault", "confirm");
+        if (no) return no;
+      }
+      const input = await getInput();
+      if (!input) return SENT;
+      if (input.digest !== open.digest) return { code: 409, body: { error: "The confirmation does not match this proposal's digest. Nothing was done." } };
+      if (!vaultEdits) return { code: 503, body: { error: "Vault writes are not enabled." } };
+      const taken = proposals.take(open.id);
+      if (!taken || taken.kind !== "vault_edit") return { code: 404, body: gone };
+      if (!claimed(taken.id, "confirmed")) return alreadyUsed();
+      audit("vault", `confirm:${taken.action}`, { allow: true, reason: `owner confirmed proposal ${taken.id} (digest ${taken.digest.slice(0, 12)})` });
+      const result = await vaultEdits.confirm(taken);
+      cardSvc(taken.id).settle(taken.id, result);
+      return { code: result.code, body: result.body };
+    }
+    if (open?.kind === "email_send" && confirming) {
+      // One email (docs/email-sending.md). Owner only, confirmed against the digest of the exact message shown on the card (sender, every
+      // recipient, subject, body, reply context), bound to this instance, the owner login and the connected account. The card must belong
+      // to the conversation the proposal was made in. Single use (take + card compare-and-set); the sender then checks everything again,
+      // records the attempt before any byte leaves, and reports the provider's answer as it is (never retried).
+      {
+        const no = await gate("integrations", "send");
+        if (no) return no;
+      }
+      const input = await getInput();
+      if (!input) return SENT;
+      if (input.digest !== open.digest) return { code: 409, body: { error: "The confirmation does not match this proposal's digest. Nothing was sent." } };
+      if (!integrations?.send) return { code: 503, body: { error: "Email sending is not enabled." } };
+      if ("conflict" in originOf(open)) return { code: 409, body: { error: "This proposal's recorded conversation does not match the conversation that stores its card. Nothing was sent." } };
+      const requester = await who();
+      const taken = proposals.take(open.id);
+      if (!taken || taken.kind !== "email_send") return { code: 404, body: gone };
+      if (!claimed(taken.id, "confirmed")) return alreadyUsed();
+      audit("integrations", "confirm:email_send", { allow: true, reason: `owner confirmed proposal ${taken.id} (digest ${taken.digest.slice(7, 19)})` });
+      const result = await integrations.send.confirm(taken, requester);
+      cardSvc(taken.id).settle(taken.id, result);
+      return { code: result.code, body: result.body };
+    }
+    if (open?.kind === "email_mark_read" && confirming) {
+      // Mark exact Gmail messages as read (docs/email-mark-read.md). The mailbox owner only, through the owner-only `integrations` port
+      // (not an admin port: Nova's owner confirms for Nova's own mailbox). Bound to the digest on the card; a wrong or missing digest
+      // changes nothing and leaves it open. The card must belong to the conversation the proposal was made in. Single use (take + card
+      // compare-and-set). The marker then checks the confirming login, the instance, the connected account and the mailbox again.
+      {
+        const no = await gate("integrations", "confirm");
+        if (no) return no;
+      }
+      const input = await getInput();
+      if (!input) return SENT;
+      if (input.digest !== open.digest) return { code: 409, body: { error: "The confirmation does not match this proposal's digest. Nothing was changed." } };
+      if (!integrations?.markRead) return { code: 503, body: { error: "Email is not enabled." } };
+      if ("conflict" in originOf(open)) return { code: 409, body: { error: "This proposal's recorded conversation does not match the conversation that stores its card. Nothing was changed." } };
+      const confirmer = await who();
+      const taken = proposals.take(open.id);
+      if (!taken || taken.kind !== "email_mark_read") return { code: 404, body: gone };
+      if (!claimed(taken.id, "confirmed")) return alreadyUsed();
+      audit("integrations", "confirm:email_mark_read", { allow: true, reason: `owner confirmed proposal ${taken.id} (digest ${taken.digest.slice(7, 19)})` });
+      const result = await integrations.markRead.confirm(taken, confirmer);
+      cardSvc(taken.id).settle(taken.id, result);
+      return { code: result.code, body: result.body };
+    }
+    if (open?.kind === "email_labels" && confirming) {
+      // A Gmail label change (docs/email-labels.md). The mailbox owner only, through the owner-only `integrations` port (not an admin
+      // port: a standard install's owner confirms changes to their own connected mailbox). Bound to the digest of the exact change on
+      // the card (account, mailbox, message UIDs, label ids, operation); a wrong or missing digest changes nothing and leaves it open.
+      // The card must belong to the conversation the proposal was made in. Single use (take + card compare-and-set). The labeler then
+      // re-checks the held change against the digest, and the email service re-checks the connected account, the labels and the
+      // mailbox before writing, and reads every message back.
+      {
+        const no = await gate("integrations", "confirm");
+        if (no) return no;
+      }
+      const input = await getInput();
+      if (!input) return SENT;
+      if (input.digest !== open.digest) return { code: 409, body: { error: "The confirmation does not match this proposal's digest. Nothing was changed." } };
+      if (!emailLabels) return { code: 503, body: { error: "Email is not enabled." } };
+      if ("conflict" in originOf(open)) return { code: 409, body: { error: "This proposal's recorded conversation does not match the conversation that stores its card. Nothing was changed." } };
+      const taken = proposals.take(open.id);
+      if (!taken || taken.kind !== "email_labels") return { code: 404, body: gone };
+      if (!claimed(taken.id, "confirmed")) return alreadyUsed();
+      audit("integrations", `confirm:email_labels:${taken.action}`, { allow: true, reason: `owner confirmed proposal ${taken.id} (digest ${taken.digest.slice(0, 12)})` });
+      const result = await emailLabels.confirm(taken);
+      cardSvc(taken.id).settle(taken.id, result);
+      return { code: result.code, body: result.body };
+    }
+    if (open?.kind === "workspace_op" && confirming) {
+      // A workspace write, patch or command (docs/workspace-tools.md, "Confirmation"). Owner only through its own policy port, bound to
+      // the digest of the exact canonical operation shown on the card; a wrong or missing digest changes nothing and leaves it open.
+      // The card must belong to the conversation the proposal was made in. Single use (take + card compare-and-set); the backend then
+      // re-checks the workspace identity, preconditions, snapshot and sandbox policy before anything runs.
+      {
+        const no = await gate("workspace", "confirm");
+        if (no) return no;
+      }
+      const input = await getInput();
+      if (!input) return SENT;
+      if (input.digest !== open.digest) return { code: 409, body: { error: "The confirmation does not match this proposal's digest. Nothing was done." } };
+      // ws_* are the named activation operations (setup, validate, enable, disable, revoke): they exist before the tools are on.
+      const adminOp = Boolean(workspaceAdmin?.owns(open.action));
+      if (adminOp ? !workspaceAdmin : !workspace?.enabled) return { code: 503, body: { error: "Workspace tools are not enabled." } };
+      if ("conflict" in originOf(open)) return { code: 409, body: { error: "This proposal's recorded conversation does not match the conversation that stores its card. Nothing was done." } };
+      const taken = proposals.take(open.id);
+      if (!taken || taken.kind !== "workspace_op") return { code: 404, body: gone };
+      if (!claimed(taken.id, "confirmed")) return alreadyUsed();
+      audit("workspace", `confirm:${taken.action}`, { allow: true, reason: `owner confirmed proposal ${taken.id} (digest ${taken.digest.slice(7, 19)})` });
+      const result = adminOp ? await workspaceAdmin!.confirm(taken) : await workspace!.confirm(taken);
+      cardSvc(taken.id).settle(taken.id, result);
+      return { code: result.code, body: result.body };
+    }
+    if (open?.kind === "job_launch" && confirming) {
+      // A launch confirmation: carried out by runLaunch (above), the same code the confirmation policy uses.
+      if (!jobs) return { code: 503, body: { error: "Jobs are not enabled." } };
+      const input = await getInput();
+      if (!input) return SENT;
+      const launched = await runLaunch(open, input.attach);
+      return { code: launched.code, body: launched.body };
+    }
+    const proposal = proposals.take(pid);
+    if (!proposal) return { code: 404, body: gone };
+    if (!confirming) {
+      if (!claimed(proposal.id, "cancelled")) return alreadyUsed();
+      if (proposal.kind === "vault_edit") vaultEdits?.cancelled(proposal.id);
+      if (proposal.kind === "email_send") integrations?.send?.cancelled(proposal.id);
+      if (proposal.kind === "email_labels") emailLabels?.cancelled(proposal.id);
+      if (proposal.kind === "email_mark_read") integrations?.markRead?.cancelled(proposal.id);
+      if (proposal.kind === "workspace_op") (workspaceAdmin?.owns(proposal.action) ? workspaceAdmin.cancelled(proposal.id) : workspace?.cancelled(proposal.id));
+      return { code: 200, body: { cancelled: proposal.id } };
+    }
+    if (proposal.kind === "ops_admin" || proposal.kind === "ops_sys") return { code: 409, body: { error: "Not confirmed: server operations need their digest." } };
+    if (proposal.kind === "vault_edit") return { code: 409, body: { error: "Not confirmed: a vault edit needs its digest." } };
+    if (proposal.kind === "email_send") return { code: 409, body: { error: "Not sent: an email needs its digest." } };
+    if (proposal.kind === "email_labels") return { code: 409, body: { error: "Not confirmed: a Gmail label change needs its digest." } };
+    if (proposal.kind === "email_mark_read") return { code: 409, body: { error: "Not confirmed: marking email as read needs its digest." } };
+    if (proposal.kind === "workspace_op") return { code: 409, body: { error: "Not confirmed: a workspace operation needs its digest." } };
+    if (!jobs) return { code: 503, body: { error: "Jobs are not enabled." } };
+    if (!claimed(proposal.id, "confirmed")) return alreadyUsed();
+    if (proposal.kind === "job_steer") {
+      const steer = jobs.steer(proposal.job, proposal.text, { source: "proposal", proposal: proposal.id });
+      const result = steer ? { code: 201, body: { steered: proposal.job, steer } } : { code: 404, body: { error: "That job no longer exists." } };
+      cardSvc(proposal.id).settle(proposal.id, result);
+      return { code: result.code, body: result.body };
+    }
+    // A proposal made by an older build may still carry a vault context list. It is refused (the card shows "refused"), never
+    // launched without the notes that were shown when it was proposed.
+    if (hasLegacyContext((proposal as { context?: unknown }).context)) {
+      const refused = { code: 409, body: { error: LEGACY_CONTEXT_ERROR, context: { refused: true, reason: "unsupported" } } };
+      cardSvc(proposal.id).settle(proposal.id, refused);
+      return { code: refused.code, body: refused.body };
+    }
+    // Launch confirmations are handled above (with their work link). A launch proposal that reaches here was not open when the route
+    // looked, so it is refused rather than launched without its link.
+    const refused = { code: 409, body: { error: "Not confirmed: this launch proposal was not open when the confirmation arrived. Nothing was launched." } };
+    cardSvc(proposal.id).settle(proposal.id, refused);
+    return { code: refused.code, body: refused.body };
+  };
+  // The cards of a reply that still wait for the owner, as a channel shows them: those it may confirm there (with buttons), and how
+  // many it may not (they wait on the web page).
+  const channelWaiting = (cardIds: string[]): { cards: ChannelCard[]; webOnly: number } => {
+    const open = (asvc.view(ASSISTANT_ID)?.cards ?? []).filter((c) => cardIds.includes(c.id) && c.state === "open" && proposals.peek(c.id));
+    const shown = open.map((c) => (c.a2ui ? channelCard(c, c.a2ui) : undefined));
+    const cards = shown.filter((c): c is ChannelCard => Boolean(c?.buttons.length));
+    return { cards, webOnly: open.length - cards.length };
+  };
   const channelTurn: ChannelTurn = async (text, extra) => {
     const message = text.trim();
     const images = extra?.photos ?? [];
@@ -922,10 +1305,42 @@ export function buildServer({
     else supervisor.delivered(prep.taskDelivery);
     void summaries.roll().catch(() => undefined);
     const reply = [...(assistant.active().at(-1)?.messages ?? [])].reverse().find((m) => m.role === "assistant");
-    const open = (reply?.cards ?? []).filter((id) => proposals.peek(id)).length;
-    return { ...(reply?.text ? { reply: reply.text } : {}), ...(out.error ? { error: out.error } : {}), ...(open ? { proposals: open } : {}) };
+    const waiting = channelWaiting(reply?.cards ?? []);
+    return { ...(reply?.text ? { reply: reply.text } : {}), ...(out.error ? { error: out.error } : {}), ...(waiting.webOnly ? { proposals: waiting.webOnly } : {}), ...(waiting.cards.length ? { cards: waiting.cards } : {}) };
   };
-  channels?.onTurn?.(channelTurn);
+  // A channel's Confirm or Cancel button (docs/discord.md, "Confirmations"). The channel has already checked that its owner pressed
+  // it, in its own channel; this is then an owner decision like the channel's turns are owner turns. Only a card of the Assistant
+  // conversation (the one a channel talks to), of a kind a channel may confirm, and still shown whole with its buttons is accepted;
+  // the digest is the stored card's own, so what runs is exactly the action that card describes. Then decideProposal, as on the page.
+  const channelDecide: ChannelDecide = async (cardId, verb) => {
+    const view = () => asvc.view(ASSISTANT_ID)?.cards.find((c) => c.id === cardId);
+    const card = /^[0-9a-f-]{36}$/.test(cardId) ? view() : undefined;
+    if (!card || !card.a2ui) return { ok: false, text: "That card is not part of this conversation. Nothing was done." };
+    const shown = channelCard(card, card.a2ui);
+    const after = () => {
+      const c = view();
+      return c?.a2ui ? { card: { ...channelCard(c, c.a2ui), buttons: [] } } : {};
+    };
+    if (card.state !== "open") return { ok: false, text: `This was already ${card.state === "confirmed" ? "done" : card.state}. Nothing was done again.`, ...after() };
+    if (!shown.buttons.length) return { ok: false, text: "This one is confirmed on the web page only. Nothing was done." };
+    const confirming = verb === "confirm";
+    const gate = async (port: string, action: string) => {
+      const d = decide(port, action, true);
+      audit(port, `channel:${action}`, d);
+      return d.allow ? undefined : { code: 403, body: { error: d.reason } };
+    };
+    let r: Awaited<ReturnType<typeof decideProposal>>;
+    try {
+      r = await decideProposal(cardId, confirming, async () => (card.digest ? { digest: card.digest } : {}), gate, async () => owner);
+    } catch (e) {
+      return { ok: false, text: `ORBIT could not finish this (${e instanceof Error ? e.message.slice(0, 200) : "error"}). Check the web page before trying again.`, ...after() };
+    }
+    if (r === SENT) return { ok: false, text: "Nothing was done.", ...after() };
+    const ok = r.code < 300;
+    const error = typeof (r.body as { error?: unknown } | null)?.error === "string" ? (r.body as { error: string }).error : "";
+    return { ok, text: ok ? (confirming ? "Done." : "Cancelled. Nothing was done.") : `Not done${error ? `: ${error}` : "."}`, ...after() };
+  };
+  channels?.onTurn?.(channelTurn, channelDecide);
 
   // What the Integrations page shows (docs/integrations.md): each integration's state, what it lets the bot do and what it never
   // does, who manages it, and for a self-managed secret when it was set and a short hint. Never a secret.
@@ -1002,6 +1417,10 @@ export function buildServer({
     if (req.method === "GET" && url.pathname === "/photos.js") {
       res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" });
       return res.end(photosJs);
+    }
+    if (req.method === "GET" && url.pathname === "/a2ui.js") {
+      res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" });
+      return res.end(a2uiJs);
     }
     if (req.method === "GET" && url.pathname === "/files.js") {
       res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" });
@@ -1619,7 +2038,7 @@ export function buildServer({
         void summaries.roll().catch(() => undefined);
         try {
           const reply = [...(assistant.active().at(-1)?.messages ?? [])].reverse().find((m) => m.role === "assistant");
-          channels?.mirror?.({ text, photos: photos.refs.length, ...(reply?.text ? { reply: reply.text } : {}), ...(out.error ? { error: out.error } : {}), proposals: (reply?.cards ?? []).filter((id) => proposals.peek(id)).length });
+          channels?.mirror?.({ text, photos: photos.refs.length, ...(reply?.text ? { reply: reply.text } : {}), ...(out.error ? { error: out.error } : {}), ...(() => { const w = channelWaiting(reply?.cards ?? []); return { proposals: w.webOnly, ...(w.cards.length ? { cards: w.cards } : {}) }; })() });
         } catch {
           // Mirroring to a channel never changes the page's answer.
         }
@@ -1872,256 +2291,91 @@ export function buildServer({
       return send(res, 200, { operations: sysOps.list().slice().reverse() });
     }
     // A chat proposal does nothing until Rai confirms it here; each proposal can be confirmed or cancelled once.
+    // Carried out by decideProposal (above), shared with the AG-UI endpoint and the channel buttons.
+    const proposalsEnabled = Boolean(jobs || adminOps || sysOps || vaultEdits || workspace?.enabled || workspaceAdmin || emailLabels || integrations?.markRead || integrations?.send);
     const proposalMatch = url.pathname.match(/^\/chat\/proposals\/([0-9a-f-]+)\/(confirm|cancel)$/);
-    if ((jobs || adminOps || sysOps || vaultEdits || workspace?.enabled || workspaceAdmin || emailLabels || integrations?.markRead || integrations?.send) && proposalMatch && req.method === "POST") {
-      const confirming = proposalMatch[2] === "confirm";
-      if (!(await owned("proposals", confirming ? "confirm" : "cancel"))) return;
-      const gone = { error: "No open proposal with that id. It was already confirmed, cancelled or expired." };
-      const open = proposals.peek(proposalMatch[1]);
-      // Approving a job launch or steer, a server operation or a workspace operation is a privileged action: it also needs that
-      // admin port (owner AND admin install). The decision comes from the stored proposal's kind, never from the request.
-      if (open && isAdminProposalKind(open.kind) && !(await owned(proposalPort(open.kind), confirming ? "confirm" : "cancel"))) return;
-      if (!open) {
-        // A proposal shown in a thread keeps its card: it says what became of it instead of a bare 404.
-        const known = cardSvc(proposalMatch[1]).missing(proposalMatch[1]);
-        // A repeated confirmation is answered from the records (and the work link, if one was recorded): nothing runs again.
-        const run = known ? safeLink(proposalMatch[1]) : undefined;
-        if (known) return send(res, known.code, run ? { ...(known.body as object), work: run } : known.body);
+    if (proposalsEnabled && proposalMatch && req.method === "POST") {
+      const r = await decideProposal(proposalMatch[1]!, proposalMatch[2] === "confirm", body, async (port, action) => ((await owned(port, action)) ? undefined : SENT), () => identify(req));
+      return r === SENT ? undefined : send(res, r.code, r.body);
+    }
+
+    // ---- AG-UI (src/agui.ts, docs/confirmations.md "AG-UI"): one run of a chat session over the Agent-User Interaction protocol.
+    // POST a RunAgentInput; the answer is a text/event-stream of AG-UI events. A user message runs the same turn as
+    // POST /threads/:id/messages (same owner check, tools, policy and records); `resume` entries and A2UI button presses are carried
+    // out by decideProposal, exactly as the page's Confirm and Cancel. Everything that can refuse the run does so before the stream
+    // starts, as an ordinary HTTP error; after that a failure is a RUN_ERROR event.
+    if (url.pathname === "/agui" && req.method === "POST") {
+      if (!(await owned("threads", "messages"))) return;
+      const raw = await body();
+      if (!raw) return;
+      const parsed = parseRunInput(raw);
+      if (!parsed.ok) return send(res, 400, { error: parsed.why });
+      const run = parsed.input;
+      const id = run.threadId;
+      const thread = threads.get(id);
+      if (!thread) return send(res, 404, { error: "No session with that id." });
+      // A pressed A2UI button is checked against its own card's surface before anything else; it then counts as one more answer.
+      const answers = [...run.resume];
+      if (run.action !== undefined) {
+        const pressed = proposalActionOf(run.action);
+        if (!pressed.ok) return send(res, 400, { error: `That A2UI action was refused: ${pressed.why}.` });
+        if (!answers.some((x) => x.interruptId === pressed.proposalId)) answers.push({ interruptId: pressed.proposalId, status: pressed.confirm ? "resolved" : "cancelled", payload: pressed.digest ? { digest: pressed.digest } : {} });
       }
-      // Single use has two guards that must agree: the proposal store's take() and the thread card's open -> confirmed/cancelled
-      // compare-and-set. Both are synchronous, so of any number of concurrent requests exactly one gets past them.
-      const claimed = (id: string, to: "confirmed" | "cancelled"): boolean => cardSvc(id).claim(id, to);
-      const alreadyUsed = () => send(res, 409, { error: "This proposal was already used. Nothing was done again." });
-      if (open?.kind === "ops_admin" && confirming) {
-        // A server operation is confirmed against the digest of the exact action and settings shown on the card. A missing or
-        // different digest changes nothing and leaves the proposal open.
-        const input = await body();
-        if (!input) return;
-        if (input.digest !== open.digest) return send(res, 409, { error: "The confirmation does not match this proposal's digest. Nothing was done." });
-        if (!adminOps) return send(res, 503, { error: "Server operations are not enabled." });
-        const taken = proposals.take(open.id);
-        if (!taken || taken.kind !== "ops_admin") return send(res, 404, gone);
-        if (!claimed(taken.id, "confirmed")) return alreadyUsed();
-        audit("ops", `confirm:${taken.action}`, { allow: true, reason: `owner confirmed proposal ${taken.id} (digest ${taken.digest.slice(0, 12)})` });
-        const result = await adminOps.confirm(taken);
-        cardSvc(taken.id).settle(taken.id, result);
-        return send(res, result.code, result.body);
-      }
-      if (open?.kind === "ops_sys" && confirming) {
-        // Tier 3 is confirmed the same way, against the digest of the exact action and target on the card, separately for every
-        // action. The helper checks the digest again, and the expiry, at the privileged boundary.
-        const input = await body();
-        if (!input) return;
-        if (input.digest !== open.digest) return send(res, 409, { error: "The confirmation does not match this proposal's digest. Nothing was done." });
-        if (!sysOps) return send(res, 503, { error: "Tier 3 server operations are not enabled." });
-        const taken = proposals.take(open.id);
-        if (!taken || taken.kind !== "ops_sys") return send(res, 404, gone);
-        if (!claimed(taken.id, "confirmed")) return alreadyUsed();
-        audit("ops", `confirm:${taken.action}`, { allow: true, reason: `owner confirmed proposal ${taken.id} (digest ${taken.digest.slice(0, 12)})` });
-        const result = await sysOps.confirm(taken);
-        cardSvc(taken.id).settle(taken.id, result);
-        return send(res, result.code, result.body);
-      }
-      if (open?.kind === "vault_edit" && confirming) {
-        // A protected vault edit is confirmed against the digest of the exact edit and the reasons shown, then validated again
-        // (path rules, secret check, preconditions, policy) by the same pipeline a direct write uses. Owner only, via the policy port.
-        if (!(await owned("vault", "confirm"))) return;
-        const input = await body();
-        if (!input) return;
-        if (input.digest !== open.digest) return send(res, 409, { error: "The confirmation does not match this proposal's digest. Nothing was done." });
-        if (!vaultEdits) return send(res, 503, { error: "Vault writes are not enabled." });
-        const taken = proposals.take(open.id);
-        if (!taken || taken.kind !== "vault_edit") return send(res, 404, gone);
-        if (!claimed(taken.id, "confirmed")) return alreadyUsed();
-        audit("vault", `confirm:${taken.action}`, { allow: true, reason: `owner confirmed proposal ${taken.id} (digest ${taken.digest.slice(0, 12)})` });
-        const result = await vaultEdits.confirm(taken);
-        cardSvc(taken.id).settle(taken.id, result);
-        return send(res, result.code, result.body);
-      }
-      if (open?.kind === "email_send" && confirming) {
-        // One email (docs/email-sending.md). Owner only, confirmed against the digest of the exact message shown on the card (sender, every
-        // recipient, subject, body, reply context), bound to this instance, the owner login and the connected account. The card must belong
-        // to the conversation the proposal was made in. Single use (take + card compare-and-set); the sender then checks everything again,
-        // records the attempt before any byte leaves, and reports the provider's answer as it is (never retried).
-        if (!(await owned("integrations", "send"))) return;
-        const input = await body();
-        if (!input) return;
-        if (input.digest !== open.digest) return send(res, 409, { error: "The confirmation does not match this proposal's digest. Nothing was sent." });
-        if (!integrations?.send) return send(res, 503, { error: "Email sending is not enabled." });
-        if ("conflict" in originOf(open)) return send(res, 409, { error: "This proposal's recorded conversation does not match the conversation that stores its card. Nothing was sent." });
-        const requester = await identify(req);
-        const taken = proposals.take(open.id);
-        if (!taken || taken.kind !== "email_send") return send(res, 404, gone);
-        if (!claimed(taken.id, "confirmed")) return alreadyUsed();
-        audit("integrations", "confirm:email_send", { allow: true, reason: `owner confirmed proposal ${taken.id} (digest ${taken.digest.slice(7, 19)})` });
-        const result = await integrations.send.confirm(taken, requester);
-        cardSvc(taken.id).settle(taken.id, result);
-        return send(res, result.code, result.body);
-      }
-      if (open?.kind === "email_mark_read" && confirming) {
-        // Mark exact Gmail messages as read (docs/email-mark-read.md). The mailbox owner only, through the owner-only `integrations` port
-        // (not an admin port: Nova's owner confirms for Nova's own mailbox). Bound to the digest on the card; a wrong or missing digest
-        // changes nothing and leaves it open. The card must belong to the conversation the proposal was made in. Single use (take + card
-        // compare-and-set). The marker then checks the confirming login, the instance, the connected account and the mailbox again.
-        if (!(await owned("integrations", "confirm"))) return;
-        const input = await body();
-        if (!input) return;
-        if (input.digest !== open.digest) return send(res, 409, { error: "The confirmation does not match this proposal's digest. Nothing was changed." });
-        if (!integrations?.markRead) return send(res, 503, { error: "Email is not enabled." });
-        if ("conflict" in originOf(open)) return send(res, 409, { error: "This proposal's recorded conversation does not match the conversation that stores its card. Nothing was changed." });
-        const confirmer = await identify(req);
-        const taken = proposals.take(open.id);
-        if (!taken || taken.kind !== "email_mark_read") return send(res, 404, gone);
-        if (!claimed(taken.id, "confirmed")) return alreadyUsed();
-        audit("integrations", "confirm:email_mark_read", { allow: true, reason: `owner confirmed proposal ${taken.id} (digest ${taken.digest.slice(7, 19)})` });
-        const result = await integrations.markRead.confirm(taken, confirmer);
-        cardSvc(taken.id).settle(taken.id, result);
-        return send(res, result.code, result.body);
-      }
-      if (open?.kind === "email_labels" && confirming) {
-        // A Gmail label change (docs/email-labels.md). The mailbox owner only, through the owner-only `integrations` port (not an admin
-        // port: a standard install's owner confirms changes to their own connected mailbox). Bound to the digest of the exact change on
-        // the card (account, mailbox, message UIDs, label ids, operation); a wrong or missing digest changes nothing and leaves it open.
-        // The card must belong to the conversation the proposal was made in. Single use (take + card compare-and-set). The labeler then
-        // re-checks the held change against the digest, and the email service re-checks the connected account, the labels and the
-        // mailbox before writing, and reads every message back.
-        if (!(await owned("integrations", "confirm"))) return;
-        const input = await body();
-        if (!input) return;
-        if (input.digest !== open.digest) return send(res, 409, { error: "The confirmation does not match this proposal's digest. Nothing was changed." });
-        if (!emailLabels) return send(res, 503, { error: "Email is not enabled." });
-        if ("conflict" in originOf(open)) return send(res, 409, { error: "This proposal's recorded conversation does not match the conversation that stores its card. Nothing was changed." });
-        const taken = proposals.take(open.id);
-        if (!taken || taken.kind !== "email_labels") return send(res, 404, gone);
-        if (!claimed(taken.id, "confirmed")) return alreadyUsed();
-        audit("integrations", `confirm:email_labels:${taken.action}`, { allow: true, reason: `owner confirmed proposal ${taken.id} (digest ${taken.digest.slice(0, 12)})` });
-        const result = await emailLabels.confirm(taken);
-        cardSvc(taken.id).settle(taken.id, result);
-        return send(res, result.code, result.body);
-      }
-      if (open?.kind === "workspace_op" && confirming) {
-        // A workspace write, patch or command (docs/workspace-tools.md, "Confirmation"). Owner only through its own policy port, bound to
-        // the digest of the exact canonical operation shown on the card; a wrong or missing digest changes nothing and leaves it open.
-        // The card must belong to the conversation the proposal was made in. Single use (take + card compare-and-set); the backend then
-        // re-checks the workspace identity, preconditions, snapshot and sandbox policy before anything runs.
-        if (!(await owned("workspace", "confirm"))) return;
-        const input = await body();
-        if (!input) return;
-        if (input.digest !== open.digest) return send(res, 409, { error: "The confirmation does not match this proposal's digest. Nothing was done." });
-        // ws_* are the named activation operations (setup, validate, enable, disable, revoke): they exist before the tools are on.
-        const adminOp = Boolean(workspaceAdmin?.owns(open.action));
-        if (adminOp ? !workspaceAdmin : !workspace?.enabled) return send(res, 503, { error: "Workspace tools are not enabled." });
-        if ("conflict" in originOf(open)) return send(res, 409, { error: "This proposal's recorded conversation does not match the conversation that stores its card. Nothing was done." });
-        const taken = proposals.take(open.id);
-        if (!taken || taken.kind !== "workspace_op") return send(res, 404, gone);
-        if (!claimed(taken.id, "confirmed")) return alreadyUsed();
-        audit("workspace", `confirm:${taken.action}`, { allow: true, reason: `owner confirmed proposal ${taken.id} (digest ${taken.digest.slice(7, 19)})` });
-        const result = adminOp ? await workspaceAdmin!.confirm(taken) : await workspace!.confirm(taken);
-        cardSvc(taken.id).settle(taken.id, result);
-        return send(res, result.code, result.body);
-      }
-      if (open?.kind === "job_launch" && confirming) {
-        // A launch confirmation (docs/adr/0002-work-sessions.md). Everything that can refuse it without spending the proposal runs first:
-        // the origin check, the work-session store, and an optional attachment to an existing work session (owner's request body only;
-        // never the model). Then take() and the card's compare-and-set make it single use, the link is written (`launching`) before any
-        // external step, the job is registered carrying the link in the same write, and the launcher's result is recorded on both.
-        if (!jobs) return send(res, 503, { error: "Jobs are not enabled." });
-        const input = await body();
-        if (!input) return;
-        const origin = originOf(open);
-        if ("conflict" in origin) return send(res, 409, { error: "This proposal's recorded conversation does not match the conversation that stores its card. Nothing was done." });
-        let plan;
+      // A run decides only cards of its own session.
+      for (const x of answers) if (threads.threadOfCard(x.interruptId) !== id) return send(res, 409, { error: `Interrupt ${x.interruptId} does not belong to this session. Nothing was done.` });
+      if (run.text !== undefined) {
+        if (run.text.length > MAX_MESSAGE_CHARS) return send(res, 400, { error: `A message is 1-${MAX_MESSAGE_CHARS} characters.` });
+        const decision = decide("channel", "chat", false);
+        audit("channel", "chat", decision);
+        if (!decision.allow) return send(res, 403, { error: decision.reason });
+        if (threads.isBusy(id)) return send(res, 409, { error: "A reply is already in progress in this session." });
+        if (thread.archived) return send(res, 409, { error: "This session is archived. Restore it to continue." });
+        // A task's session has its own admission rules (src/task-supervisor.ts humanTurn); it is written to from the page.
+        let isTask = thread.taskSession === true;
         try {
-          work.check();
-          plan = work.plan(input.attach, origin, jobsReader, (j) => recon.view(j));
-        } catch (e) {
-          if (e instanceof WorkError) return send(res, e.code, { error: e.message });
-          throw e;
-        }
-        const taken = proposals.take(open.id);
-        if (!taken || taken.kind !== "job_launch") {
-          const known = cardSvc(open.id).missing(open.id);
-          return known ? send(res, known.code, { ...(known.body as object), ...(safeLink(open.id) ? { work: safeLink(open.id) } : {}) }) : send(res, 404, gone);
-        }
-        if (!claimed(taken.id, "confirmed")) return alreadyUsed();
-        if (hasLegacyContext((taken as { context?: unknown }).context)) {
-          const refused = { code: 409, body: { error: LEGACY_CONTEXT_ERROR, context: { refused: true, reason: "unsupported" } } };
-          cardSvc(taken.id).settle(taken.id, refused);
-          return send(res, refused.code, refused.body);
-        }
-        let link: RunLink;
-        try {
-          link = work.begin(taken.id, origin, plan);
-        } catch (e) {
-          const refused = { code: 503, body: { error: `Not launched: the work-session record could not be written (${e instanceof WorkError ? e.message : "write failed"}). Nothing was sent to a runner.` } };
-          cardSvc(taken.id).settle(taken.id, refused);
-          return send(res, refused.code, refused.body);
-        }
-        let result: { code: number; body: unknown };
-        try {
-          // The proposal's lane is enforced by the launcher: a build card never launches on a research routine, or the reverse.
-          result = await launchJob(taken.routine, taken.brief, undefined, { proposal: taken.id, workSession: link.workSession, origin: origin.session }, taken.lane === "research" ? "research" : "build");
-        } catch (e) {
-          // The launcher threw: whether a job was registered or fired is not known here. The job store is read (never retried) and
-          // the link says what it shows: no job means nothing was sent; a job without a fire result is ambiguous.
-          let after: RunLink | undefined;
-          try {
-            work.reconcile(jobsReader, taken.id);
-            after = work.linkOf(taken.id);
-          } catch {
-            after = undefined;
-          }
-          result = { code: 500, body: { error: `The launch did not complete normally (${e instanceof Error ? e.message.slice(0, 200) : "error"}). It was not retried.`, ...(after?.launch.job ? { job: { id: after.launch.job } } : {}), outcome: after?.launch.state ?? "unknown" } };
-          cardSvc(taken.id).settle(taken.id, result);
-          return send(res, result.code, { ...(result.body as object), work: linkView(after) ?? { workSession: link.workSession, launch: { state: "unknown" } } });
-        }
-        let recorded: RunLink | undefined;
-        try {
-          recorded = work.settle(taken.id, result);
+          isTask = isTask || Boolean(tasks.byThread(id));
         } catch {
-          // The link stays `launching`; the job carries its link, so the next start reconciles it from the job store.
-          recorded = undefined;
+          isTask = isTask || /^Task: /.test(thread.title ?? "");
         }
-        cardSvc(taken.id).settle(taken.id, result);
-        return send(res, result.code, { ...(result.body as object), work: linkView(recorded) ?? { ...linkView(link), note: "The launch result could not be written to the work-session record; it is reconciled from the job store at the next start." } });
+        if (isTask) return send(res, 409, { error: "This is a task's session. Write to it from the page; AG-UI runs are for ordinary sessions." });
       }
-      const proposal = proposals.take(proposalMatch[1]);
-      if (!proposal) return send(res, 404, gone);
-      if (proposalMatch[2] === "cancel") {
-        if (!claimed(proposal.id, "cancelled")) return alreadyUsed();
-        if (proposal.kind === "vault_edit") vaultEdits?.cancelled(proposal.id);
-        if (proposal.kind === "email_send") integrations?.send?.cancelled(proposal.id);
-        if (proposal.kind === "email_labels") emailLabels?.cancelled(proposal.id);
-        if (proposal.kind === "email_mark_read") integrations?.markRead?.cancelled(proposal.id);
-        if (proposal.kind === "workspace_op") (workspaceAdmin?.owns(proposal.action) ? workspaceAdmin.cancelled(proposal.id) : workspace?.cancelled(proposal.id));
-        return send(res, 200, { cancelled: proposal.id });
+      res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", "x-accel-buffering": "no" });
+      const emit = (e: AguiEvent) => void res.write(sse(e));
+      emit(runStarted(id, run.runId));
+      const alive = setInterval(() => res.write(SSE_KEEPALIVE), 15_000);
+      try {
+        const isOwner = await isOwnerOf(req);
+        const gate = async (port: string, action: string) => {
+          const d = decide(port, action, isOwner);
+          audit(port, action, d);
+          return d.allow ? undefined : { code: 403, body: { error: d.reason } };
+        };
+        for (const x of answers) {
+          const confirming = x.status === "resolved";
+          const r = proposalsEnabled ? await decideProposal(x.interruptId, confirming, async () => x.payload, gate, () => identify(req)) : { code: 503, body: { error: "Confirmations are not enabled on this install." } };
+          if (r !== SENT) emit(proposalResult(x.interruptId, confirming, r.code, r.body));
+          const card = svc.view(id)?.cards.find((c) => c.id === x.interruptId);
+          const shown = card ? cardActivity(card) : undefined;
+          if (shown) emit(shown);
+        }
+        if (run.text !== undefined) {
+          const before = thread.messages.length;
+          const prep = await prepare(isOwner, run.text, "chat", chatSessionId(id));
+          const out = await svc.turn(id, run.text, { notes: prep.notes, memory: prep.used, limits: prep.current, tools: prep.offered, allow: allowAgent(isOwner), isOwner });
+          for (const e of messageEvents(out.thread.messages.slice(before), out.thread.cards)) emit(e);
+          if (out.error) {
+            emit(runError(out.error, "turn_failed"));
+            return;
+          }
+        }
+        emit(runFinished(id, run.runId, svc.view(id)?.cards ?? []));
+      } catch (err) {
+        emit(runError(err instanceof ThreadError || err instanceof TaskError ? err.message : "The run failed inside ORBIT. Check the session before trying again.", "internal"));
+      } finally {
+        clearInterval(alive);
+        res.end();
       }
-      if (proposal.kind === "ops_admin" || proposal.kind === "ops_sys") return send(res, 409, { error: "Not confirmed: server operations need their digest." });
-      if (proposal.kind === "vault_edit") return send(res, 409, { error: "Not confirmed: a vault edit needs its digest." });
-      if (proposal.kind === "email_send") return send(res, 409, { error: "Not sent: an email needs its digest." });
-      if (proposal.kind === "email_labels") return send(res, 409, { error: "Not confirmed: a Gmail label change needs its digest." });
-      if (proposal.kind === "email_mark_read") return send(res, 409, { error: "Not confirmed: marking email as read needs its digest." });
-      if (proposal.kind === "workspace_op") return send(res, 409, { error: "Not confirmed: a workspace operation needs its digest." });
-      if (!jobs) return send(res, 503, { error: "Jobs are not enabled." });
-      if (!claimed(proposal.id, "confirmed")) return alreadyUsed();
-      if (proposal.kind === "job_steer") {
-        const steer = jobs.steer(proposal.job, proposal.text, { source: "proposal", proposal: proposal.id });
-        const result = steer ? { code: 201, body: { steered: proposal.job, steer } } : { code: 404, body: { error: "That job no longer exists." } };
-        cardSvc(proposal.id).settle(proposal.id, result);
-        return send(res, result.code, result.body);
-      }
-      // A proposal made by an older build may still carry a vault context list. It is refused (the card shows "refused"), never
-      // launched without the notes that were shown when it was proposed.
-      if (hasLegacyContext((proposal as { context?: unknown }).context)) {
-        const refused = { code: 409, body: { error: LEGACY_CONTEXT_ERROR, context: { refused: true, reason: "unsupported" } } };
-        cardSvc(proposal.id).settle(proposal.id, refused);
-        return send(res, refused.code, refused.body);
-      }
-      // Launch confirmations are handled above (with their work link). A launch proposal that reaches here was not open when the route
-      // looked, so it is refused rather than launched without its link.
-      const refused = { code: 409, body: { error: "Not confirmed: this launch proposal was not open when the confirmation arrived. Nothing was launched." } };
-      cardSvc(proposal.id).settle(proposal.id, refused);
-      return send(res, refused.code, refused.body);
+      return;
     }
     if (jobs && url.pathname === "/jobs" && req.method === "POST") {
       if (!(await owned("jobs", "register"))) return;

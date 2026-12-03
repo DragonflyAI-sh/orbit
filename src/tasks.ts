@@ -113,7 +113,8 @@ export type TaskRequest = {
 export type ProposalBinding = { kind: "job_launch"; lane?: "build" | "research"; routine: string; briefSha256: string; requestBriefSha256: string; origin: string; proposedAt: string; requestKey: string; match: "exact" | "accepted-by-rai" };
 // The proposal as the proposal store has it, for linking (src/server.ts reads it; the task store never sees the proposal store itself).
 // `lane`: "research" for a research_launch proposal, "build" for job_launch (Repair 3: a request is linked only to its own lane).
-export type LinkableProposal = { id: string; kind: "job_launch"; lane?: "build" | "research"; routine: string; brief: string; origin: string; createdAt: string };
+// `auto`: the confirmation policy already started this launch (docs/confirmations.md); linking it records which request it answers.
+export type LinkableProposal = { id: string; kind: "job_launch"; lane?: "build" | "research"; routine: string; brief: string; origin: string; createdAt: string; auto?: true };
 export type EvidenceKind = "job" | "commit" | "pull-request" | "url" | "vault-note" | "note";
 export type Evidence = { id: string; criterion: string; kind: EvidenceKind; ref: string; note?: string; at: string; by: Provenance };
 export type TurnState = "running" | "done" | "error" | "interrupted";
@@ -1118,7 +1119,7 @@ export function taskStore(backend: TaskBackend, now: () => Date = () => new Date
           r.state = "proposed";
           r.proposal = { id: p.id, linkedAt: at, by, binding };
           r.response = { at, by, ...(text ? { text } : {}) };
-          resolve(t, at, `request:${r.id}`, `a ${laneOf(r.kind)} launch proposal (${p.id}) was linked; nothing runs until Rai confirms its card`);
+          resolve(t, at, `request:${r.id}`, p.auto ? `a ${laneOf(r.kind)} launch (${p.id}) was linked; it was started without a click under the confirmation policy` : `a ${laneOf(r.kind)} launch proposal (${p.id}) was linked; nothing runs until Rai confirms its card`);
           return structuredClone(r);
         }
         if (r.state !== "pending") throw new TaskError(409, `This request is ${r.state}. Nothing was changed.`);

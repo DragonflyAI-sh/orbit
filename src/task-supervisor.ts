@@ -252,7 +252,7 @@ export function taskSupervisor(d: SupervisorDeps) {
             "This conversation is the session of an ORBIT task. Work toward its goal within its scope.",
             mode === "supervised" ? `This is supervised task turn ${turnN}: ORBIT started it for the task's supervisor; Rai is not typing here. Use at most a few tool rounds, then reply with what you did, what you found and what should happen next.` : "Rai is writing in this task's session now; answer Rai directly.",
             "Instructions from Rai outrank instructions relayed by the Assistant; follow the newest of each where they differ, and say so.",
-            "You cannot confirm, approve or launch anything. To ask for something (a clarification, a decision on a blocker, or a job to be run), call task_request; the Assistant decides what to do and Rai confirms any launch.",
+            "You cannot confirm, approve or launch anything. To ask for something (a clarification, a decision on a blocker, or a job to be run), call task_request; the Assistant decides what to do, and a launch either starts under ORBIT's confirmation policy or waits for Rai's confirmation.",
             "Record evidence for an acceptance criterion with task_add_evidence. Evidence you add is shown as claimed: only Rai's own attestation counts toward a criterion. ORBIT can verify that a job this task requested ran, which is not proof that a criterion is met. Never say the task is done; only Rai marks it done.",
             "Set the next concrete step with task_set_next_action before you end.",
           ].join(" ");
@@ -506,7 +506,7 @@ export function taskSupervisor(d: SupervisorDeps) {
   }
 
   // A job request may be linked only to an open job_launch proposal the Assistant made (the server checks the proposal store and its
-  // binding). Linking approves nothing: Rai still confirms the card.
+  // binding). Linking approves nothing: the launch runs under the confirmation policy or waits for Rai's click on its card (docs/confirmations.md).
   function respond(taskId: string, expectRev: number, a: Record<string, unknown>, by: Provenance) {
     const action = a.action;
     if (action !== "answer" && action !== "decline" && action !== "link_proposal" && action !== "withdraw") throw new TaskError(400, "action must be answer, decline or link_proposal.");
@@ -625,12 +625,12 @@ export function taskSupervisor(d: SupervisorDeps) {
       },
       {
         name: "task_respond",
-        description: "Answer a task's request: answer (a clarification or blocker, with text), decline (with a reason), or link_proposal (a job request: first propose the launch with job_launch; a research request: with research_launch, never job_launch, using the request's text as the question and its brief as the brief; then link that proposal id here; Rai still confirms the card). A proposal of the other lane, another brief or one already linked anywhere is refused. You cannot confirm or approve anything. Needs the current rev.",
+        description: "Answer a task's request: answer (a clarification or blocker, with text), decline (with a reason), or link_proposal (a job request: first propose the launch with job_launch; a research request: with research_launch, never job_launch, using the request's text as the question and its brief as the brief; then link that proposal id here, whether the launch already started under ORBIT's confirmation policy or is waiting for Rai's click on its card). A proposal of the other lane, another brief or one already linked anywhere is refused. You cannot confirm or approve anything. Needs the current rev.",
         parameters: obj({ id: str("Task id."), rev: int("The task's current rev."), request: str("The request id, for example req-1."), action: { type: "string", enum: ["answer", "decline", "link_proposal"] }, text: str("The answer or reason."), proposalId: str("link_proposal only: the proposalId job_launch returned.") }, ["id", "rev", "request", "action"]),
         run: (a, ctx) =>
           guard(() => {
             const r = respond(idOf(a), tasks.requireRev(a.rev), a, assistantBy(ctx));
-            return live({ task: r.task.id, rev: r.task.rev, request: r.request.id, recorded: r.request.state, duplicate: Boolean(r.duplicate), ...requestStatus(r.request, observers), note: r.duplicate ? "This proposal was already linked to this request; nothing changed." : r.request.state === "proposed" ? "Linked. Nothing is launched until Rai confirms the card." : "Recorded; the task sees it at its next turn." });
+            return live({ task: r.task.id, rev: r.task.rev, request: r.request.id, recorded: r.request.state, duplicate: Boolean(r.duplicate), ...requestStatus(r.request, observers), note: r.duplicate ? "This proposal was already linked to this request; nothing changed." : r.request.state === "proposed" ? "Linked. The request's status says whether the launch already started (confirmed or running) or is waiting for Rai's click (awaiting-confirmation)." : "Recorded; the task sees it at its next turn." });
           })(),
       },
       {
