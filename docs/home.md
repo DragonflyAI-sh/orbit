@@ -21,8 +21,9 @@ session, model mode or API: it sends with the Assistant's composer to `POST /ass
 - **The Conversation state region** (`conversationState` in `src/web/index.html`): a small reusable region, the foundation for
   images, timelines, next steps and links to files or images. It takes structured items (`{ kind, label, href? }`, kinds
   `image`, `timeline`, `next`, `file`, `link`), writes every label as text and keeps a link only when it stays on this page.
-  In this first pass nothing feeds it, so it shows its quiet empty state ("Nothing to show yet."). It never infers anything
-  from reply text, calls a model or stores anything.
+  With no displayable items it is omitted entirely: no heading, no empty note, no box and no spacing on Home. In this first
+  pass nothing feeds it, so Home does not show it. It never infers anything from reply text, calls a model or stores
+  anything.
 - **The welcome** (`<home-welcome>` in `src/web/index.html`), in place of the Conversation state region while the conversation
   is truly empty: two plain lines, "Hi, I’m <name>." (the instance's display name as the header wordmark shows it, set from the
   persona; "Welcome!" when there is none) and "What would you like to work on today?". It shows only once the conversation is
@@ -110,8 +111,9 @@ after a refused send on an empty conversation with the error showing.
 Not covered automatically: a real model streaming into a pending reply (the fake stores the reply when released), real
 iPhone Safari, and screen-reader output. Manual checks on a deployed ORBIT, as the owner:
 
-1. Open `/`: Home is selected, first in the links; the newest Assistant reply shows with no history; the Conversation state
-   region says "Nothing to show yet." (With an empty conversation, the welcome shows instead, with the instance's name.)
+1. Open `/`: Home is selected, first in the links; the newest Assistant reply shows with no history; there is no
+   Conversation state section (nothing feeds it yet). (With an empty conversation, the welcome shows instead, with the
+   instance's name.)
 2. Send a message from Home, switch to the Assistant while "Working…" shows, then back: one prompt, one reply.
 3. Open `/#assistant`: the prompt sent from Home is in the transcript.
 4. On a phone, open the sidebar from Home and from the Assistant, pick a project in one and check the other.

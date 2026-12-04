@@ -1001,7 +1001,6 @@
   body[data-tab="home"] #alog > :not(.homeonly, [data-latest], .warn, .startguide) { display: none; }
   .convstate { border: var(--border); border-radius: var(--radius-md); padding: var(--space-2) var(--space-3); font-size: var(--text-sm); color: var(--muted); overflow-wrap: anywhere; }
   .convstate h2 { margin: 0; font-size: var(--text-xs); font-weight: 600; color: var(--muted); }
-  .convstate .cstate-empty { margin: 2px 0 0; font-size: var(--text-xs); }
   .convstate ul { margin: 4px 0 0; padding-left: 18px; color: var(--fg); }
   .convstate a { color: var(--accent-2); }
   .homewelcome { padding: var(--space-5) 0 var(--space-2); overflow-wrap: anywhere; }
@@ -5162,14 +5161,17 @@
   // <conversation-state>
   // The Conversation state region (docs/home.md): a small list of things about the conversation, each { kind, label, href? },
   // the foundation for images, timelines, next steps and links to files. Nothing is inferred here: the caller passes only
-  // structured items it holds, and with none the region is one quiet line. Every text goes in through textContent, and a link
-  // is kept only when it stays on this page (a path or a fragment, never another site or a script).
+  // structured items it holds, and with none there is no region at all: conversationState returns null and Home draws nothing
+  // in its place (no heading, no empty note, no box or spacing). Every text goes in through textContent, and a link is kept
+  // only when it stays on this page (a path or a fragment, never another site or a script).
   const CSTATE_KINDS = ["image", "timeline", "next", "file", "link"];
   const cstateHref = (h) => (typeof h === "string" && /^(\/(?![\/\\])|#)[^\s]*$/.test(h) ? h : null);
+  // The items the region would show: well-formed ones of a known kind with a non-blank label.
+  const cstateItems = (items) => (Array.isArray(items) ? items : []).filter((i) => i && CSTATE_KINDS.includes(i.kind) && typeof i.label === "string" && i.label.trim());
   function conversationState(mk, items) {
-    const list = (Array.isArray(items) ? items : []).filter((i) => i && CSTATE_KINDS.includes(i.kind) && typeof i.label === "string" && i.label.trim());
+    const list = cstateItems(items);
+    if (!list.length) return null;
     const box = mk("section", { className: "convstate", ariaLabel: "Conversation state" }, mk("h2", { textContent: "Conversation state" }));
-    if (!list.length) { box.append(mk("p", { className: "cstate-empty", textContent: "Nothing to show yet." })); return box; }
     box.append(mk("ul", {}, ...list.map((i) => {
       const href = cstateHref(i.href);
       const label = i.label.trim().slice(0, 200);
@@ -5269,16 +5271,17 @@
     const included = new Map(view.next.included.map((i) => [i.seq, i.form]));
     const chunks = [...aseen.values()].sort((a, b) => a.seq - b.seq);
     const specs = [];
-    // Home's own parts (shown only on Home): the Conversation state region (no items yet: nothing is inferred), and a note in place
-    // of a reply when there is none to show. The reply itself is the stored message node, marked below.
+    // Home's own parts (shown only on Home): the Conversation state region, only when it has items to show (none are fed yet:
+    // nothing is inferred, so it is omitted entirely), and a note in place of a reply when there is none to show. The reply itself is the stored message node, marked below.
     // While this page's own send waits, an answer that does not hold that turn yet (a poll that left before the send) never
     // puts the previous reply back on Home: it says a reply is in progress instead.
     const latest = asending && !view.busy ? { kind: "waiting" } : homeLatest(view.chunks.slice().sort((a, b) => a.seq - b.seq), view.busy);
-    // A truly empty, idle conversation gets the welcome in place of the empty Conversation state region.
+    // A truly empty, idle conversation gets the welcome in the Conversation state region's place.
+    const stateItems = cstateItems([]);
     if (homeWelcomeShown(view, chunks, asending)) {
       const name = document.querySelector(".brand .wordmark")?.textContent || "";
       specs.push({ key: "home:welcome", sig: name, build: () => { const n = homeWelcome(el, name); n.classList.add("homeonly"); return n; } });
-    } else specs.push({ key: "home:state", sig: "", build: () => { const n = conversationState(el, []); n.classList.add("homeonly"); return n; } });
+    } else if (stateItems.length) specs.push({ key: "home:state", sig: JSON.stringify(stateItems), build: () => { const n = conversationState(el, stateItems); n.classList.add("homeonly"); return n; } });
     const guide = homeWelcomeShown(view, chunks, asending);
     if (latest.kind !== "reply") {
       const t = latest.kind === "waiting" ? "A reply is in progress. It shows here as soon as ORBIT has it."
