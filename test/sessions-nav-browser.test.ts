@@ -121,7 +121,8 @@ for (const size of SIZES) {
       assert.equal(await noSideways(page), true, "no horizontal scroll on Sessions");
       // Keyboard: the links in order, then the session control, the theme toggle, then the side panel (its button, its selected
       // tab, Status by default).
-      assert.deepEqual(await tabStops(page), ["hometab", "assistanttab", "jobstab", "sessionstab", "sessbtn", "themebtn", "sidetoggle", "sidetab-status"]);
+      // The owner's Integrations link (docs/integrations.md) is the stop right before the theme button (not on a phone's Sessions page, where the title keeps the room).
+      assert.deepEqual(await tabStops(page), ["hometab", "assistanttab", "jobstab", "sessionstab", "sessbtn", ...(size.phone ? [] : ["integrationsbtn"]), "themebtn", "sidetoggle", "sidetab-status"]);
       await shot(page, `${size.name}-nav-sessions`);
       const sessionsHeader = geo.header;
 
@@ -133,7 +134,7 @@ for (const size of SIZES) {
         assert.equal(await page.getAttribute(link, "aria-current"), "page");
         assert.equal(await page.getAttribute("#sessionstab", "aria-current"), null);
         // Keyboard: straight from the links to the theme toggle and the side panel; the session control is not a stop.
-        assert.deepEqual(await tabStops(page), ["hometab", "assistanttab", "jobstab", "sessionstab", "themebtn", "sidetoggle", "sidetab-status"], `${tab}: tab order`);
+        assert.deepEqual(await tabStops(page), ["hometab", "assistanttab", "jobstab", "sessionstab", "integrationsbtn", "themebtn", "sidetoggle", "sidetab-status"], `${tab}: tab order`);
         const h = await page.evaluate(() => document.querySelector("header")!.getBoundingClientRect().height);
         assert.ok(h <= sessionsHeader, `${tab}: the header is no taller than on Sessions (${h} > ${sessionsHeader})`);
         assert.equal(await noSideways(page), true, `${tab}: no horizontal scroll`);

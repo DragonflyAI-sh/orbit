@@ -152,6 +152,7 @@ test("page: /integrations and a deep link serve the page with the persona's name
   assert.equal((await x.api("/integrations/../etc")).status, 404);
   const main = readFileSync(new URL("../src/web/index.html", import.meta.url), "utf8");
   assert.match(main, /<a id="integrationslink" href="\/integrations">/, "the main page links to it");
+  assert.match(main, /<a id="integrationsbtn" class="hbtn" href="\/integrations" aria-label="Integrations" [^>]*hidden>/, "and from the header, hidden until the owner's read succeeds");
   store.set("calendar", { url: URL_OK }, "x");
   const status = (await x.api("/status")).data.ports.find((p: any) => p.port === "calendar");
   assert.equal(status.state, "live");
