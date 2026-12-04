@@ -74,7 +74,8 @@ for (const [width, height] of [[1280, 800], [1440, 900]] as const) {
     for (const k of ["nav", "theme"] as const) assert.ok(Math.abs(mid(g[k]) - mid(g.brand)) <= 3, `${k} on the brand's row`);
     assert.equal(g.divider, "1px", "a divider separates the brand from the page tabs");
     assert.ok(g.nav.left > g.brand.right && g.theme.left > g.nav.right && g.theme.right <= g.vw, "brand, tabs, then the theme toggle at the right edge");
-    assert.notEqual(g.track, "rgba(0, 0, 0, 0)", "the tabs sit on a track");
+    // Quiet refresh (docs/design-system.md): the tabs no longer sit on a boxed track; the current page is the only filled one.
+    assert.equal(g.track, "rgba(0, 0, 0, 0)", "the tabs have no track behind them");
     assert.ok(g.cur.w >= 600 && g.other.w < 600, `the current page is bold (${g.cur.w} vs ${g.other.w})`);
     assert.match(g.cur.bg, /linear-gradient/, "the current page carries ORBIT's gradient underline");
     assert.equal(g.other.bg, "none", "other tabs do not");
@@ -161,14 +162,16 @@ test("browser: confirmation cards put the main action (primary) and Cancel (seco
   const look = await page.evaluate(() => {
     const card = document.querySelector("#alog .proposal")!, [ok, no] = [...card.querySelectorAll(".pactions button")] as HTMLElement[];
     const cs = (e: Element) => getComputedStyle(e);
-    return { title: card.querySelector(".ptitle")?.textContent, sum: card.querySelector(".psum")?.textContent, details: (card.querySelector("details.pdetails") as HTMLDetailsElement | null)?.open, okBg: cs(ok!).backgroundImage, noBg: cs(no!).backgroundImage, noBorder: cs(no!).borderTopWidth,
+    return { title: card.querySelector(".ptitle")?.textContent, sum: card.querySelector(".psum")?.textContent, details: (card.querySelector("details.pdetails") as HTMLDetailsElement | null)?.open, okBg: cs(ok!).backgroundImage, okColor: cs(ok!).backgroundColor, accent: (() => { const d = document.createElement("i"); d.style.color = "var(--accent)"; document.body.append(d); const c = cs(d).color; d.remove(); return c; })(), noBg: cs(no!).backgroundImage, noBorder: cs(no!).borderTopWidth,
       sameRow: Math.abs(ok!.getBoundingClientRect().top - no!.getBoundingClientRect().top) < 1, h: ok!.getBoundingClientRect().height, texts: [ok!.textContent, no!.textContent] };
   });
   assert.equal(look.title, "Start this build?", "a short question as the card's title");
   assert.match(look.sum!, /^Run a build in orbit/, "one plain sentence says what will happen");
   assert.equal(look.details, false, "the brief and ids are under a closed Details disclosure");
   assert.deepEqual(look.texts, ["Start build", "Cancel"]);
-  assert.match(look.okBg, /linear-gradient/, "the main action is primary");
+  // Quiet refresh (docs/design-system.md): primary buttons are the solid accent, no longer a gradient.
+  assert.equal(look.okBg, "none", "the main action has no gradient");
+  assert.equal(look.okColor, look.accent, "the main action is primary: filled with the accent");
   assert.equal(look.noBg, "none", "Cancel is secondary");
   assert.equal(look.noBorder, "1px");
   assert.equal(look.sameRow, true);

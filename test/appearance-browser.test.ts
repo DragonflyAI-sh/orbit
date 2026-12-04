@@ -126,13 +126,14 @@ test("browser: accent, font and text size preview live; code and the editor stay
   assert.equal(s.stored, null, "a preview stores nothing");
   const chrome = await page.evaluate(() => ({
     code: getComputedStyle(document.querySelector("#alog pre, #alog code")!).fontFamily,
-    btn: getComputedStyle(document.getElementById("apsave")!).backgroundImage,
+    btn: getComputedStyle(document.getElementById("apsave")!).backgroundColor,
     on: getComputedStyle(document.getElementById("apsave")!).color,
     title: getComputedStyle(document.getElementById("aptitle")!).fontSize,
   }));
   assert.equal(chrome.code, codeFont, "code keeps its monospace face");
   assert.match(chrome.code, /monospace/);
-  assert.match(chrome.btn, /rgb\(31, 154, 138\).*rgb\(31, 154, 138\)/, "a custom accent fills the primary button");
+  // Quiet refresh (docs/design-system.md): primary buttons are the solid accent (a colour, not a gradient image).
+  assert.equal(chrome.btn, "rgb(31, 154, 138)", "a custom accent fills the primary button");
   assert.equal(chrome.on, "rgb(11, 13, 31)", "with a label colour that reads on it");
   assert.equal(chrome.title, "21.6px", "the dialog itself follows the size (18px titles x 1.2)");
   await page.click("#apsave");
