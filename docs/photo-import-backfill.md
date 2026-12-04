@@ -1,6 +1,6 @@
 # Legacy photo import and observation backfill
 
-Two operator tools, plus a staging helper for the importer. They run on the ORBIT host only.
+Two operator tools, plus a staging helper for the importer. They run on an instance's own host, as that instance's service user, never from another instance: ORBIT cannot run them for Nova. The importer is ORBIT's (it reads the legacy OpenClaw export). The backfill works for any instance; see "Backfill on another instance" for the form verified on Nova.
 
 - **Importer** (`tools/photo-import/import.ts`, `src/photo-import.ts`, `src/photo-import-ledger.ts`). It brings photos Rai sent to the legacy assistant (OpenClaw) into ORBIT's photo gallery. It works from a local export bundle, records where each photo came from, and adds a project link only when there is explicit or operator-approved evidence.
 - **Staging helper** (`tools/photo-import/stage.ts`, `src/photo-import-stage.ts`). It makes a new, compliant copy of an export bundle: PNGs and JPEGs that are too large become JPEGs within the upload bounds, converted with the host's ImageMagick. The original bundle is only read, and provenance is never changed (see [Staging](#staging-host-local-jpegpng-to-compliant-jpeg)).
@@ -197,7 +197,7 @@ The report lists refs, statuses, reasons and counts. It never carries observatio
 
 ## Runbook (host-local): dry run → owner review → apply → verify
 
-The commands below are **templates; none has been run on the ORBIT host.** ORBIT's unit uses `DynamicUser=yes` and `StateDirectory=orbit`, so the tools must run as that unit's user with its environment and credentials. A transient unit with the same settings is the expected way. Check the uid, state ownership and environment it really gets before step 4; the tools refuse to write when the state directory is not owned by their own uid.
+The commands below are **templates. The `systemd-run` form was verified on 2026-12-04 for the backfill on Nova** (see "Backfill on another instance" below); **the importer steps, and the ORBIT form as written, have not been run.** ORBIT's unit uses `DynamicUser=yes` and `StateDirectory=orbit`, so the tools must run as that unit's user with its environment and credentials. A transient unit with the same settings is the expected way. Check the uid, state ownership and environment it really gets before step 4; the tools refuse to write when the state directory is not owned by their own uid.
 
 ```sh
 # Run a tool the way orbit.service runs ORBIT (UNVERIFIED template; adjust to the host).
@@ -230,6 +230,34 @@ orbit_tool() {
 7. **Backfill in small batches (ORBIT stopped).** `… --orbit-stopped --apply --limit 10 [--index]`, then start ORBIT and spot-check before the next batch. Each photo is one model call on the primary route, which may count against its usage limits. `--index` uses the embeddings credential and its daily budget (`docs/photo-semantic-search.md`). Stopping ORBIT for each batch costs downtime: about `limit × interval` plus model time (around a minute for 10 photos).
 8. **Verify the backfill** (checklist below).
 
+### Backfill on another instance (verified on Nova, 2026-12-04)
+
+The backfill reads only the state directory it is given and the environment it runs in, so the same tool works for any instance. Use the instance's own names: its unit, its env file, its credentials and its state directory (`systemctl cat <name>` shows them). For Nova:
+
+```sh
+nova_tool() {
+  sudo systemd-run --pipe --wait --quiet \
+    -p DynamicUser=yes -p StateDirectory=nova \
+    -p EnvironmentFile=/opt/nova/nova.env -p EnvironmentFile=/opt/nova/current/release.env -p 'ImportCredential=nova.*' \
+    -p WorkingDirectory=/opt/nova/current -p ProtectSystem=strict -p ProtectHome=yes -p PrivateTmp=yes -p NoNewPrivileges=yes \
+    /usr/local/bin/node "$@"
+}
+sudo systemctl stop nova
+nova_tool tools/photo-backfill/backfill.ts --state /var/lib/nova --orbit-stopped; echo "exit: $?"                   # dry run
+nova_tool tools/photo-backfill/backfill.ts --state /var/lib/nova --orbit-stopped --apply --index; echo "exit: $?"   # describe and index
+sudo systemctl start nova
+```
+
+What was observed on Nova's host with exactly this: the dry run reported the model's image capability, 3 reachable photos, 1 skipped as already described and 2 `would-describe`, exit 0, with nothing read; the apply run saved both observations and indexed both on the first attempt, exit 0, and wrote `<state>/photo-backfill/checkpoint.json`. The transient unit got the state directory's owner, the env file and the `nova.*` credentials, so none of the tool's refusals fired.
+
+Notes:
+
+- The flag is still spelled `--orbit-stopped` whatever the instance is called: it means "this instance's service is stopped".
+- In a dry run `index.configured` is `false` even when semantic search is on: indexing is only set up when `--index` or `--index-only` is passed.
+- The helper is a shell function: it exists only in the shell it was defined in, and defining it prints nothing.
+- Each photo is sent to that instance's primary model as image input. On an instance whose owner is not the operator, that is the owner's decision.
+- The instance is down while the tool runs. Start it again whatever the outcome.
+
 ### Manual verification checklist (after each step, in ORBIT's page)
 
 - **Gallery visibility.** Open Images → gallery. Imported photos appear under their legacy dates. The detail says "Imported from OpenClaw (legacy assistant)", "Sent (legacy)", "Imported", "Legacy item", and that the photo is not a message sent in ORBIT. There is no "Open conversation" link. The image loads.
@@ -242,7 +270,7 @@ orbit_tool() {
 
 ## Gaps and assumptions
 
-- **Unverified:** OpenClaw's on-disk format for Rai's install, whether legacy media still exist, how projects were referenced, and the systemd-run invocation and permissions on the host.
+- **Unverified:** OpenClaw's on-disk format for Rai's install, whether legacy media still exist, how projects were referenced, and the systemd-run invocation and permissions on the ORBIT host for the importer (the backfill's invocation was verified on Nova's host on 2026-12-04).
 - **Conversion is a separate, host-local step.** ORBIT itself has no image decoder (pure TypeScript, no native libraries), so the importer still rejects non-JPEG or oversize files. The staging helper converts JPEG and PNG with ImageMagick, which the operator installs. HEIC, WebP and other formats are converted by hand. A converted photo is a re-encoding: it is not byte-identical to any copy of the same photo sent natively in ORBIT, so it is not detected as a duplicate of one (duplicates are exact-byte only, as below).
 - **Imported captions are not search evidence yet.** They are displayed and kept, but adding them to `collectEvidence` changes the search corpus, so that was left for coordination with the photo-search ranking work. Imported photos are searchable through their import title and through backfilled observations.
 - **ORBIT must be stopped** for apply, revert and the backfill, because the attachment, thread and Assistant stores have no cross-process lock and the server reads the attachment store only at start.
