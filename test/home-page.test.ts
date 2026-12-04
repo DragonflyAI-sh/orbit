@@ -32,7 +32,7 @@ const { homeWelcomeLines, homeWelcomeShown, homeWelcome } = new Function(`${bloc
   homeWelcomeShown: (view: unknown, chunks: unknown, sending: boolean) => boolean;
   homeWelcome: (mk: unknown, name: unknown) => Node;
 };
-const { conversationState } = new Function(`${block("conversation-state")}; return { conversationState };`)() as { conversationState: (mk: unknown, items: unknown) => Node };
+const { conversationState } = new Function(`${block("conversation-state")}; return { conversationState };`)() as { conversationState: (mk: unknown, items: unknown) => Node | null };
 
 test("routing: the root and unknown fragments open Home; #home is Home; #assistant and every other page keep their address", () => {
   assert.equal(pageFor("/", "", true, true), "home");
@@ -99,14 +99,12 @@ const mk = (tag: string, props: Record<string, unknown> = {}, ...kids: (Fake | s
 const texts = (n: Fake | string): string[] => (typeof n === "string" ? [n] : [...(typeof n.props.textContent === "string" ? [n.props.textContent] : []), ...n.kids.flatMap(texts)]);
 const find = (n: Fake | string, tag: string): Fake[] => (typeof n === "string" ? [] : [...(n.tag === tag ? [n] : []), ...n.kids.flatMap((k) => find(k, tag))]);
 
-test("conversationState: an unobtrusive empty state with nothing to show; no sample data; items are text, links stay on this page", () => {
+test("conversationState: no region at all with nothing to show; no sample data; items are text, links stay on this page", () => {
+  // Nothing to show (no items, or none usable): no section, heading or empty line, so Home draws nothing in its place.
   for (const items of [undefined, null, [], "x", [null, { kind: "image" }, { kind: "image", label: "  " }, { kind: "made-up", label: "x" }]]) {
-    const box = conversationState(mk, items) as unknown as Fake;
-    assert.equal(box.tag, "section");
-    assert.equal(box.props.ariaLabel, "Conversation state");
-    assert.deepEqual(texts(box), ["Conversation state", "Nothing to show yet."], JSON.stringify(items));
-    assert.equal(find(box, "ul").length, 0);
+    assert.equal(conversationState(mk, items), null, JSON.stringify(items));
   }
+  assert.doesNotMatch(block("conversation-state"), /Nothing to show yet/, "no empty-state line is left behind");
   const box = conversationState(mk, [
     { kind: "image", label: "Garden photo", href: "/#gallery" },
     { kind: "file", label: "Plan note", href: "#plan/alpha" },
@@ -116,6 +114,9 @@ test("conversationState: an unobtrusive empty state with nothing to show; no sam
     { kind: "link", label: "Script", href: "javascript:alert(1)" },
     { kind: "timeline", label: "<b>not markup</b>" },
   ]) as unknown as Fake;
+  assert.equal(box.tag, "section");
+  assert.equal(box.props.ariaLabel, "Conversation state");
+  assert.equal(texts(box)[0], "Conversation state");
   const li = find(box, "li");
   assert.equal(li.length, 7);
   assert.deepEqual(li.map((l) => l.props.className), ["cstate-image", "cstate-file", "cstate-next", "cstate-link", "cstate-link", "cstate-link", "cstate-timeline"]);
@@ -301,7 +302,9 @@ test("browser: ORBIT opens on Home (menu: Home, Assistant, Jobs, Sessions) and t
   assert.equal(s.path, "/", "the root stays the root");
   assert.deepEqual(await page.$$eval("#tabs a:not([hidden])", (as: HTMLAnchorElement[]) => as.map((a) => a.textContent!.trim().split(/\s/)[0])), ["Home", "Assistant", "Jobs", "Sessions"]);
   assert.deepEqual(s.visible, ["orbit: Earlier answer"], "Home shows only the newest reply, no user bubble");
-  assert.match(s.text!, /Conversation state\s+Nothing to show yet\./);
+  // No conversation state to show: the region is left out entirely, heading and all, with no empty wrapper.
+  assert.doesNotMatch(s.text!, /Conversation state|Nothing to show yet/);
+  assert.equal(await page.$$eval("#alog > .convstate, #alog > section:empty", (n: Element[]) => n.length), 0);
   assert.equal(await page.getAttribute("#alog", "aria-label"), "Latest Assistant reply");
   assert.equal(await page.isVisible("#aform"), true);
   assert.equal(await page.isVisible("#sesswrap"), false);
@@ -611,7 +614,7 @@ test("browser: no welcome while loading, with existing or archived history, or w
   await page.waitForTimeout(300);
   let w = await welcome();
   assert.equal(w.count, 0);
-  assert.equal(w.state, true, "a conversation with history keeps the Conversation state region");
+  assert.equal(w.state, false, "with history but no conversation state, the region is still left out");
   assert.deepEqual((await seen()).visible, ["orbit: Earlier answer"]);
   // Archived history only: not empty.
   messages = []; archived = 3; rev++;
