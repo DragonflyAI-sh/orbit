@@ -37,6 +37,9 @@ stored data changed. Looked at first on `main` at 1280 and 390px, light and dark
   "Getting started"): example requests that fill the message box, and three lines on how the page works, with links to
   Jobs, Sessions, the Assistant and Integrations. It shows under Home's welcome and on the empty Assistant, and goes away
   with the first message.
+- **Integrations in the header** (added after the first pass): an Integrations link left of the theme button, for the owner,
+  so connecting a calendar or email no longer means finding a row in the theme menu ([integrations.md](integrations.md)).
+  The theme button, its menu and its Integrations… row are unchanged.
 - **Page tabs say what they are** on hover (`title`): Home, Assistant, Jobs, Sessions.
 - **Jobs.** With nothing stored and no filter set, the page shows one explanatory line instead of the search, filters and
   pager. On phones the filters are a two-column grid.

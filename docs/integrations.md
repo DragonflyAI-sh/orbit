@@ -7,7 +7,9 @@ integration directly.
 ## What the owner sees
 
 A page of its own at `/integrations`, plus one view per integration at `/integrations/<name>`; the main page links to it from the
-menu with Appearance ("Integrations…"). The per-integration view is the link Rai sends: Nova's calendar is
+menu with Appearance ("Integrations…") and, for the owner, from the header itself: an Integrations link left of the theme
+button (`#integrationsbtn`; its name shows from 900px, the plug icon alone on phones; hidden from 561 to 699px, where the page
+links fill the row, on a phone's Sessions page, where the session title needs the room, and until the owner-only Assistant read succeeds, so nobody else sees it). The per-integration view is the link Rai sends: Nova's calendar is
 `http://<host>:8792/integrations/calendar`. It is a separate page (`src/web/integrations.html`), not a view of the main app. As with every owner page, anyone who is
 not the instance's owner (Tailscale login) gets the usual fallback.
 

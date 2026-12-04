@@ -584,7 +584,46 @@ test("browser: a viewer who is not the owner gets no Home or Assistant link and 
   assert.equal(await page.isVisible("#hometab"), false);
   assert.equal(await page.isVisible("#assistanttab"), false);
   assert.equal(await page.isVisible("#alog"), false);
+  assert.equal(await page.isVisible("#integrationsbtn"), false, "no Integrations link in the header either: the page is the owner's");
   assert.equal(posts.length, 0);
+});
+
+test("browser: the owner has a labelled Integrations link in the header, left of the theme button; phones show its icon only", { skip }, async () => {
+  reset();
+  const look = () => page.evaluate(() => {
+    const a = document.getElementById("integrationsbtn") as HTMLAnchorElement, t = document.getElementById("themebtn")!, l = a.querySelector(".hlabel") as HTMLElement;
+    const b = a.getBoundingClientRect(), tb = t.getBoundingClientRect(), h = document.querySelector("header")!.getBoundingClientRect();
+    return { href: a.getAttribute("href"), name: a.getAttribute("aria-label"), title: a.title, label: l.getClientRects().length ? l.textContent : null, shown: a.getClientRects().length > 0,
+      w: b.width, h: b.height, beforeTheme: b.right <= tb.left, sameRow: Math.abs((b.top + b.bottom) / 2 - (tb.top + tb.bottom) / 2) <= 2, inHeader: b.right <= h.right && b.top >= h.top,
+      themeRight: tb.right <= window.innerWidth, sideways: document.documentElement.scrollWidth > window.innerWidth };
+  });
+  await open("/");
+  await until(`!document.getElementById("integrationsbtn").hidden`);
+  let l = await look();
+  assert.deepEqual([l.href, l.name, l.label], ["/integrations", "Integrations", "Integrations"], "a plain link with its name showing on a laptop");
+  assert.match(l.title, /calendar and email/);
+  assert.ok(l.shown && l.beforeTheme && l.sameRow && l.inHeader && l.themeRight && !l.sideways, JSON.stringify(l));
+  // Keyboard: it is the stop right before the theme button, with the shared focus ring.
+  await page.focus("#integrationsbtn");
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "themebtn");
+  await page.keyboard.press("Shift+Tab");
+  assert.equal(await page.evaluate(() => getComputedStyle(document.activeElement!).outlineStyle), "solid");
+  // A phone: the icon only, still named, a full tap target, on the brand's row.
+  await open("/", { width: 390, height: 844 });
+  await until(`!document.getElementById("integrationsbtn").hidden`);
+  l = await look();
+  assert.deepEqual([l.name, l.label], ["Integrations", null], "icon only, the name kept for assistive technology");
+  assert.ok(l.shown && l.beforeTheme && l.sameRow && l.themeRight && !l.sideways, JSON.stringify(l));
+  // On a phone's Sessions page the session title keeps the room.
+  await page.click("#sessionstab");
+  await until(`document.body.dataset.tab === "chat"`);
+  assert.equal((await look()).shown, false);
+  // 561-699px: the page links share the row, so the link steps aside (the theme menu's row and the guide still lead there).
+  await open("/", { width: 600, height: 360 });
+  await until(`!document.getElementById("integrationsbtn").hidden`);
+  assert.equal((await look()).shown, false);
+  assert.deepEqual(problems, []);
 });
 
 // ---- Home's welcome for an empty conversation ---------------------------------------------------------------------------
