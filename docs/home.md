@@ -37,6 +37,22 @@ session, model mode or API: it sends with the Assistant's composer to `POST /ass
   conversation at once (that redraw dropped the "Working…" bubble, on the Assistant too); the strip catches up with the
   draw that shows the send's answer.
 
+## Getting started
+
+With the welcome (the same condition: a loaded, truly empty, idle conversation), the page shows a getting-started guide
+(`<start-guide>` in `src/web/index.html`), on Home under the welcome and on the empty Assistant:
+
+- **Try asking**: four example requests as buttons. Pressing one puts its text in the message box and focuses it, for the
+  reader to edit and send; nothing is sent by the press.
+- **How it works**: three short lines. Ask in your own words; most things are simply done and reported, and before sending an
+  email or changing a server or workspace a card with buttons appears in the reply and nothing happens until the reader
+  chooses; and where to find things later, with links to Jobs (only for a reader who has the Jobs page), Sessions, the
+  Assistant and Integrations.
+
+It is presentation only: fixed text set as text, same-site links, nothing stored or inferred. It leaves with the welcome on
+the first valid send. An empty conversation opens scrolled to its top, and the "click to latest" button stays hidden while
+the guide shows.
+
 ## How it works
 
 Home is a presentation of the Assistant's own conversation element (`#alog`), not a copy: the page draws the conversation

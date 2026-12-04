@@ -36,7 +36,8 @@ export type Gh = {
 };
 
 // `syncMerge`: give the engine the instance repos' generic port (sync-merge, Policy 3); "no-credential" leaves out its merge method.
-export function setup(o: { env?: NodeJS.ProcessEnv; role?: string; merge?: boolean; syncMerge?: boolean | "no-credential"; instances?: Partial<InstancePort> | null; store?: ReturnType<typeof jsonStore<FollowUpState>>; jobsStore?: ReturnType<typeof jsonStore<Job[]>>; clock?: { t: Date } } = {}) {
+// `served`: what each instance's status page says it serves (deploy verification); absent means the engine has no status reader.
+export function setup(o: { env?: NodeJS.ProcessEnv; role?: string; merge?: boolean; syncMerge?: boolean | "no-credential"; served?: (statusUrl: string) => Promise<string | undefined>; instances?: Partial<InstancePort> | null; store?: ReturnType<typeof jsonStore<FollowUpState>>; jobsStore?: ReturnType<typeof jsonStore<Job[]>>; clock?: { t: Date } } = {}) {
   const clock = o.clock ?? { t: new Date("2026-12-01T08:00:00Z") };
   const now = () => clock.t;
   const advance = (ms: number) => (clock.t = new Date(clock.t.getTime() + ms));
@@ -128,7 +129,8 @@ export function setup(o: { env?: NodeJS.ProcessEnv; role?: string; merge?: boole
         protection: async (repo) => im.protection.get(repo) ?? { protected: true, requiredChecks: ["checks"], requiredApprovals: 0, strict: false, notes: [] },
         approvals: async () => 0,
         branchHead: async () => undefined,
-        compare: async () => ({ status: "identical", aheadBy: 0, behindBy: 0 }),
+        // Instance commits are unrelated unless they are the same one (the deploy check asks whether the served commit contains the merge).
+        compare: async (_r, base, head) => (base === head ? { status: "identical", aheadBy: 0, behindBy: 0 } : { status: "diverged", aheadBy: 1, behindBy: 1 }),
         ...(o.syncMerge === "no-credential"
           ? {}
           : {
@@ -157,7 +159,7 @@ export function setup(o: { env?: NodeJS.ProcessEnv; role?: string; merge?: boole
   };
   const store = o.store ?? jsonStore<FollowUpState>(undefined, "f", emptyFollowUps());
   const config: FollowUpConfig = followUpConfig(o.env ?? ON, o.role ?? "admin");
-  const make = () => followUps({ jobs, launch, notify, store, config, routineRepos: new Map([["agent-platform", UP], ["orbit", ORBIT]]), upstream, instances, ...(instanceMerge ? { instanceMerge } : {}), now });
+  const make = () => followUps({ jobs, launch, notify, store, config, routineRepos: new Map([["agent-platform", UP], ["orbit", ORBIT]]), upstream, instances, ...(instanceMerge ? { instanceMerge } : {}), ...(o.served ? { served: o.served } : {}), now });
   const f = make();
 
   // A finished work job whose PR ORBIT opened, and its finished review of head `sha` with `verdict`.

@@ -62,10 +62,14 @@ jobs:
           fi
           if [ -n "$REQUEST_INPUT" ] && ! printf '%s' "$REQUEST_INPUT" | grep -Eq '^[A-Za-z0-9-]{1,40}$'; then echo "::error::request must be letters, digits and dashes, at most 40"; exit 1; fi
           if [ ! -f PLATFORM_COMMIT ]; then echo "Not an instance repo; nothing to sync."; echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
-          old="$(tr -d '[:space:]' < PLATFORM_COMMIT)"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -q -B platform-sync
+          # Build on main as it is NOW, not as it was when this run was triggered: a run that waited in the queue (or started the
+          # second a sync pull request was merged) would otherwise branch from a stale main and open a pull request that conflicts.
+          git fetch -q origin main
+          git checkout -q -B platform-sync FETCH_HEAD
+          if [ ! -f PLATFORM_COMMIT ]; then echo "Not an instance repo; nothing to sync."; echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          old="$(tr -d '[:space:]' < PLATFORM_COMMIT)"
           tools/sync-platform.sh "$ref"
           new="$(tr -d '[:space:]' < PLATFORM_COMMIT)"
           if git diff --cached --quiet; then echo "Already on agent-platform ${new:0:7}."; echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi

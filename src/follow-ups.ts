@@ -56,6 +56,8 @@ export const RUN_FIND_MS = 10 * 60_000;
 export const RUN_WAIT_MS = 90 * 60_000;
 // How long a requested sync merge may take to show on GitHub (PR merged, main carrying the pinned commit) before it is not claimed.
 export const VERIFY_SYNC_MS = 10 * 60_000;
+// How long an instance may take to serve a merged sync (its CI, then its deploy timer) before it is reported as not seen deployed.
+export const DEPLOY_WAIT_MS = 30 * 60_000;
 // An eligible upstream PR is watched for a merge made outside ORBIT for this long after ORBIT opened it.
 export const MERGE_WATCH_MS = 14 * 24 * 60 * 60_000;
 export const MERGE_WATCH_GAP_MS = 10 * 60_000;
@@ -91,6 +93,10 @@ export type FollowUpConfig = {
   // sync-merge: merge an instance's verified sync PR once its required checks passed (extends platform-sync; off unless switched on).
   syncMerge: boolean;
   syncMergeMethod: "merge" | "squash" | "rebase";
+  // platform-sync also for merges that are not an ORBIT job's PR (Rai merging by hand): the sync branch's head is watched. Off unless on.
+  syncAllMerges: boolean;
+  // Where each instance reports the commit it serves (its /status), so a merged sync can be confirmed deployed. Empty: not checked.
+  instanceStatus: Map<string, string>;
   problems: string[];
 };
 
@@ -144,12 +150,21 @@ export function followUpConfig(env: NodeJS.ProcessEnv, role: string): FollowUpCo
   const syncBranch = (env.ORBIT_POLICY_SYNC_BRANCH ?? "main").trim();
   const syncTargets = list(env.ORBIT_POLICY_SYNC_TARGETS);
   let syncMerge = onOff(env.ORBIT_POLICY_SYNC_MERGE, "ORBIT_POLICY_SYNC_MERGE", problems);
+  let syncAllMerges = onOff(env.ORBIT_POLICY_SYNC_ALL_MERGES, "ORBIT_POLICY_SYNC_ALL_MERGES", problems);
+  const instanceStatus = new Map<string, string>();
+  for (const entry of list(env.ORBIT_POLICY_INSTANCE_STATUS)) {
+    const at = entry.indexOf("=");
+    const repo = at > 0 ? entry.slice(0, at).trim() : "";
+    const url = at > 0 ? entry.slice(at + 1).trim() : "";
+    if (REPO.test(repo) && /^https?:\/\/[A-Za-z0-9.\-\[\]:]+(?:\/[\w./-]*)?$/.test(url)) instanceStatus.set(repo, url);
+    else problems.push(`ORBIT_POLICY_INSTANCE_STATUS has an invalid entry "${entry.slice(0, 60)}" (want owner/repo=http://host:port/status)`);
+  }
   const rawSyncMethod = (env.ORBIT_POLICY_SYNC_MERGE_METHOD ?? "merge").trim();
   const syncMergeMethod = rawSyncMethod === "squash" || rawSyncMethod === "rebase" ? rawSyncMethod : "merge";
   if (rawSyncMethod !== syncMergeMethod) problems.push(`ORBIT_POLICY_SYNC_MERGE_METHOD is "${rawSyncMethod.slice(0, 20)}"; using merge`);
   if (role !== "admin") {
     if (mergePrep || platformSync || syncMerge || reviewRepair !== "off") problems.push("follow-up policies run only on the admin install; all are off");
-    mergePrep = platformSync = syncMerge = false;
+    mergePrep = platformSync = syncMerge = syncAllMerges = false;
     reviewRepair = "off";
   }
   if (mergePrep) {
@@ -188,7 +203,11 @@ export function followUpConfig(env: NodeJS.ProcessEnv, role: string): FollowUpCo
     if (role === "admin") problems.push("ORBIT_POLICY_SYNC_MERGE needs platform-sync on (it merges only the sync PRs that policy verified); sync-merge stays off");
     syncMerge = false;
   }
-  return { mergePrep, platformSync, repos, bases, kinds, mergeMethod, checkWaitMs, maxPrepRounds, reviewRepair, maxRepairRounds, syncSource, syncBranch, syncTargets, syncMerge, syncMergeMethod, problems };
+  if (syncAllMerges && !platformSync) {
+    if (role === "admin") problems.push("ORBIT_POLICY_SYNC_ALL_MERGES needs platform-sync on; it stays off");
+    syncAllMerges = false;
+  }
+  return { mergePrep, platformSync, repos, bases, kinds, mergeMethod, checkWaitMs, maxPrepRounds, reviewRepair, maxRepairRounds, syncSource, syncBranch, syncTargets, syncMerge, syncMergeMethod, syncAllMerges, instanceStatus, problems };
 }
 
 export const followUpStartupLog = (c: FollowUpConfig, creds: { read: boolean; merge: boolean; sync: boolean; syncMerge?: boolean }): string => {
@@ -196,7 +215,7 @@ export const followUpStartupLog = (c: FollowUpConfig, creds: { read: boolean; me
   parts.push(c.mergePrep ? `${POLICY_MERGE_PREP} on (repos ${c.repos.join(", ")}; bases ${c.bases.join(", ")}; kinds ${c.kinds.join(", ")})${!creds.read ? "; but orbit.github-orbit-prs is missing, so nothing can be verified and every event stops blocked" : ""}${!creds.merge ? "; orbit.github-merge is missing, so nothing will be merged (events stop blocked)" : ""}` : `${POLICY_MERGE_PREP} off`);
   if (c.mergePrep) parts.push(c.reviewRepair === "off" ? `${POLICY_REVIEW_REPAIR} off` : `${POLICY_REVIEW_REPAIR} ${c.reviewRepair === "dry-run" ? "dry-run (records what it would do; launches and notifies nothing)" : "on"} (at most ${c.maxRepairRounds} repair job(s) per PR)${c.reviewRepair === "on" && !creds.merge ? "; orbit.github-merge is missing, so no repair can be adopted (blocking reviews go to Rai)" : ""}`);
   else parts.push(`${POLICY_REVIEW_REPAIR} off`);
-  parts.push(c.platformSync ? `${POLICY_PLATFORM_SYNC} on (${c.syncSource}@${c.syncBranch} -> ${c.syncTargets.join(", ")})${!creds.sync ? "; but orbit.github-platform-sync is missing, so every sync follow-up fails closed" : ""}` : `${POLICY_PLATFORM_SYNC} off`);
+  parts.push(c.platformSync ? `${POLICY_PLATFORM_SYNC} on (${c.syncSource}@${c.syncBranch} -> ${c.syncTargets.join(", ")}; ${c.syncAllMerges ? "after every merge" : "after ORBIT job PRs only"}${c.instanceStatus.size ? `; deploy checked on ${[...c.instanceStatus.keys()].join(", ")}` : "; deploys not checked"})${!creds.sync ? "; but orbit.github-platform-sync is missing, so every sync follow-up fails closed" : ""}` : `${POLICY_PLATFORM_SYNC} off`);
   if (c.platformSync) parts.push(c.syncMerge ? `${POLICY_SYNC_MERGE} on (method ${c.syncMergeMethod})${!creds.syncMerge ? "; but orbit.github-sync-merge is missing, so sync PRs are left open for Rai" : ""}` : `${POLICY_SYNC_MERGE} off`);
   return `follow-up policies: ${parts.join("; ")}${c.problems.length ? `. ${c.problems.join(". ")}` : ""}`;
 };
@@ -476,15 +495,20 @@ export type MergePrepRecord = {
   result?: Outcome;
 };
 
-export type SyncOutcome = "sync-pr-ready" | "sync-pr-checks-failed" | "sync-pr-checks-pending" | "sync-pr-no-checks" | "sync-merged" | "already-on-main" | "already-newer" | "failed";
+export type SyncOutcome = "sync-pr-ready" | "sync-pr-checks-failed" | "sync-pr-checks-pending" | "sync-pr-no-checks" | "sync-merged" | "sync-deployed" | "already-on-main" | "already-newer" | "failed";
 export type SyncRecord = {
   key: string;
   policy: typeof POLICY_PLATFORM_SYNC;
   upstreamSha: string;
   instance: string;
-  source: { repo: string; pull: number; prUrl: string; work: string; via: "orbit-merge" | "merge-watch" };
+  // via "branch-watch": the sync branch's head moved without an ORBIT job PR behind it (pull 0, work ""; prUrl is the commit's URL).
+  source: { repo: string; pull: number; prUrl: string; work: string; via: "orbit-merge" | "merge-watch" | "branch-watch" };
+  // The commit the instance is synced to: the newest head of the sync branch that contains upstreamSha, resolved once before the
+  // dispatch, so two merges in a row do not leave an instance one behind. Absent: upstreamSha itself.
+  pinnedSha?: string;
   // "merging" and "verifying" exist only with sync-merge on: the executor's re-checks and merge, then the proof on GitHub.
-  state: "queued" | "dispatched" | "running" | "checks" | "merging" | "verifying" | "done";
+  // "deploying": the sync PR is verified merged and the instance's /status is read until it serves that commit (or the wait ends).
+  state: "queued" | "dispatched" | "running" | "checks" | "merging" | "verifying" | "deploying" | "done";
   createdAt: string;
   updatedAt: string;
   request: string;
@@ -498,6 +522,7 @@ export type SyncRecord = {
   mergeSince?: string;
   mergeRequestedAt?: string;
   mergeSha?: string;
+  deploySince?: string;
   errors: number;
   lastError?: string;
   outcome?: SyncOutcome;
@@ -514,7 +539,8 @@ export type FollowUpState = {
   mergePrep: MergePrepRecord[];
   sync: SyncRecord[];
   versions: VersionRecord[];
-  watch: Record<string, { checkedAt: string; state: "open" | "closed" | "merged" }>;
+  // Per work job: its PR's state. Under the key "@branch" (syncAllMerges): the sync branch head last seen, in `state`.
+  watch: Record<string, { checkedAt: string; state: string }>;
   audit: AuditEntry[];
 };
 export const emptyFollowUps = (): FollowUpState => ({ v: 1, activated: {}, seen: [], mergePrep: [], sync: [], versions: [], watch: {}, audit: [] });
@@ -683,6 +709,8 @@ type Deps = {
   // The instance repos through the generic port (PR, checks, protection, approvals, merge), for sync-merge. Its merge method is absent
   // without the orbit.github-sync-merge credential.
   instanceMerge?: UpstreamPort;
+  // Reads the commit an instance says it serves (the `commit` of its /status). Undefined when it cannot be read.
+  served?: (statusUrl: string) => Promise<string | undefined>;
   now?: () => Date;
 };
 
@@ -1196,7 +1224,7 @@ export function followUps(d: Deps) {
       !sameRepo(m.repo, d.config.syncSource) ? `${m.repo} is not the sync source`
       : m.base !== d.config.syncBranch ? `the merge went into ${m.base}, not ${d.config.syncBranch}`
       : !SHA.test(m.mergeSha) ? "no verified merge commit"
-      : !work || !workKind(work) ? "the PR is not an eligible job's PR"
+      : m.via !== "branch-watch" && (!work || !workKind(work)) ? "the PR is not an eligible job's PR"
       : d.config.syncTargets.some((t) => sameRepo(t, m.repo)) ? "instance merges never fan out"
       : undefined;
     if (why) {
@@ -1236,8 +1264,23 @@ export function followUps(d: Deps) {
     const t = now();
     const gh = d.instances;
     if (!gh) return syncDone(rec, "failed", "no platform-sync credential (orbit.github-platform-sync) is installed; nothing was dispatched.");
-    const sha = rec.upstreamSha;
+    const sha = rec.pinnedSha ?? rec.upstreamSha;
     if (rec.state === "queued") {
+      // Pin to the newest head of the sync branch that contains this merge, once: a second merge that landed meanwhile comes along,
+      // instead of leaving the instance one commit behind and needing another round.
+      if (!rec.pinnedSha && d.upstream) {
+        try {
+          const head = await d.upstream.branchHead(d.config.syncSource, d.config.syncBranch);
+          if (head && SHA.test(head) && head !== rec.upstreamSha && (await d.upstream.compare(d.config.syncSource, rec.upstreamSha, head)).status === "ahead") {
+            saveSync(rec.key, { pinnedSha: head });
+            audit(rec.key, "pinned-newer", `${d.config.syncBranch} is at ${head}, which contains ${rec.upstreamSha}; syncing to the newer commit`, { sha: head });
+            return;
+          }
+        } catch {
+          /* the branch head could not be read: sync to the merge commit itself, as before */
+        }
+        saveSync(rec.key, { pinnedSha: rec.upstreamSha });
+      }
       let current: string | undefined;
       try {
         current = await gh.platformCommit(rec.instance, "main");
@@ -1339,6 +1382,36 @@ export function followUps(d: Deps) {
     }
     if (rec.state === "merging") return mergeSync(rec, gh);
     if (rec.state === "verifying") return verifySync(rec, gh);
+    if (rec.state === "deploying") return deploySync(rec);
+  };
+
+  // The last step, only with an ORBIT_POLICY_INSTANCE_STATUS entry for the instance: the merge is already verified, and the instance's
+  // own /status is read until it serves that merge commit (or a later one that contains it). Its CI and deploy timer do the deploying;
+  // ORBIT only watches. Not seen within DEPLOY_WAIT_MS: the outcome stays "merged", and says what the instance was serving.
+  const deploySync = async (rec: SyncRecord): Promise<void> => {
+    const t = now();
+    const sha = rec.pinnedSha ?? rec.upstreamSha;
+    const url = d.config.instanceStatus.get(rec.instance);
+    const merged = `sync PR ${rec.syncPr!.url} is merged (${short(rec.mergeSha)}) and ${rec.instance} main carries agent-platform ${sha}. ${rec.reason ?? ""}`.trim();
+    if (!url || !d.served || !rec.mergeSha) return syncDone(rec, "sync-merged", `${merged} Deployment is not verified here.`);
+    let served: string | undefined;
+    try {
+      served = await d.served(url);
+    } catch {
+      served = undefined;
+    }
+    let contains = served === rec.mergeSha;
+    if (served && !contains && SHA.test(served) && d.instanceMerge) {
+      try {
+        const cmp = await d.instanceMerge.compare(rec.instance, rec.mergeSha, served);
+        contains = cmp.status === "ahead" || cmp.status === "identical";
+      } catch {
+        contains = false;
+      }
+    }
+    if (contains) return syncDone(rec, "sync-deployed", `${merged} ${rec.instance} is serving ${short(served)}, read from its own status page.`);
+    if (age(t, rec.deploySince) > DEPLOY_WAIT_MS) return syncDone(rec, "sync-merged", `${merged} It was NOT seen deployed within ${DEPLOY_WAIT_MS / 60_000} minutes: ${rec.instance} ${served ? `is serving ${short(served)}` : "did not answer on its status page"}. Check its deploy.`);
+    saveSync(rec.key, { checkedAt: t.toISOString(), errors: 0 });
   };
 
   // ---- sync-merge (Policy 3): the executor for an instance's sync PR. Everything is read again from GitHub right before the merge:
@@ -1348,7 +1421,7 @@ export function followUps(d: Deps) {
   // credential is not an admin, so protection is never bypassed. Anything that stops it leaves the PR open for Rai, as before.
   const mergeSync = async (rec: SyncRecord, gh: InstancePort): Promise<void> => {
     const t = now();
-    const sha = rec.upstreamSha;
+    const sha = rec.pinnedSha ?? rec.upstreamSha;
     const known = rec.syncPr!;
     const left = (why: string) => syncDone(rec, "sync-pr-ready", `sync PR ${known.url} carries ${sha} and its checks passed. ORBIT did not merge it: ${why}. It is not merged and not deployed.`);
     const gm = d.instanceMerge;
@@ -1408,7 +1481,7 @@ export function followUps(d: Deps) {
   // A sync merge counts only once GitHub shows the PR merged and the instance's main carrying the pinned platform commit.
   const verifySync = async (rec: SyncRecord, gh: InstancePort): Promise<void> => {
     const t = now();
-    const sha = rec.upstreamSha;
+    const sha = rec.pinnedSha ?? rec.upstreamSha;
     const known = rec.syncPr!;
     const gm = d.instanceMerge;
     if (!gm) return syncDone(rec, "failed", `the merge of ${known.url} could not be verified (no credential to read ${rec.instance}); no merge is claimed.`);
@@ -1422,6 +1495,12 @@ export function followUps(d: Deps) {
     }
     if (pr.state === "merged" && onMain === sha) {
       const by = rec.mergeRequestedAt ? "Merged by ORBIT after re-checking the head, the pinned version, checks and protection" : "ORBIT verified a merge someone else made";
+      const statusUrl = d.config.instanceStatus.get(rec.instance);
+      if (statusUrl && d.served && pr.mergeCommitSha) {
+        saveSync(rec.key, { state: "deploying", mergeSha: pr.mergeCommitSha, deploySince: t.toISOString(), reason: `${by}.`, errors: 0 });
+        audit(rec.key, "sync-merge:verified", `${known.url} merged (${short(pr.mergeCommitSha)}); waiting for ${rec.instance} to serve it`, { pr: known.url, sha: pr.mergeCommitSha });
+        return;
+      }
       return syncDone({ ...rec, ...(pr.mergeCommitSha ? { mergeSha: pr.mergeCommitSha } : {}) }, "sync-merged", `sync PR ${known.url} is merged${pr.mergeCommitSha ? ` (${short(pr.mergeCommitSha)})` : ""} and ${rec.instance} main carries agent-platform ${sha}. ${by}. Deployment is not verified here.`);
     }
     if (pr.state === "closed") return syncDone(rec, "failed", `the sync PR ${known.url} is closed and not merged; no merge is claimed.`);
@@ -1435,6 +1514,7 @@ export function followUps(d: Deps) {
     "sync-pr-checks-pending": "sync PR open, checks still pending",
     "sync-pr-no-checks": "sync PR open, no checks ran",
     "sync-merged": "sync PR MERGED into main (deployment not verified)",
+    "sync-deployed": "sync PR merged and DEPLOYED (the instance serves it)",
     "already-on-main": "already on this version in main (deployment not verified)",
     "already-newer": "already on a newer version in main",
     failed: "FAILED",
@@ -1449,9 +1529,10 @@ export function followUps(d: Deps) {
       if (recs.length < v.instances.length || recs.some((r) => r.state !== "done")) continue;
       const lines = recs.map((r) => `- ${r.instance}: ${OUTCOME_TEXT[r.outcome!]}. ${r.reason ?? ""}${r.runUrl ? ` Run: ${r.runUrl}.` : ""} Follow-up ${r.key}.`);
       const bad = recs.filter((r) => r.outcome === "failed" || r.outcome === "sync-pr-checks-failed").length;
-      const merged = recs.filter((r) => r.outcome === "sync-merged").length;
-      const head = bad ? `Platform version ${v.upstreamSha.slice(0, 12)}: ${bad} of ${recs.length} instance sync(s) did not succeed.` : merged === recs.length ? `Platform version ${v.upstreamSha.slice(0, 12)}: merged into every instance.` : merged ? `Platform version ${v.upstreamSha.slice(0, 12)}: merged into ${merged} of ${recs.length} instance(s); the rest are prepared.` : `Platform version ${v.upstreamSha.slice(0, 12)}: instance syncs prepared.`;
-      const n = d.notify.send(`${head}\nUpstream: ${v.source.repo} ${v.upstreamSha} (PR ${v.source.prUrl}, job ${v.source.work}).\n${lines.join("\n")}\nA sync PR or a successful dispatch is not a deployment; deployment is not verified by this follow-up.`, bad > 0);
+      const deployed = recs.filter((r) => r.outcome === "sync-deployed").length;
+      const merged = recs.filter((r) => r.outcome === "sync-merged" || r.outcome === "sync-deployed").length;
+      const head = bad ? `Platform version ${v.upstreamSha.slice(0, 12)}: ${bad} of ${recs.length} instance sync(s) did not succeed.` : deployed === recs.length ? `Platform version ${v.upstreamSha.slice(0, 12)}: deployed on every instance.` : merged === recs.length ? `Platform version ${v.upstreamSha.slice(0, 12)}: merged into every instance${deployed ? ` (${deployed} seen deployed)` : ""}.` : merged ? `Platform version ${v.upstreamSha.slice(0, 12)}: merged into ${merged} of ${recs.length} instance(s); the rest are prepared.` : `Platform version ${v.upstreamSha.slice(0, 12)}: instance syncs prepared.`;
+      const n = d.notify.send(`${head}\nUpstream: ${v.source.repo} ${v.upstreamSha} (${v.source.via === "branch-watch" ? `a merge into ${d.config.syncBranch} outside an ORBIT job: ${v.source.prUrl}` : `PR ${v.source.prUrl}, job ${v.source.work}`}).\n${lines.join("\n")}\n${deployed === recs.length ? "Deployment was read from each instance's own status page." : deployed ? "A sync PR or a successful dispatch is not a deployment; an instance counts as deployed only where this says so." : "A sync PR or a successful dispatch is not a deployment; deployment is not verified by this follow-up."}`, bad > 0);
       const st = read();
       st.versions = st.versions.map((x) => (x.key === v.key ? { ...x, notifiedAt: now().toISOString(), notification: n.id } : x));
       write(st);
@@ -1498,6 +1579,24 @@ export function followUps(d: Deps) {
       }
       onVerifiedMerge({ repo: m[1]!, pull: Number(m[2]), prUrl: job.pr.url, work: job.id, mergeSha: pr.mergeCommitSha, base: pr.base, via: "merge-watch" });
     }
+    // Merges that are not an ORBIT job's PR (ORBIT_POLICY_SYNC_ALL_MERGES): the sync branch's head is read on the same cadence. The
+    // first reading after the policy is switched on only records the head, so nothing older is swept up; a later change fans out
+    // once for the new head (a job PR's own fan-out for the same commit is found by its key and not repeated).
+    if (!d.config.syncAllMerges) return;
+    const seen = read().watch["@branch"];
+    if (seen && age(t, seen.checkedAt) < MERGE_WATCH_GAP_MS) return;
+    let head: string | undefined;
+    try {
+      head = await d.upstream.branchHead(d.config.syncSource, d.config.syncBranch);
+    } catch {
+      return;
+    }
+    if (!head || !SHA.test(head)) return;
+    const st = read();
+    st.watch["@branch"] = { checkedAt: t.toISOString(), state: head };
+    write(st);
+    if (!seen || seen.state === head) return;
+    onVerifiedMerge({ repo: d.config.syncSource, pull: 0, prUrl: `https://github.com/${d.config.syncSource}/commit/${head}`, work: "", mergeSha: head, base: d.config.syncBranch, via: "branch-watch" });
   };
 
   let sweeping = false;

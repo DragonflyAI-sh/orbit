@@ -346,7 +346,9 @@ test("research_launch: unconfigured says so and proposes nothing; configured onl
   }
   assert.equal(fired, 0);
   const text = instructions([], undefined, ["routines_list", "research_launch"]);
-  assert.match(text, /Both only propose: Rai confirms every launch/);
+  // The confirmation policy decides whether a launch waits for a click (docs/confirmations.md); the guidance no longer says "both only propose".
+  assert.match(text, /decided by ORBIT's confirmation policy, and the tool result says which/);
+  assert.doesNotMatch(text, /Both only propose/);
   assert.match(text, /never that it started/);
 });
 

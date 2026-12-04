@@ -26,6 +26,7 @@ Review pull request ${prUrl} (branch \`orbit/${workJob}\` in ${repo}, opened by 
 1. Read the diff of \`orbit/${workJob}\`${pin} against \`main\` in ${repo}, and the PR description.${headSha ? ` If the branch head is no longer \`${headSha}\`, review \`${headSha}\` anyway and say in the findings that the branch moved.` : ""}
 2. Run the typecheck and the tests on that branch.
 3. Look for correctness bugs, security problems, and claims in the PR body that the code does not back up.
+4. Read the CI result of the commit you review (the PR's checks: \`gh pr checks ${prUrl}\`, or the commit's check runs through the GitHub API). A failed check is a blocking finding: name the check and the step that failed, and say what it means. Do not put a failure down to something that "also fails on main" unless you ran that same check on \`main\` and saw it fail; say that you did. If you cannot read the checks, say so in the findings.
 
 ## Constraints
 - Push nothing to ${repo}: no commits, no branches. Do not open a pull request and do not comment on the PR; ORBIT posts your findings.

@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { tailscaleIdentify } from "./identity.ts";
+import { identifyChain, tailscaleIdentify } from "./identity.ts";
 import { PERSONA, personaModelText } from "./persona.ts";
 import { calendarReader } from "./calendar.ts";
 import { integrationStore, resolveCalendars, resolveEmail } from "./integrations.ts";
@@ -10,7 +10,7 @@ import type { DiscordChannel } from "./discord.ts";
 import { buildIngress } from "./ingress.ts";
 import { jobLauncher } from "./job-launch.ts";
 import { jobSecret, jobs as jobRegistry } from "./jobs.ts";
-import { gitReconciler, selectControl, selectRoutines } from "./launcher.ts";
+import { credential, gitReconciler, selectControl, selectRoutines } from "./launcher.ts";
 import { selectMemory } from "./memory.ts";
 import { chatgptModel, tokenFile } from "./chatgpt.ts";
 import { proposals as newProposals } from "./agent.ts";
@@ -45,6 +45,7 @@ import { vaultEdits as newVaultEdits } from "./vault/tools.ts";
 import { emailSender } from "./email-send.ts";
 import { configView } from "./config-view.ts";
 import { decide } from "./policy.ts";
+import { checksAfterReview, githubPrFiles, instancePrGuard, routineInfo, type RoutingConfig } from "./build-routing.ts";
 import { confirmPolicy, parseAutoConfirm } from "./confirm-policy.ts";
 import { jsonStore } from "./store.ts";
 import { threadStore } from "./threads.ts";
@@ -194,10 +195,26 @@ const review = reviewer(jobs, jobLauncher({ jobs, control, routines, notify, pub
 // notification, and never touch chat proposals or their confirmations.
 const followUpSettings = followUpConfig(process.env, PERSONA.role);
 const followUpPorts = selectFollowUpPorts(process.env);
+// The commit an instance says it serves: `commit` of its own /status (ORBIT_POLICY_INSTANCE_STATUS names each instance's URL). Read
+// only; anything but a 200 with a full commit id is "unknown".
+const servedCommit = async (statusUrl: string): Promise<string | undefined> => {
+  const res = await fetch(statusUrl, { signal: AbortSignal.timeout(5_000), headers: { accept: "application/json" } });
+  if (!res.ok) return undefined;
+  const commit = ((await res.json()) as { commit?: unknown }).commit;
+  return typeof commit === "string" && /^[0-9a-f]{40}$/.test(commit) ? commit : undefined;
+};
 console.log(followUpStartupLog(followUpSettings, followUpPorts.creds));
-const followUp = followUps({ jobs, launch: jobLauncher({ jobs, control, routines, notify, publicJobUrl, commit }), notify, store: jsonStore(stateDir, "follow-ups", emptyFollowUps()), config: followUpSettings, routineRepos, upstream: followUpPorts.upstream, instances: followUpPorts.instances, instanceMerge: followUpPorts.instanceMerge });
+const followUp = followUps({ jobs, launch: jobLauncher({ jobs, control, routines, notify, publicJobUrl, commit }), notify, store: jsonStore(stateDir, "follow-ups", emptyFollowUps()), config: followUpSettings, routineRepos, upstream: followUpPorts.upstream, instances: followUpPorts.instances, instanceMerge: followUpPorts.instanceMerge, served: servedCommit });
 review.onCompleted(followUp.onReviewCompleted);
-const prs = pullRequestOpener(jobs, parseRoutineRepos(process.env.ORBIT_ROUTINE_REPOS), selectPulls(process.env), notify, () => new Date(), (job, url, headSha) => void review.start(job, url, headSha), selectComments(process.env));
+// Build routing (docs/build-routing.md): the platform repo and the instance repos are the sync policy's source and targets. A job PR
+// that changed platform files in an instance repo is reported and not reviewed; a clean verdict on a commit with failed checks is
+// reported. Neither launches, merges or confirms anything.
+const buildRouting: RoutingConfig = { platform: followUpSettings.syncSource, instances: followUpSettings.syncTargets };
+const buildRoutines = () => routineInfo([...routines.keys()], routineRepos, buildRouting);
+const reviewable = instancePrGuard({ config: buildRouting, routines: buildRoutines, files: credential(process.env, "orbit.github-orbit-prs") ? githubPrFiles(() => credential(process.env, "orbit.github-orbit-prs")) : undefined, notify });
+const redAfterReview = checksAfterReview({ checks: followUpPorts.upstream ? (repo, sha) => followUpPorts.upstream!.checks(repo, sha) : undefined, notify });
+review.onCompleted((e) => void redAfterReview(e));
+const prs = pullRequestOpener(jobs, parseRoutineRepos(process.env.ORBIT_ROUTINE_REPOS), selectPulls(process.env), notify, () => new Date(), (job, url, headSha) => void reviewable(job.id, url).then((ok) => (ok ? review.start(job, url, headSha) : undefined)), selectComments(process.env));
 const reconcile = control ? gitReconciler(jobs, control) : async () => {};
 // Auto-fix proposals (docs/auto-fix.md): after a PR's review settles, a failed check or a merge conflict becomes a fix-job PROPOSAL on the
 // Jobs page; Rai confirms it like any launch. ORBIT_AUTO_FIX_ENABLED=false turns it off; ORBIT_AUTO_FIX_MAX_RETRIES caps each chain.
@@ -363,6 +380,7 @@ buildServer({
   taskFollowUps: { enabled: process.env.ORBIT_TASK_FOLLOWUPS === "on" },
   // The confirmation policy (docs/confirmations.md): which proposals run straight away. ORBIT_AUTO_CONFIRM=off restores a click for everything.
   confirmations,
+  buildRouting,
   // The opt-in supervisor wake (src/task-wake.ts): off unless the operator sets ORBIT_SUPERVISOR_WAKE=on (no deploy file sets it) AND Rai
   // turns it on from the Assistant page. Its record is <state>/supervisor-wake.json.
   supervisorWake: { enabled: process.env.ORBIT_SUPERVISOR_WAKE === "on", backend: wakeFile(stateDir) },
@@ -396,7 +414,8 @@ buildServer({
   research: { lane: researchLane, store: researchReports, tool: researchTool, routineRepos },
   commit,
   owner,
-  identify: tailscaleIdentify(),
+  // Who a request is from (src/identity.ts, docs/app-access.md): one chain, one method today. The tailnet lookup is the only way in.
+  identify: identifyChain([{ name: "tailnet", identify: tailscaleIdentify() }]),
   deploy: readDeploy,
 }).listen(port, host, () => {
   console.log(`orbit ${commit} listening on ${host}:${port}`);

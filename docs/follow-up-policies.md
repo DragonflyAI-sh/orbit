@@ -37,6 +37,8 @@ In `orbit.env` on the admin host (both are off when unset; any value other than 
 | `ORBIT_POLICY_REVIEW_REPAIR` | off | `on` enables `review-repair`; `dry-run` verifies and triages blocking reviews and records what it would do, but launches, writes and notifies nothing. Needs `ORBIT_POLICY_MERGE_PREP=on` (it uses its allowlists, records and executor); otherwise it stays off and the startup line says why |
 | `ORBIT_POLICY_MAX_REPAIR_ROUNDS` | `1` | repair jobs per PR, 1..2 |
 | `ORBIT_POLICY_SYNC_SOURCE` / `_BRANCH` / `_TARGETS` | see above | policy 2 scope |
+| `ORBIT_POLICY_SYNC_ALL_MERGES` | off | `on` also syncs after a merge into the sync branch that is **not** an ORBIT job's PR (for example Rai merging by hand): the branch head is read every 10 minutes. Needs platform-sync on. See "Sync reliability" |
+| `ORBIT_POLICY_INSTANCE_STATUS` | (empty) | `owner/repo=http://host:port/status,...`: where each instance reports the commit it serves, so a merged sync can be confirmed deployed. An instance without an entry is not checked |
 | `ORBIT_POLICY_SYNC_MERGE` | off | `on` enables `sync-merge`. Needs `ORBIT_POLICY_PLATFORM_SYNC=on` (it merges only the sync PRs that policy dispatched and verified); otherwise it stays off and the startup line says why |
 | `ORBIT_POLICY_SYNC_MERGE_METHOD` | `merge` | `merge`, `squash` or `rebase` for sync PRs |
 
@@ -106,6 +108,16 @@ A sync PR someone else merges while ORBIT waits is verified and reported as merg
 **What this removes.** With `review-merge-prep`, `platform-sync` and `sync-merge` all on, an ORBIT job PR with a clean review can go from review to both instances' `main` (and so to their deploys) with no click. The gates that remain are evidence, not a person: the review verdict for the exact head, required checks, branch protection on agent-platform and on each instance, and the pinned commit.
 
 **Rollout.** After policy 2 has produced verified `sync-pr-ready` notifications: protect `main` on each instance repo with at least one required check (an instance whose `main` is unprotected is never merged into); install `orbit.github-sync-merge`; set `ORBIT_POLICY_SYNC_MERGE=on` and restart. The startup line shows `sync-merge on (method merge)`, or names the missing credential. Roll back by removing the setting and restarting; open sync PRs then wait for Rai again.
+
+## Sync reliability
+
+Three things that made a sync take more than one round on 2026-12-03, and what was changed.
+
+1. **A sync is pinned to the newest commit that contains the merge.** Before the dispatch, ORBIT reads the sync branch's head once. If it contains the merge commit, the instance is synced to that head (`pinnedSha` on the record, audit `pinned-newer`), and every later check is against it. So two merges in a row no longer leave the instances one commit behind. If the head cannot be read or does not contain the merge, the merge commit itself is used, as before.
+2. **Sync after any merge (opt-in, `ORBIT_POLICY_SYNC_ALL_MERGES=on`).** By default only an ORBIT job's merged PR fans out. With this on, the sync branch's head is read every 10 minutes; the first reading after it is switched on only records the head, and a later change fans out once for the new head (source `branch-watch`). **Together with sync-merge this means anything merged into the platform's `main`, by anyone, is merged into the instances and deployed without a further click.** The gates are then the platform's branch protection and each instance's own checks.
+3. **Deployment is confirmed (opt-in per instance, `ORBIT_POLICY_INSTANCE_STATUS`).** After a sync PR's merge is verified, ORBIT reads the instance's own `/status` until its `commit` is the sync's merge commit (or a later commit that contains it), for at most 30 minutes. Then the outcome is `sync-deployed` and the version notification says `deployed on every instance`. If it is not seen, the outcome stays `sync-merged` and says what the instance was serving. ORBIT only reads; the instance's CI and deploy timer do the deploying. The status page must be reachable from ORBIT's host (the instance's tailnet address; ORBIT's own is `http://127.0.0.1:<port>/status`).
+
+The sync workflow itself (`.github/workflows/platform-sync.yml`) now builds its branch on `main` as it is when the job runs (`git fetch origin main`, then branch from it), not on the commit the run was triggered for. A run that waited in the queue, or started the second a sync PR was merged, used to branch from a stale `main` and open a PR that conflicted. Runs already queue one at a time (`concurrency: platform-sync`); the last run still decides what the open sync PR carries, which ORBIT reports as "a later sync replaced it" rather than claiming the pinned version.
 
 ## Idempotency, restarts, loops, audit
 

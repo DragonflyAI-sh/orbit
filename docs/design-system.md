@@ -10,6 +10,51 @@ component library, Pico CSS, scoped to those areas and mapped onto the tokens be
 screen (including the menu rows and the Status view's order, which replace the descriptions further down) are in
 [ui-library.md](ui-library.md).*
 
+## Quiet refresh (December 2026)
+
+A visual and wording pass for a first-time, non-technical owner. Nothing about owner checks, confirmation cards, routes or
+stored data changed. Looked at first on `main` at 1280 and 390px, light and dark, with synthetic content.
+
+**Found**
+
+- An empty conversation said almost nothing: Home had two lines and a dashed "No reply yet" box, and the empty Assistant was a
+  blank page. Nothing said what to ask, that risky actions wait for a click on a card, or what Jobs and Sessions are.
+- Integrations is reachable only from the theme button's menu, which a new owner has no reason to open.
+- The page drew attention to its own chrome: a glow behind the content, a boxed track around the
+  page tabs with a raised current tab, and a two-colour gradient on every primary button.
+- Jobs with nothing stored still showed a search box, five filters and a disabled pager; on a phone the five filters stacked
+  as rows of different widths and filled the first screen.
+- Integrations had its own older look (glow, a text "Back to chat" link, monospace placeholders) and printed "nullnull" in
+  the Calendars card when no calendar was connected.
+
+**Decisions**
+
+- **Flat surfaces.** The page is the plain `--bg`; the header keeps its border and downward shadow (content scrolls under it); the page tabs have no track,
+  and the current tab is a quiet tint in bold with the gradient underline (still `aria-current="page"`). Primary buttons are
+  the solid accent. The gradient is kept for the wordmark and the current tab's underline, where it is the brand. Palettes,
+  tokens, looks and the Appearance dialog are unchanged, so every saved appearance still applies.
+- **A getting-started guide for an empty conversation** (`<start-guide>` in `src/web/index.html`; [home.md](home.md),
+  "Getting started"): example requests that fill the message box, and three lines on how the page works, with links to
+  Jobs, Sessions, the Assistant and Integrations. It shows under Home's welcome and on the empty Assistant, and goes away
+  with the first message.
+- **Page tabs say what they are** on hover (`title`): Home, Assistant, Jobs, Sessions.
+- **Jobs.** With nothing stored and no filter set, the page shows one explanatory line instead of the search, filters and
+  pager. On phones the filters are a two-column grid.
+- **Integrations** uses the same flat page, a button-shaped "Back to chat", roomier cards, and no longer prints "nullnull".
+
+**Tests changed on purpose.** `test/desktop-design-browser.test.ts` now asserts no track behind the tabs and a solid accent
+(not a gradient) on a card's main action; `test/appearance-browser.test.ts` reads a custom accent from the primary button's
+background colour. **New:** `test/home-page.test.ts` covers the guide (copy, text only, same-site links, the Jobs link only for a reader
+who has Jobs, filling the box without sending, going away on send). Before and after screenshots are in `docs/ui-refresh/`.
+
+**Screenshots** (before on `main` left, after right; Chrome, synthetic content), in `docs/ui-refresh/`: `1280-home-empty`,
+`390-home-empty`, `1280-dark-home-empty`, `1280-assistant-empty`, `1280-assistant-card` and `390-assistant-card` (a
+confirmation card), `1280-dark-assistant-card`, `1280-sessions`, `390-sessions`, `1280-jobs`, `390-jobs`, `1280-jobs-empty`,
+`1280-integrations`, `390-integrations`, `1280-dark-integrations`.
+
+**Not verified:** real phones and iOS Safari (Chrome with phone emulation only), a screen reader, WebKit and Firefox, and the
+Warm and Cool looks beyond the automated contrast checks.
+
 ## Brand audit (November 2026)
 
 Looked at on `main` (after #148) with synthetic content at 1280, 1440 and 390px.

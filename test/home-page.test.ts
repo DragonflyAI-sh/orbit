@@ -32,6 +32,10 @@ const { homeWelcomeLines, homeWelcomeShown, homeWelcome } = new Function(`${bloc
   homeWelcomeShown: (view: unknown, chunks: unknown, sending: boolean) => boolean;
   homeWelcome: (mk: unknown, name: unknown) => Node;
 };
+const { startGuide, START_PROMPTS } = new Function(`${block("start-guide")}; return { startGuide, START_PROMPTS };`)() as {
+  startGuide: (mk: unknown, opts?: { jobs?: boolean; onPick?: (text: string) => void }) => Node;
+  START_PROMPTS: string[];
+};
 const { conversationState } = new Function(`${block("conversation-state")}; return { conversationState };`)() as { conversationState: (mk: unknown, items: unknown) => Node };
 
 test("routing: the root and unknown fragments open Home; #home is Home; #assistant and every other page keep their address", () => {
@@ -135,6 +139,30 @@ test("homeWelcomeLines: the instance's own display name, or Welcome! without one
   const box = homeWelcome(mk, "<b>x</b>") as unknown as Fake;
   assert.deepEqual(texts(box), ["Hi, I’m <b>x</b>.", "What would you like to work on today?"]);
   assert.equal(find(box, "b").length, 0);
+});
+
+test("startGuide: example requests that only fill the box, three plain steps, same-site links, Jobs only for a reader who has it", () => {
+  const picked: string[] = [];
+  const box = startGuide(mk, { jobs: true, onPick: (x) => picked.push(x) }) as unknown as Fake;
+  assert.equal(box.tag, "section");
+  assert.equal(box.props.ariaLabel, "Getting started");
+  assert.deepEqual(find(box, "h2").map((h) => h.props.textContent), ["Try asking", "How it works"]);
+  const chips = find(box, "button");
+  assert.deepEqual(chips.map((b) => b.props.textContent), START_PROMPTS);
+  assert.ok(START_PROMPTS.length >= 3 && START_PROMPTS.every((x) => x.length <= 60), "a few short examples");
+  for (const b of chips) { assert.equal(b.props.type, "button", "never a submit button"); (b.props.onclick as () => void)(); }
+  assert.deepEqual(picked, START_PROMPTS, "pressing an example hands its text to the page; the block itself sends nothing");
+  assert.doesNotMatch(block("start-guide"), /fetch\(|\.submit\(|requestSubmit|innerHTML|localStorage/, "nothing is sent, stored or parsed as markup");
+  assert.equal(find(box, "li").length, 3);
+  const all = texts(box).join(" ");
+  assert.match(all, /Nothing is sent until you press Send\./);
+  assert.match(all, /Before sending an email or changing a server or workspace, a card with buttons appears in my reply, and nothing happens until you choose\./);
+  assert.deepEqual(find(box, "a").map((a) => [a.props.href, a.props.textContent]), [["/#jobs", "Jobs"], ["/sessions", "Sessions"], ["/#assistant", "Assistant"], ["/integrations", "Integrations"]]);
+  // A reader without the Jobs page gets no Jobs link or sentence.
+  const plain = startGuide(mk, {}) as unknown as Fake;
+  assert.deepEqual(find(plain, "a").map((a) => a.props.href), ["/sessions", "/#assistant", "/integrations"]);
+  assert.doesNotMatch(texts(plain).join(" "), /Jobs/);
+  assert.doesNotMatch(block("start-guide"), /ORBIT|Nova/, "the guide names no instance");
 });
 
 test("homeWelcomeShown: only when loaded, with no message in any chunk, no archived turn, no reply running and no send waiting", () => {
@@ -587,6 +615,38 @@ test("browser: an empty conversation opens on the welcome, with the instance's n
   await until(`document.body.dataset.tab === "assistant"`);
   assert.equal((await welcome()).shown, false);
   assert.match((await seen()).text!, /The Assistant conversation is empty/);
+  assert.deepEqual(problems, []);
+});
+
+test("browser: the getting-started guide shows with the welcome and on the empty Assistant, fills the box without sending, and leaves on send", { skip }, async () => {
+  reset();
+  await open("/");
+  await until(`document.querySelector("#alog > .startguide")`);
+  const guide = () => page.evaluate(() => {
+    const g = document.querySelector("#alog > .startguide") as HTMLElement | null;
+    return { shown: Boolean(g && g.getClientRects().length), chips: g ? [...g.querySelectorAll("button")].map((b) => b.textContent) : [], top: document.getElementById("alog")!.scrollTop, latest: !document.getElementById("atolatest")!.getClientRects().length };
+  });
+  let g = await guide();
+  assert.equal(g.shown, true);
+  assert.equal(g.chips.length, 4);
+  assert.equal(g.top, 0, "an empty conversation opens at its top");
+  assert.equal(g.latest, true, "no jump-to-latest button over the guide");
+  // An example goes into the message box, focused, and nothing is sent.
+  const before = posts.length;
+  await page.click("#alog > .startguide button >> nth=1");
+  assert.equal(await page.inputValue("#ainput"), g.chips[1]);
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "ainput");
+  await page.waitForTimeout(200);
+  assert.equal(posts.length, before, "pressing an example sends nothing");
+  // The empty Assistant shows it too (without the welcome).
+  await page.click("#assistanttab");
+  await until(`document.body.dataset.tab === "assistant"`);
+  g = await guide();
+  assert.equal(g.shown, true);
+  assert.equal((await welcome()).shown, false);
+  // Sending removes it at once.
+  await page.click("#asend");
+  await until(`!document.querySelector("#alog > .startguide")`);
   assert.deepEqual(problems, []);
 });
 
