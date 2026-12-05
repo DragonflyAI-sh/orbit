@@ -24,7 +24,7 @@ export type A2uiAction = { version: string; action: { name: string; surfaceId: s
 export const surfaceIdOf = (cardId: string) => `card_${cardId.replace(/[^0-9a-zA-Z]/g, "_")}`;
 
 type Live = { found: boolean; state?: string; health?: string } | undefined;
-type Words = { title: string; ask: string; yes: string; no: string; done: string };
+type Words = { title: string; ask: string; yes: string; no: string; done: string; note?: string };
 
 // Plain words for each kind: what it is, the question, the two buttons, and how it reads once it has happened.
 function wordsOf(c: Card): Words {
@@ -39,7 +39,10 @@ function wordsOf(c: Card): Words {
     case "vault_edit":
       return { title: "Change a protected note", ask: "Make this change to your vault?", yes: "Save change", no: "Leave it", done: "Saved to your vault" };
     case "email_send":
-      return { title: c.action === "reply" ? "Send a reply" : "Send an email", ask: "Send this exactly as shown?", yes: "Send email", no: "Don't send", done: "Email sent" };
+      // What pressing the button does, in the words the page's own card has always used (docs/email-sending.md): who it is sent
+      // from, that every listed recipient gets it, and that nothing has been sent yet. "Done" is Gmail's acceptance, never delivery.
+      return { title: c.action === "reply" ? "Send a reply" : "Send an email", ask: "Send this exactly as shown?", yes: "Send email", no: "Don't send", done: "Gmail accepted the email for delivery (that is not proof of delivery)",
+        note: `It will be SENT${typeof c.display?.From === "string" && c.display.From ? ` from ${c.display.From}` : ""} to everyone listed below when you confirm. Check every line. Nothing has been sent yet.` };
     case "email_labels":
       return { title: c.action === "remove" ? "Remove Gmail labels" : "Add Gmail labels", ask: "Change these labels?", yes: "Change labels", no: "Leave them", done: "Labels changed" };
     case "email_mark_read":
@@ -63,22 +66,35 @@ const label = (k: string) => {
   return s ? s[0]!.toUpperCase() + s.slice(1) : k;
 };
 
-// One line saying what the action is, in the owner's terms.
+// One line saying what the action is, in the owner's terms. A job's brief and a steer's note are shortened here because they are
+// shown whole in the details; every other summary is the card's own sentence and is never cut.
 function summaryOf(c: Card): string {
   if (c.kind === "job_launch") return `On ${c.routine ?? "a runner"}: ${clip((c.brief ?? "").replace(/\s+/g, " ").trim(), 220)}`;
   if (c.kind === "job_steer") return `To job ${c.job ?? "?"}: ${clip((c.text ?? "").replace(/\s+/g, " ").trim(), 220)}`;
-  return clip(c.summary ?? "", 300);
+  return c.summary ?? "";
+}
+
+// Whether a confirmed card has a recorded result. The card is claimed before its action runs and the result is written after it
+// returns, so a confirmed card with nothing recorded is still running, or ORBIT stopped part-way: never "done".
+function recordedOf(c: Card, live: Live): boolean {
+  const o = c.outcome;
+  return Boolean(live?.found || (o && (typeof o.httpStatus === "number" || o.jobId || o.opId || o.steerN || o.commit || o.labels)));
 }
 
 function statusOf(c: Card, w: Words, live: Live): string | undefined {
   if (c.state === "open") return undefined;
   if (c.state === "cancelled") return "Cancelled. Nothing was done.";
   if (c.state === "expired") return "This expired before it was answered. Nothing was done; ask again if you still want it.";
-  if (c.state === "refused") return `Not done${c.outcome?.error ? `: ${clip(c.outcome.error, 240)}` : "."}`;
-  const how = c.decidedBy === "auto" ? "Done for you, no click needed" : "You confirmed this";
+  if (c.state === "refused") return `Not done${c.outcome?.error ? `: ${c.outcome.error}` : "."}`;
+  const auto = c.decidedBy === "auto";
   const record = live?.found && live.state ? ` Now: ${live.state}${live.health ? ` (${live.health})` : ""}.` : "";
-  const problem = c.outcome?.error ? ` There was a problem: ${clip(c.outcome.error, 240)}` : "";
-  return `${w.done}. ${how}${c.decidedBy === "auto" && c.autoWhy ? `: ${c.autoWhy}` : ""}.${record}${problem}`;
+  // A confirmed card is only said to be done when a result is recorded and it is not a failure. Otherwise it says what is known.
+  const failed = Boolean(c.outcome?.error) || (typeof c.outcome?.httpStatus === "number" && c.outcome.httpStatus >= 400);
+  const who = auto ? `Started for you, no click needed${c.autoWhy ? `: ${c.autoWhy}` : ""}` : "You confirmed this";
+  if (failed) return `${who}, but it did not complete${c.outcome?.error ? `: ${c.outcome.error}` : "."} Do not assume it happened.${record}`;
+  if (!recordedOf(c, live)) return `${who}. No result is recorded yet: it is still in progress, or its outcome is unknown. Do not assume it happened.`;
+  const how = auto ? "Done for you, no click needed" : "You confirmed this";
+  return `${w.done}. ${how}${auto && c.autoWhy ? `: ${c.autoWhy}` : ""}.${record}`;
 }
 
 // The surface for one card: a Card holding a Column of title, summary, status or question, details, warnings and (while open) the
@@ -94,19 +110,22 @@ export function cardSurface(c: Card, live?: Live): A2uiMessage {
   text("title", `### ${w.title}`);
   const summary = summaryOf(c);
   if (summary) text("summary", plain(summary));
+  if (c.state === "open" && w.note) text("note", plain(w.note));
   const status = statusOf(c, w, live);
   if (status) text("status", plain(status));
-  for (const [i, warning] of (c.warnings ?? []).slice(0, 8).entries()) text(`warning_${i}`, `**Heads up:** ${plain(clip(warning, 400))}`);
+  // Everything a card asks about is shown whole: every warning, every detail row and every value, uncut. The owner confirms what
+  // the card shows, so a card never shows less than what will run (a channel that cannot fit it offers no buttons: channel-cards.ts).
+  for (const [i, warning] of (c.warnings ?? []).entries()) text(`warning_${i}`, `**Heads up:** ${plain(warning)}`);
   if (c.duplicates?.length) text("similar", plain(`This looks like ${c.duplicates.map((d) => `${d.job} (${d.state})`).join(", ")}, started in the last day.`));
   // A job card's full brief and a steer's full note are details too: the summary above only shows their beginning.
   const own: [string, string][] = c.kind === "job_launch" && c.brief ? [["Brief", c.brief]] : c.kind === "job_steer" && c.text ? [["Note", c.text]] : [];
-  const rows = [...own, ...Object.entries(c.display ?? {}).filter(([, v]) => typeof v === "string" && v !== "")].slice(0, 24);
+  const rows = [...own, ...Object.entries(c.display ?? {}).filter(([, v]) => typeof v === "string" && v !== "")];
   if (rows.length) {
     out.push({ id: "divider", component: "Divider" });
     kids.push("divider");
     const ids: string[] = [];
     for (const [i, [k, v]] of rows.entries()) {
-      out.push({ id: `detail_${i}_label`, component: "Text", text: plain(label(k)), variant: "caption" }, { id: `detail_${i}_value`, component: "Text", text: plain(clip(String(v), 2000)) }, { id: `detail_${i}`, component: "Column", children: [`detail_${i}_label`, `detail_${i}_value`] });
+      out.push({ id: `detail_${i}_label`, component: "Text", text: plain(label(k)), variant: "caption" }, { id: `detail_${i}_value`, component: "Text", text: plain(String(v)) }, { id: `detail_${i}`, component: "Column", children: [`detail_${i}_label`, `detail_${i}_value`] });
       ids.push(`detail_${i}`);
     }
     out.push({ id: "details", component: "List", children: ids, direction: "vertical" });
@@ -124,6 +143,9 @@ export function cardSurface(c: Card, live?: Live): A2uiMessage {
     );
     kids.push("buttons");
     text("expiry", `Waits until ${c.expiresAt.slice(11, 16)} UTC, then nothing happens.`, "caption");
+    // The first part of the digest that binds the buttons to exactly this action, as the page's own cards show it.
+    const hex = (c.digest ?? "").replace(/^sha256:/, "").slice(0, 16);
+    if (hex) text("digest", `Reference ${hex}`, "caption");
   }
   out.push({ id: "body", component: "Column", children: kids }, { id: "root", component: "Card", child: "body" });
   return { version: A2UI_VERSION, createSurface: { surfaceId: surfaceIdOf(c.id), catalogId: A2UI_BASIC_CATALOG, components: out } };

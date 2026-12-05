@@ -43,7 +43,7 @@ import type { JobInput, Scheduler } from "./schedule.ts";
 import { parseJob } from "./schedule.ts";
 import type { Watch } from "./watch.ts";
 import { findDuplicates, withDuplicateWarning } from "./duplicates.ts";
-import { proposalActionOf } from "./a2ui.ts";
+import { cardSurface, proposalActionOf } from "./a2ui.ts";
 import { channelCard, type ChannelCard, type ChannelDecide, type ChannelOutcome } from "./channel-cards.ts";
 import { cardActivity, messageEvents, parseRunInput, proposalResult, runError, runFinished, runStarted, sse, SSE_KEEPALIVE, type AguiEvent } from "./agui.ts";
 import { withAutoRun, type AutoSettle } from "./auto-run.ts";
@@ -707,7 +707,12 @@ export function buildServer({
       const galleries = gallery?.length ? display.galleries(assistantSessionId(), safeGalleries(gallery)) : undefined;
       return { ...m, ...(calls ? { calls: calls.map(({ output, ...x }) => ({ ...x, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}) };
     }),
-    cards: c.cards.map((card) => ({ ...card, live: asvc.liveOf(card) })),
+    // Each card carries its A2UI surface, as a session's cards do (src/thread-service.ts `view`), so a client that draws cards from
+    // A2UI (the app, docs/app-access.md) shows the Assistant's cards the same way. Built from the stored card and its live record only.
+    cards: c.cards.map((card) => {
+      const live = asvc.liveOf(card);
+      return { ...card, live, a2ui: cardSurface(card, live) };
+    }),
   });
   const assistantView = () => {
     asvc.reconcile(ASSISTANT_ID);
