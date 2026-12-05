@@ -172,8 +172,18 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
   const MARK: Record<ChannelOutcome, string> = { done: "✅", sent: "✅", cancelled: "🚫", already: "ℹ️", expired: "⌛", failed: "⚠️", unknown: "⚠️" };
   const disabled = (rows: unknown) =>
     Array.isArray(rows) ? rows.map((r: any) => ({ type: 1, components: (Array.isArray(r?.components) ? r.components : []).map((c: any) => ({ ...c, disabled: true })) })) : [];
+  // Interactions already handled, by id: the gateway can deliver the same INTERACTION_CREATE again (a resumed session replays what
+  // it had not seen acknowledged), and an interaction can be answered only once. A repeat is logged and dropped, never answered.
+  const seenPresses = new Set<string>();
+  const enabledButtons = (rows: unknown) => Array.isArray(rows) && rows.some((r: any) => Array.isArray(r?.components) && r.components.some((c: any) => c?.type === 2 && c.disabled !== true));
   function pressed(d: any) {
     if (d?.type !== 3 || d?.data?.component_type !== 2 || d?.channel_id !== config.channelId) return;
+    const pressId = String(d.id ?? "");
+    if (pressId) {
+      if (seenPresses.has(pressId)) return log("duplicate_press_ignored", { interaction: pressId.slice(0, 24) });
+      seenPresses.add(pressId);
+      if (seenPresses.size > 500) seenPresses.delete(seenPresses.keys().next().value!);
+    }
     const m = BUTTON_ID.exec(typeof d.data.custom_id === "string" ? d.data.custom_id : "");
     const who = d.member?.user?.id ?? d.user?.id;
     // One attempt only: an answer later than Discord's 3 seconds is useless, and a failure is logged, never hidden.
@@ -200,6 +210,25 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
     if (done) {
       log("press_already_answered", { card: cardId, verb });
       return privately(`ℹ️ Already answered: ${done.slice(0, 1500)}\nNothing was done again.`);
+    }
+    // A card the server no longer waits on (answered on the web page, by an earlier press before a restart, or expired), or one that
+    // cannot be answered here, is answered from the server's record at once: never claimed, decided or sent again. A card message that
+    // already shows its result is left exactly as it is, and the owner is told privately; one still showing live buttons (stale
+    // controls: it was answered elsewhere) is brought up to date with the stored outcome by this press's own acknowledgement.
+    const status = o.decide.status?.(cardId);
+    if (status && !status.open) {
+      const line = `${MARK[status.outcome ?? "failed"]} ${status.text}`;
+      if (!status.settled) {
+        log("press_not_answerable", { card: cardId, verb });
+        return privately(line);
+      }
+      remember(cardId, line);
+      if (enabledButtons(d.message?.components)) {
+        log("press_settled_elsewhere", { card: cardId, verb, outcome: status.outcome });
+        return void answer({ type: 7, data: { content: `${status.card ? status.card.text : before.replace(/^🔒 /, "")}\n\n${line}`.slice(0, MAX_CONTENT), allowed_mentions: { parse: [] }, components: [] } });
+      }
+      log("press_already_settled", { card: cardId, verb, outcome: status.outcome });
+      return privately(line);
     }
     inFlight.add(cardId);
     const working = verb === "confirm" ? "⏳ In progress: confirmed, working on it. The result will appear here." : "⏳ In progress: cancelling.";

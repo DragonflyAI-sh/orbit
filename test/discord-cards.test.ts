@@ -121,12 +121,26 @@ async function stack(steps: Parameters<typeof scripted>[0], o: { admin?: boolean
     if (path === "/gateway/bot") return new Response(JSON.stringify({ url: "wss://gateway.discord.gg" }), { status: 200 });
     return new Response(JSON.stringify({ id: `posted-${++n}` }), { status: 200 });
   }) as typeof fetch;
-  const ch = discordChannel({ token: "tok", channelId: CHANNEL, ownerId: OWNER_ID }, hooks.turn!, { fetch: fakeFetch, WebSocket: FakeSocket as any, random: () => 0.5, log: () => undefined, webUrl: "https://orbit.example.test", decide: hooks.decide });
-  ch.start();
-  for (let i = 0; i < 200 && !sockets.length; i++) await new Promise((r) => setTimeout(r, 5));
-  const ws = sockets[0]!;
-  ws.receive({ op: 10, d: { heartbeat_interval: 3_600_000 } });
-  ws.receive({ op: 0, s: 1, t: "READY", d: { session_id: "s1", resume_gateway_url: "wss://resume.discord.gg", user: { id: "999999999999999999", username: "Orbit" } } });
+  // The channel and its gateway connection. `restart` stops it and starts a new one on the same server, as an ORBIT restart does: the
+  // new channel has no memory of earlier presses, and the server keeps its cards.
+  let ch!: ReturnType<typeof discordChannel>;
+  let ws: any;
+  const openChannel = async () => {
+    const had = sockets.length;
+    ch = discordChannel({ token: "tok", channelId: CHANNEL, ownerId: OWNER_ID }, hooks.turn!, { fetch: fakeFetch, WebSocket: FakeSocket as any, random: () => 0.5, log: () => undefined, webUrl: "https://orbit.example.test", decide: hooks.decide });
+    ch.start();
+    const opened = ch;
+    closers.push(() => opened.stop());
+    for (let i = 0; i < 200 && sockets.length === had; i++) await new Promise((r) => setTimeout(r, 5));
+    ws = sockets.at(-1)!;
+    ws.receive({ op: 10, d: { heartbeat_interval: 3_600_000 } });
+    ws.receive({ op: 0, s: 1, t: "READY", d: { session_id: "s1", resume_gateway_url: "wss://resume.discord.gg", user: { id: "999999999999999999", username: "Orbit" } } });
+  };
+  await openChannel();
+  const restart = async () => {
+    ch.stop();
+    await openChannel();
+  };
   let seq = 1;
   const say_ = async (content: string) => {
     ws.receive({ op: 0, s: ++seq, t: "MESSAGE_CREATE", d: { id: `m${seq}`, type: 0, channel_id: CHANNEL, author: { id: OWNER_ID }, content } });
@@ -135,19 +149,35 @@ async function stack(steps: Parameters<typeof scripted>[0], o: { admin?: boolean
   };
   // A press as Discord delivers it (a DM carries `user`, a server channel `member`). `wait: false` delivers it without waiting, so
   // several presses can arrive while the first is still being decided.
-  const press = async (customId: string, o: { user?: string; channel?: string; message?: string; dm?: boolean; components?: unknown[]; wait?: boolean } = {}) => {
+  // `id` delivers an interaction id already delivered (the gateway replaying it); `content` is the card message as it reads now.
+  const press = async (customId: string, o: { user?: string; channel?: string; message?: string; dm?: boolean; components?: unknown[]; wait?: boolean; id?: string; content?: string } = {}) => {
     const who = { id: o.user ?? OWNER_ID };
-    ws.receive({ op: 0, s: ++seq, t: "INTERACTION_CREATE", d: { id: `i${seq}`, token: `tok${seq}`, type: 3, channel_id: o.channel ?? CHANNEL, ...(o.dm ? { user: who } : { member: { user: who } }), message: { id: o.message ?? "posted-2", content: "🔒 card", ...(o.components ? { components: o.components } : {}) }, data: { component_type: 2, custom_id: customId } } });
+    const iid = o.id ?? `i${seq + 1}`;
+    ws.receive({ op: 0, s: ++seq, t: "INTERACTION_CREATE", d: { id: iid, token: `tok-${iid}`, type: 3, channel_id: o.channel ?? CHANNEL, ...(o.dm ? { user: who } : { member: { user: who } }), message: { id: o.message ?? "posted-2", content: o.content ?? "🔒 card", ...(o.components ? { components: o.components } : {}) }, data: { component_type: 2, custom_id: customId } } });
     if (o.wait !== false) {
       await new Promise((r) => setTimeout(r, 20));
       await ch.idle();
     }
-    return `i${seq}`;
+    return iid;
   };
   const posts = () => sent.filter((s) => s.method === "POST" && s.path === `/channels/${CHANNEL}/messages`);
   const callbacks = () => sent.filter((s) => /^\/interactions\/.+\/callback$/.test(s.path));
   const patches = () => sent.filter((s) => s.method === "PATCH");
-  return { x, ch, sent, say: say_, press, posts, callbacks, patches, smtp: box?.smtp, decide: hooks.decide! };
+  return {
+    x,
+    get ch() {
+      return ch;
+    },
+    restart,
+    sent,
+    say: say_,
+    press,
+    posts,
+    callbacks,
+    patches,
+    smtp: box?.smtp,
+    decide: hooks.decide!,
+  };
 }
 const LAUNCH = [{ text: "", calls: [call("job_launch", { routine: "orbit", brief: "Build the garden sensor CSV exporter with tests." })] }, say("It is waiting for you.")];
 
@@ -220,7 +250,11 @@ test("a server operation gets no buttons in the channel: it waits on the web pag
   await s.press(`orbit:confirm:${open[0]!.id}`);
   assert.deepEqual(s.x.helper.calls, [], "nothing was dispatched to the helper");
   assert.equal(s.x.proposals.list().length, 1, "the proposal is still open for the web page");
-  assert.match(s.patches().at(-1)!.body.content, /confirmed on the web page only/);
+  const refusal = s.callbacks().at(-1)!.body;
+  assert.equal(refusal.type, 4);
+  assert.equal(refusal.data.flags, 64, "refused privately");
+  assert.match(refusal.data.content, /confirmed on the web page only/);
+  assert.equal(s.patches().length, 0, "no message of ORBIT's is rewritten by a forged press");
   s.ch.stop();
 });
 
@@ -284,14 +318,17 @@ test("email, repeated and concurrent presses (Confirm twice, then Cancel) while 
 });
 
 test("email, expired confirmation: nothing is sent and the card says Expired", async () => {
-  const { s, yes, id } = await emailCard();
+  const { s, yes, id, cardPost } = await emailCard();
   assert.ok(s.x.proposals.take(id), "the proposal is gone (expired, or lost in a restart)");
-  await s.press(yes.custom_id);
+  await s.press(yes.custom_id, { components: cardPost.components });
   assert.equal(s.smtp!.transactions.length, 0);
-  const patch = s.patches().at(-1)!;
-  assert.deepEqual(patch.body.components, []);
-  assert.match(patch.body.content, /⌛ Expired: this proposal expired or was lost in a restart\. Nothing was done\./i);
-  assert.doesNotMatch(patch.body.content, /✅|Sent:/);
+  // Answered from the server's record in the press's own acknowledgement: the card loses its buttons and says Expired.
+  const ack = s.callbacks().at(-1)!.body;
+  assert.equal(ack.type, 7);
+  assert.deepEqual(ack.data.components, []);
+  assert.match(ack.data.content, /⌛ Expired: this proposal expired or was lost in a restart\. Nothing was done\./i);
+  assert.doesNotMatch(ack.data.content, /✅|Sent:|In progress/);
+  assert.equal(s.patches().length, 0);
   s.ch.stop();
 });
 
@@ -397,4 +434,89 @@ test("a press that changed nothing on the server keeps the card's buttons and is
   assert.equal(calls.length, 2);
   assert.match(sent.filter((x) => /callback$/.test(x.path)).at(-1)!.body.data.content, /Already answered: ✅ Done\./);
   ch.stop();
+});
+
+// ---- regression after PR 24: a fresh confirmation showed Sent on the card plus a contradictory private warning on it --------------------
+// The exact warning text is emitted by no code of ORBIT's (see the job summary). These cover the paths where a press on a card that was
+// already settled reached the decision path and rewrote, or answered on top of, a card that had a result.
+
+test("email, confirmed on the web page, then Confirm pressed on the channel card's stale buttons: Already sent, nothing sent again, no in-progress", async () => {
+  const { s, cardPost, yes, id } = await emailCard();
+  // The page's Confirm, with the digest of the card it shows (as src/web/a2ui.js sends it).
+  const digest = (s.x.proposals.peek(id) as { digest?: string } | undefined)?.digest;
+  const web = await s.x.api(`/chat/proposals/${id}/confirm`, "POST", { digest });
+  assert.equal(web.status, 200, JSON.stringify(web.data));
+  assert.equal(s.smtp!.transactions.length, 1, "sent once, from the web page");
+  // The channel's card message still shows its two live buttons (the web page does not edit Discord).
+  await s.press(yes.custom_id, { components: cardPost.components, content: cardPost.content });
+  assert.equal(s.smtp!.transactions.length, 1, "nothing is sent again");
+  assert.equal(s.callbacks().length, 1, "exactly one answer to the press");
+  const ack = s.callbacks()[0]!.body;
+  assert.equal(ack.type, 7, "the card message itself is brought up to date");
+  assert.deepEqual(ack.data.components, [], "and loses its stale buttons");
+  assert.match(ack.data.content, /ℹ️ Already sent: Gmail accepted it earlier \(not proof of delivery\)\. Nothing was sent again\./);
+  assert.doesNotMatch(ack.data.content, /In progress|⚠️|Expired/);
+  assert.equal(s.patches().length, 0, "no second write that could race the acknowledgement");
+  // A further press: privately, from memory; the card is not touched.
+  await s.press(yes.custom_id, { components: [], content: ack.data.content });
+  assert.equal(s.callbacks().at(-1)!.body.data.flags, 64);
+  assert.equal(s.patches().length, 0);
+  assert.equal(s.smtp!.transactions.length, 1);
+  s.ch.stop();
+});
+
+test("email, Sent from a DM, then after an ORBIT restart a press on the answered card: answered privately with the stored outcome, the Sent card untouched", async () => {
+  const { s, cardPost, yes } = await emailCard();
+  await s.press(yes.custom_id, { dm: true, components: cardPost.components });
+  assert.equal(s.smtp!.transactions.length, 1);
+  const sentCard = s.patches().at(-1)!.body;
+  assert.match(sentCard.content, /✅ Sent: Gmail accepted/);
+  await s.restart();
+  const callbacks = s.callbacks().length;
+  // The message as Discord now has it: the Sent result, no buttons.
+  await s.press(yes.custom_id, { dm: true, components: [], content: sentCard.content });
+  assert.equal(s.smtp!.transactions.length, 1, "nothing is sent again");
+  assert.equal(s.patches().length, 1, "the Sent card is never rewritten");
+  const answers = s.callbacks().slice(callbacks).map((c) => c.body);
+  assert.equal(answers.length, 1);
+  assert.equal(answers[0].type, 4);
+  assert.equal(answers[0].data.flags, 64, "answered privately");
+  assert.match(answers[0].data.content, /^ℹ️ Already sent: Gmail accepted it earlier \(not proof of delivery\)\. Nothing was sent again\.$/);
+  s.ch.stop();
+});
+
+test("email, the gateway delivers the same press twice: it is answered and decided once, and the Sent card gets no second answer", async () => {
+  const { s, cardPost, yes } = await emailCard();
+  const iid = await s.press(yes.custom_id, { components: cardPost.components });
+  assert.equal(s.smtp!.transactions.length, 1);
+  assert.match(s.patches().at(-1)!.body.content, /✅ Sent:/);
+  const callbacks = s.callbacks().length;
+  // A replay of the same interaction, during the decision and after it.
+  await s.press(yes.custom_id, { id: iid, components: [], content: s.patches().at(-1)!.body.content });
+  assert.equal(s.callbacks().length, callbacks, "a replayed interaction is not answered again (it can be answered only once)");
+  assert.equal(s.patches().length, 1);
+  assert.equal(s.smtp!.transactions.length, 1);
+
+  const { s: t, cardPost: post2, yes: yes2 } = await emailCard();
+  const first = await t.press(yes2.custom_id, { components: post2.components, wait: false });
+  await t.press(yes2.custom_id, { id: first, components: post2.components, wait: false });
+  await new Promise((r) => setTimeout(r, 20));
+  await t.ch.idle();
+  assert.equal(t.smtp!.transactions.length, 1);
+  assert.deepEqual(t.callbacks().map((c) => c.body.type), [7], "one acknowledgement, no private 'in progress' on top of the result");
+  assert.match(t.patches().at(-1)!.body.content, /✅ Sent:/);
+  s.ch.stop();
+  t.ch.stop();
+});
+
+test("a press naming a card that is not this conversation's is refused privately, and the message it is on is not rewritten", async () => {
+  const { s, cardPost } = await emailCard();
+  await s.press("orbit:confirm:99999999-2222-4333-8444-555555555555", { components: cardPost.components, content: cardPost.content });
+  const refusal = s.callbacks().at(-1)!.body;
+  assert.equal(refusal.type, 4);
+  assert.equal(refusal.data.flags, 64);
+  assert.match(refusal.data.content, /That card is not part of this conversation\. Nothing was done\./);
+  assert.equal(s.patches().length, 0);
+  assert.equal(s.smtp!.transactions.length, 0);
+  s.ch.stop();
 });
