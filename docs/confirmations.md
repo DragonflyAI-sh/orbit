@@ -44,6 +44,12 @@ The tools are not edited (`src/chat-tools.ts` is pinned). `withAutoRun` wraps th
 - `status: "done"` or `"failed"`, `confirmation.needed: false`, and the real `outcome`: it already ran;
 - `status: "pending-confirmation"`, `confirmation.needed: true`, `confirmation.why`: a card is waiting.
 
+## Clicks on typed email results
+
+"Mark as read" on a typed email result (docs/email-results.md) makes the same `email_mark_read` proposal and goes through the same
+policy and the same `settleAuto` path, bound to the conversation and the post that showed the result. When the policy asks, the card
+waits on that post.
+
 ## Launch limit
 
 At most `ORBIT_AUTO_LAUNCHES_PER_DAY` automatic launches in any 24 hours (default 12, 0 to 200). The next launch gets a card that says so. The count is kept in `<state>/auto-confirm.json`; without a state directory it is in memory and a restart clears it.

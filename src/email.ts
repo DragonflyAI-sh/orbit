@@ -9,6 +9,7 @@
 //
 // Message ids are "<UIDVALIDITY>.<UID>" in All Mail; if Gmail renumbers the mailbox, an old id is refused instead of reading the
 // wrong message.
+import { createHash } from "node:crypto";
 import { gmailConnect, ImapError, quote, withImap } from "./imap.ts";
 import type { Connect, ImapSession, Token } from "./imap.ts";
 import { addresses, checkRecipients, composeDraft, decodeWords, header, parseHeaders, parseMessage } from "./mime.ts";
@@ -54,7 +55,20 @@ export class LabelRefusal extends Error {
     this.code = code;
   }
 }
-export type EmailSummary = { id: string; from: string; to: string; subject: string; date: string; unread: boolean };
+// `messageId`: the RFC 822 Message-ID header (angle brackets removed), when the message has a usable one; it names the message in
+// Gmail's own search (rfc822msgid:, src/email-results.ts) and is never one of ORBIT's ids.
+export type EmailSummary = { id: string; from: string; to: string; subject: string; date: string; unread: boolean; messageId?: string };
+
+// An opaque, stable key for the connected account: binds a displayed email result to the mailbox it was read from
+// (src/email-results.ts), so an action on it is refused after the account changes. It is a hash of the address only (never the
+// password), cut short; it is not a Gmail id and names nothing in Gmail.
+export const accountKeyOf = (address: string): string => createHash("sha256").update(`orbit-email-account\n${address.trim().toLowerCase()}`).digest("hex").slice(0, 16);
+
+// The Message-ID header as Gmail's rfc822msgid: search takes it: brackets removed, printable ASCII without spaces, bounded.
+export const cleanMessageId = (raw: string | undefined): string | undefined => {
+  const v = (raw ?? "").trim().replace(/^<(.*)>$/, "$1").trim();
+  return v && v.length <= 300 && /^[\x21-\x7e]+$/.test(v) && !/[<>]/.test(v) ? v : undefined;
+};
 
 const ADDRESS = /^[^\s@]+@(gmail\.com|googlemail\.com|[^\s@]+\.[^\s@]+)$/i;
 const MAX_FETCH = 262_144;
@@ -234,7 +248,7 @@ export function emailService(source: () => EmailAccount | undefined, o: { connec
 
   const summaries = async (s: ImapSession, validity: number, uids: number[]): Promise<EmailSummary[]> => {
     if (!uids.length) return [];
-    const r = await s.run(`UID FETCH ${uids.join(",")} (UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE)])`);
+    const r = await s.run(`UID FETCH ${uids.join(",")} (UID FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)])`);
     if (r.status !== "OK") throw new ImapError(`fetching messages failed: ${r.text.slice(0, 120)}`, "protocol");
     return fetches(r.untagged)
       .map(({ uid, items }) => {
@@ -242,6 +256,7 @@ export function emailService(source: () => EmailAccount | undefined, o: { connec
         const flags = Array.isArray(items.get("FLAGS")) ? (items.get("FLAGS") as Token[]).map((f) => str(f).toLowerCase()) : [];
         const date = header(h, "date");
         const at = date ? new Date(date) : undefined;
+        const messageId = cleanMessageId(header(h, "message-id"));
         return {
           id: `${validity}.${uid}`,
           from: addresses(header(h, "from")).slice(0, 200),
@@ -249,6 +264,7 @@ export function emailService(source: () => EmailAccount | undefined, o: { connec
           subject: decodeWords(header(h, "subject") ?? "(no subject)").slice(0, 300),
           date: at && !Number.isNaN(at.getTime()) ? at.toISOString() : "",
           unread: !flags.includes("\\seen"),
+          ...(messageId ? { messageId } : {}),
         };
       })
       .sort((a, b) => (a.date < b.date ? 1 : -1));
@@ -484,7 +500,7 @@ export function emailService(source: () => EmailAccount | undefined, o: { connec
       });
     },
     // Newest first: messages matching a Gmail search (in:inbox by default), at most `limit`.
-    async list(query: string, limit: number): Promise<{ query: string; total: number; messages: EmailSummary[] }> {
+    async list(query: string, limit: number): Promise<{ query: string; total: number; messages: EmailSummary[]; account: string }> {
       const a = account();
       return session(a, async (s) => {
         const b = await boxes(s);
@@ -493,7 +509,7 @@ export function emailService(source: () => EmailAccount | undefined, o: { connec
         const r = await s.run(`UID SEARCH CHARSET UTF-8 X-GM-RAW {${q.length}}`, [q]);
         if (r.status !== "OK") throw new ImapError(`search failed: ${r.text.slice(0, 160)}`, "protocol");
         const uids = r.untagged.filter((u) => str(u[0]).toUpperCase() === "SEARCH").flatMap((u) => u.slice(1).map((t) => Number(str(t)))).filter((n) => n > 0).sort((x, y) => x - y);
-        return { query, total: uids.length, messages: await summaries(s, validity, uids.slice(-limit)) };
+        return { query, total: uids.length, messages: await summaries(s, validity, uids.slice(-limit)), account: accountKeyOf(a.address) };
       });
     },
     // One message: headers, readable text (at most `maxChars`), attachments listed but not opened.
@@ -512,6 +528,7 @@ export function emailService(source: () => EmailAccount | undefined, o: { connec
         const flags = Array.isArray(f.items.get("FLAGS")) ? (f.items.get("FLAGS") as Token[]).map((x) => str(x).toLowerCase()) : [];
         return {
           id,
+          account: accountKeyOf(a.address),
           from: addresses(header(p.headers, "from")),
           to: addresses(header(p.headers, "to")),
           cc: addresses(header(p.headers, "cc")),

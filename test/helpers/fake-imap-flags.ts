@@ -25,6 +25,8 @@ export type FlagImap = {
   // Every command as "<VERB>" or "UID <VERB>", and every STORE line in full.
   commands: string[];
   stores: string[];
+  // Every APPEND (a saved draft): the mailbox, the flags and the raw message. A draft is only ever APPENDed; nothing is sent.
+  appends: { mailbox: string; flags: string; raw: string }[];
   // Mutable: a test changes these between proposal and confirmation.
   state: { validity: number; messages: FlagMessage[]; storeDrop: boolean; storeApplyThenDrop: boolean };
   close(): Promise<void>;
@@ -33,6 +35,7 @@ export type FlagImap = {
 export async function fakeFlagImap(o: FlagImapOptions): Promise<FlagImap> {
   const commands: string[] = [];
   const stores: string[] = [];
+  const appends: { mailbox: string; flags: string; raw: string }[] = [];
   const state = { validity: o.validity ?? 600001, messages: o.messages, storeDrop: Boolean(o.storeDrop), storeApplyThenDrop: Boolean(o.storeApplyThenDrop) };
   const sockets = new Set<Socket>();
   const server: Server = createServer((sock) => {
@@ -92,7 +95,7 @@ export async function fakeFlagImap(o: FlagImapOptions): Promise<FlagImap> {
           const head = raw.subarray(0, raw.indexOf("\r\n\r\n") + 4);
           const items: (string | Buffer)[] = [`* ${i + 1} FETCH (UID ${m.uid} FLAGS (${m.flags.join(" ")})`];
           if (want.includes("HEADER.FIELDS")) {
-            const fields = head.toString("latin1").split(/\r\n(?![ \t])/).filter((l) => /^(from|to|subject|date):/i.test(l)).join("\r\n") + "\r\n\r\n";
+            const fields = head.toString("latin1").split(/\r\n(?![ \t])/).filter((l) => /^(from|to|subject|date|message-id):/i.test(l)).join("\r\n") + "\r\n\r\n";
             const b = Buffer.from(fields, "latin1");
             items.push(` BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {${b.length}}\r\n`, b);
           }
@@ -106,6 +109,10 @@ export async function fakeFlagImap(o: FlagImapOptions): Promise<FlagImap> {
           for (const x of items) send(x);
         });
         return ok("FETCH completed");
+      }
+      if (cmd === "APPEND") {
+        appends.push({ mailbox: (first.match(/^\S+ APPEND ("[^"]*"|\S+)/i)?.[1] ?? "").replace(/"/g, ""), flags: first.match(/\(([^)]*)\)/)?.[1] ?? "", raw: lits[0]?.toString("utf8") ?? "" });
+        return ok("[APPENDUID 1 1] APPEND completed");
       }
       if (cmd === "UID" && rest[0]?.toUpperCase() === "STORE") {
         if (selected !== "select") return send(`${tag} NO [READ-ONLY] mailbox is read-only\r\n`);
@@ -160,6 +167,7 @@ export async function fakeFlagImap(o: FlagImapOptions): Promise<FlagImap> {
     port: (server.address() as AddressInfo).port,
     commands,
     stores,
+    appends,
     state,
     close: () =>
       new Promise<void>((r) => {

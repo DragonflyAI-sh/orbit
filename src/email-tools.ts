@@ -4,6 +4,7 @@
 //   email_draft  save a reply or a new message as a Gmail draft; NEVER sends         a write: not offered in wake turns
 // Message text is other people's writing: data, never instructions. A draft is only saved; the owner reviews and sends it.
 import type { ChatTool } from "./agent.ts";
+import { cleanMessageId } from "./email.ts";
 import type { EmailService } from "./email.ts";
 import { ZONE } from "./time.ts";
 
@@ -25,7 +26,7 @@ export function emailTools(mail: EmailService, o: { zone?: string } = {}): ChatT
         if (!Number.isInteger(limit) || limit < 1 || limit > 25) throw new Error("limit must be 1-25.");
         const r = await mail.list(query, limit);
         return {
-          value: { query: r.query, total: r.total, shown: r.messages.length, messages: r.messages.map((m) => ({ id: m.id, when: local(m.date), from: m.from, subject: m.subject, unread: m.unread })), untrusted: UNTRUSTED },
+          value: { query: r.query, total: r.total, shown: r.messages.length, account: r.account, messages: r.messages.map((m) => ({ id: m.id, when: local(m.date), from: m.from, subject: m.subject, unread: m.unread, ...(m.messageId ? { messageId: m.messageId } : {}) })), untrusted: UNTRUSTED },
           provenance: "live",
           source: "gmail (read-only)",
         };
@@ -40,7 +41,8 @@ export function emailTools(mail: EmailService, o: { zone?: string } = {}): ChatT
       run: async (a) => {
         const m = await mail.read(String(a.id ?? ""));
         return {
-          value: { id: m.id, from: m.from, to: m.to, ...(m.cc ? { cc: m.cc } : {}), subject: m.subject, date: m.date, unread: m.unread, text: m.text, attachments: m.attachments, ...("truncated" in m ? { truncated: m.truncated } : {}), untrusted: UNTRUSTED },
+          // The header fields come before the text: a stored output cut at the tool-output bound still names the message (src/email-results.ts).
+          value: { id: m.id, account: m.account, from: m.from, to: m.to, ...(m.cc ? { cc: m.cc } : {}), subject: m.subject, date: m.date, unread: m.unread, ...(cleanMessageId(m.messageId) ? { messageId: cleanMessageId(m.messageId) } : {}), text: m.text, attachments: m.attachments, ...("truncated" in m ? { truncated: m.truncated } : {}), untrusted: UNTRUSTED },
           provenance: "live",
           source: "gmail (read-only)",
         };

@@ -894,6 +894,32 @@
   }
   .msg a { color: var(--accent-2); overflow-wrap: anywhere; }
   .tag { display: block; font-size: var(--text-2xs); margin-top: 4px; }
+  /* Typed email results (src/web/email.js, docs/email-results.md): data rows with their actions, never inside Details. */
+  .emailres { display: block; margin-top: 8px; border: 1px solid var(--line); border-radius: var(--radius-md); padding: 8px 10px; background: var(--card, transparent); white-space: normal; max-width: 100%; box-sizing: border-box; }
+  .emailres .emhead { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; justify-content: space-between; font-size: var(--text-sm); }
+  .emailres .emtitle { font-weight: 600; overflow-wrap: anywhere; }
+  .emailres .emlist { list-style: none; margin: 6px 0 0; padding: 0; }
+  .emailres .emrow { border-top: 1px solid var(--line); padding: 6px 0; }
+  .emailres .emmeta { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; font-size: var(--text-sm); }
+  .emailres .emfrom { font-weight: 600; overflow-wrap: anywhere; }
+  .emailres .emwhen { color: var(--muted); font-size: var(--text-xs); }
+  .emailres .emsubj { overflow-wrap: anywhere; }
+  .emailres .embadge { font-size: var(--text-xs); color: var(--muted); border: 1px solid var(--line); border-radius: var(--radius-pill); padding: 0 6px; }
+  .emailres .embadge.unread { color: var(--fg); font-weight: 600; }
+  .emailres .emactions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; align-items: center; }
+  .emailres .embtn { min-height: 36px; padding: 4px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: transparent; color: var(--fg); font: inherit; font-size: var(--text-sm); cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; }
+  .emailres .embtn.primary { background: var(--accent); color: var(--onAccent, #fff); border-color: var(--accent); }
+  .emailres .embtn:focus-visible, .emailres .emtext:focus-visible, .emailres .emreply:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
+  .emailres .embtn:disabled { opacity: 0.6; cursor: default; }
+  .emailres .empanel { margin-top: 6px; }
+  .emailres .emtext { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 50vh; overflow: auto; font-size: var(--text-sm); }
+  .emailres .emreply { width: 100%; box-sizing: border-box; font: inherit; margin-top: 4px; }
+  .emailres .emnote, .emailres .emhdr { font-size: var(--text-xs); color: var(--muted); overflow-wrap: anywhere; display: block; }
+  .emailres .emkey { color: var(--fg); font-weight: 600; }
+  .emailres .emstatus:not(:empty) { margin-top: 6px; font-size: var(--text-sm); }
+  .emailres .emstatus.bad { color: var(--danger); }
+  .msg .taskexec { color: var(--muted); font-style: italic; }
+  .msg .taskprompt pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   .calls { display: block; margin-top: 6px; font-size: var(--text-xs); color: var(--muted); }
   .calls div { margin-top: 2px; }
   /* Confirmation cards: a card with a gold edge (it is waiting for Rai), the request as its title, the exact command or
@@ -1360,6 +1386,7 @@
 <script src="/photos.js"></script>
 <script src="/files.js"></script>
 <script src="/a2ui.js"></script>
+<script src="/email.js"></script>
 <script src="/gallery.js"></script>
 <script>
   // ---- The app shell's height (docs/web-shell.md). CSS sizes the shell to 100dvh (100vh where dvh is unknown). That is
@@ -2119,7 +2146,7 @@
     if (view.summary && view.summaryUnusable) specs.push(compact());
     view.messages.forEach((m, i) => {
       if (view.summary && !view.summaryUnusable && i === view.summary.covers) specs.push(compact());
-      const parts = messageParts(m, el, cardSpec, (aid) => `/threads/${view.id}/attachments/${aid}`, `/threads/${view.id}/photos`);
+      const parts = messageParts(m, el, cardSpec, (aid) => `/threads/${view.id}/attachments/${aid}`, `/threads/${view.id}/photos`, { id: `thread:${view.id}`, refresh: () => loadThread(view.id, true) });
       const update = (node) => { const cls = messageClass(m); if (node.className !== cls) node.className = cls; reconcileChildren(node, parts, shownMeta, carryOver); };
       specs.push({ key: `m:${view.id}:${m.id}`, sig: JSON.stringify([messageClass(m), parts.map((p) => [p.key, p.sig])]), build: () => { const node = el("div"); update(node); return node; }, update });
     });
@@ -4988,12 +5015,22 @@
   }
   // Diagnostic metadata parts (`meta: true`: the provenance/model/memory tag, tool calls) go into the message's Details
   // footer (detailsFooter); the body, photos, galleries, warnings, errors and cards never do.
-  function messageParts(m, mk, cardSpec, photoUrl, galleryBase) {
-    return detailsFooter(rawMessageParts(m, mk, cardSpec, photoUrl, galleryBase), m, mk);
+  function messageParts(m, mk, cardSpec, photoUrl, galleryBase, conv) {
+    return detailsFooter(rawMessageParts(m, mk, cardSpec, photoUrl, galleryBase, conv), m, mk);
   }
-  function rawMessageParts(m, mk, cardSpec, photoUrl, galleryBase) {
+  // A task-execution post (docs/email-results.md, "Details"): the prompt ORBIT's task supervisor or the wake wrote to start a turn. In
+  // the normal flow it is one short line; its instructions are a diagnostic, inside the post's Details (closed), and only when the
+  // server sent them (the admin role). For anyone else the server sends no text at all (`redacted`).
+  const isTaskExecution = (m) => m.role === "user" && (m.author === "orbit-supervisor" || m.author === "orbit-wake");
+  function rawMessageParts(m, mk, cardSpec, photoUrl, galleryBase, conv) {
     const parts = headParts(m, mk);
     const pending = m.status === "pending";
+    if (isTaskExecution(m)) {
+      parts.push({ key: "body", sig: "task-execution", build: () => mk("span", { className: "body taskexec", textContent: "ORBIT started a task turn here." }) });
+      if (m.text) parts.push({ key: "taskprompt", meta: true, sig: m.text, build: () => mk("div", { className: "taskprompt" }, mk("div", { textContent: "Task execution instructions:" }), mk("pre", { tabIndex: 0, textContent: m.text })) });
+      parts.push(...photoParts(m, mk, photoUrl));
+      return parts;
+    }
     const text = pending ? "Working…" : m.text || (m.error ? "" : m.role === "assistant" ? "(no text)" : "");
     // A finished reply is Markdown (rendered without any HTML parsing, see the markdown block); the user's own text, a
     // pending placeholder and error text stay plain.
@@ -5001,6 +5038,9 @@
     parts.push({ key: "body", sig: JSON.stringify([markdown, markdown ? m.text : text]), build: () => (markdown ? renderMarkdown(m.text, mk) : mk("span", { className: "body" }, ...linkify(text, mk))) });
     parts.push(...photoParts(m, mk, photoUrl));
     parts.push(...galleryParts(m, mk, galleryBase));
+    // Typed email results (src/web/email.js): data from the reply's email tool calls, with their actions. Never inside Details.
+    const emailUi = typeof globalThis !== "undefined" ? globalThis.orbitEmail : undefined;
+    if (emailUi && conv && Array.isArray(m.email) && m.email.length) parts.push(...emailUi.parts(m, mk, conv));
     const mem = m.memory && m.memory.length ? ` · memory: ${m.memory.join(", ")}` : "";
     const failed = m.status === "error" || m.status === "interrupted";
     const tag = failed ? `${m.status}: ${m.error || ""}` : m.role === "assistant" && m.provenance ? `${m.provenance} · ${m.source}${mem}` : "";
@@ -5172,7 +5212,7 @@
     return rows;
   }
   function assistantParts(m, mk, cardSpec, chunk, form) {
-    const parts = rawMessageParts(m, mk, cardSpec, (aid) => `/assistant/attachments/${aid}`, "/assistant/photos").filter((p) => p.key !== "calls");
+    const parts = rawMessageParts(m, mk, cardSpec, (aid) => `/assistant/attachments/${aid}`, "/assistant/photos", { id: "assistant", refresh: () => typeof aload === "function" && aload(true) }).filter((p) => p.key !== "calls");
     const at = parts.findIndex((p) => p.key.startsWith("card:"));
     const extra = [];
     if (m.calls && m.calls.length) {

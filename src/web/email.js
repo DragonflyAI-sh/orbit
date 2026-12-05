@@ -1,0 +1,169 @@
+// Typed email results on the page (docs/email-results.md). The server sends each reply's email results as data (src/email-results.ts:
+// a single message, or a group from a search), with the actions the provider supports for each. This file draws them and carries out
+// the actions through the owner-only /email/* routes. It never parses the assistant's prose, never sends mail, and writes every
+// sender, subject and message text with textContent: other people's writing is data, and nothing in it is loaded or run.
+//
+// window.orbitEmail.parts(message, mk, conv) returns keyed parts for the page's message renderer (index.html rawMessageParts).
+// `conv`: { id: "thread:<uuid>" | "assistant", refresh() } — where the message is, and how to redraw it after an action.
+(function () {
+  "use strict";
+  const GMAIL = "https://mail.google.com/";
+  // Only a link the server built on Gmail's own origin is drawn as a link; anything else is not a link at all.
+  const safeUrl = (u) => (typeof u === "string" && u.startsWith(GMAIL) && !/[\s"'<>]/.test(u) ? u : null);
+
+  async function post(path, body) {
+    try {
+      const res = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      let data = {};
+      try { data = await res.json(); } catch { /* not JSON */ }
+      return { ok: res.ok, status: res.status, data };
+    } catch {
+      return { ok: false, status: 0, data: { error: "ORBIT could not be reached. Nothing was changed." } };
+    }
+  }
+
+  function copyButton(mk, label, text, status) {
+    return mk("button", { type: "button", className: "embtn", textContent: label, onclick: async () => {
+      try { await navigator.clipboard.writeText(text); status(`Copied: ${text}`); } catch { status(`Copy this into Gmail's search box: ${text}`); }
+    } });
+  }
+  // "Open in Gmail" when the server gave a trusted link; otherwise the exact search to copy (the link could not be trusted).
+  function gmailControl(mk, g, label, status) {
+    if (!g) return null;
+    const url = safeUrl(g.url);
+    if (url) return mk("a", { className: "embtn emlink", href: url, target: "_blank", rel: "noopener noreferrer", textContent: label, title: `Opens Gmail's search ${g.search} in the account this was read from` });
+    return g.search ? copyButton(mk, "Copy Gmail search", g.search, status) : null;
+  }
+
+  function resultNode(r, m, mk, conv) {
+    const ref = { conversation: conv.id, message: m.id, result: r.key, account: r.account };
+    const live = mk("div", { className: "emstatus", role: "status", ariaLive: "polite" });
+    const status = (t, bad) => { live.textContent = t; live.classList.toggle("bad", Boolean(bad)); };
+    const caps = r.capabilities || {};
+    const box = mk("section", { className: "emailres", ariaLabel: r.kind === "group" ? "Email search results" : "Email message" });
+    const rows = new Map();
+
+    const head = mk("div", { className: "emhead" });
+    if (r.kind === "group") {
+      const shown = r.items.length;
+      head.append(mk("span", { className: "emtitle", textContent: `${r.query ? `"${r.query}"` : "Email"}: ${shown} shown${typeof r.total === "number" && r.total > shown ? ` of ${r.total}` : ""}${r.unreadIds && r.unreadIds.length ? ` · ${r.unreadIds.length} unread` : ""}` }));
+      const g = gmailControl(mk, r.search, "Open search in Gmail", status);
+      if (g) head.append(g);
+    } else head.append(mk("span", { className: "emtitle", textContent: "Email" }));
+    box.append(head);
+    if (r.stale === "account") box.append(mk("div", { className: "emnote", textContent: "Read from a different Gmail account than the one connected now: its actions and links are off. Ask again to list this account's mail." }));
+
+    const markIds = async (ids, scope, label) => {
+      status(`${label}…`);
+      const out = await post("/email/mark-read", { ...ref, ids, scope });
+      const d = out.data || {};
+      if (out.status === 202 && d.status === "pending-confirmation") { status("Nothing has been marked yet: a confirmation card is waiting in this conversation."); conv.refresh(); return; }
+      if (d.status === "already-read") { for (const id of ids) setRead(id); status(d.note || "Already read. Nothing was changed."); return; }
+      if (d.status === "done" || d.status === "failed") {
+        const per = (d.outcome && Array.isArray(d.outcome.messages)) ? d.outcome.messages : [];
+        for (const x of per) if (x && (x.outcome === "marked" || x.outcome === "already-read")) setRead(x.id);
+        status((d.outcome && (d.outcome.note || d.outcome.error)) || (out.ok ? "Done." : "It did not complete."), !out.ok);
+        conv.refresh();
+        return;
+      }
+      status(d.error || `It did not complete (HTTP ${out.status}). Nothing was changed.`, true);
+    };
+    const setRead = (id) => {
+      const row = rows.get(id);
+      if (!row) return;
+      row.badge.textContent = "read";
+      row.badge.className = "embadge";
+      if (row.mark) row.mark.remove();
+    };
+
+    const list = mk("ul", { className: "emlist" });
+    for (const it of r.items) {
+      const badge = mk("span", { className: it.unread ? "embadge unread" : "embadge", textContent: it.unread ? "unread" : "read" });
+      const panel = mk("div", { className: "empanel", hidden: true });
+      const actions = mk("div", { className: "emactions" });
+      const li = mk("li", { className: "emrow" },
+        mk("div", { className: "emmeta" }, mk("span", { className: "emfrom", textContent: it.from || "(no sender)" }), badge, mk("span", { className: "emwhen", textContent: it.when || "" })),
+        mk("div", { className: "emsubj", textContent: it.subject }),
+        actions, panel);
+      const row = { badge, mark: null };
+      rows.set(it.id, row);
+      const openPanel = (...kids) => { panel.replaceChildren(...kids); panel.hidden = false; };
+      if (caps.show) {
+        const btn = mk("button", { type: "button", className: "embtn", textContent: "Show", ariaExpanded: "false" });
+        btn.onclick = async () => {
+          if (!panel.hidden && panel.dataset.kind === "show") { panel.hidden = true; btn.ariaExpanded = "false"; btn.textContent = "Show"; return; }
+          btn.disabled = true;
+          status("Reading the message (it stays unread)…");
+          const out = await post("/email/show", { ...ref, id: it.id });
+          btn.disabled = false;
+          if (!out.ok) { status(out.data.error || "It could not be read.", true); return; }
+          const x = out.data.message || {};
+          const meta = [["From", x.from], ["To", x.to], ["Cc", x.cc], ["Date", x.date], ["Subject", x.subject]].filter(([, v]) => v);
+          panel.dataset.kind = "show";
+          openPanel(
+            mk("div", { className: "emnote", textContent: `${x.unread ? "Still unread: showing it did not mark it read. " : ""}Plain text only; nothing from the message is loaded. It is other people's writing.` }),
+            ...meta.map(([k, v]) => mk("div", { className: "emhdr" }, mk("span", { className: "emkey", textContent: `${k}: ` }), mk("span", { textContent: String(v) }))),
+            mk("pre", { className: "emtext", tabIndex: 0, textContent: x.text || "(no readable text)" }),
+            ...(Array.isArray(x.attachments) && x.attachments.length ? [mk("div", { className: "emhdr", textContent: `Attachments (not opened): ${x.attachments.map((a) => (a && a.name) || String(a)).join(", ")}` })] : []),
+            ...(x.truncated ? [mk("div", { className: "emnote", textContent: String(x.truncated) })] : []),
+          );
+          btn.ariaExpanded = "true";
+          btn.textContent = "Hide";
+          status("");
+        };
+        actions.append(btn);
+      }
+      if (caps.draftReply) {
+        const btn = mk("button", { type: "button", className: "embtn", textContent: "Draft reply" });
+        btn.onclick = () => {
+          const ta = mk("textarea", { className: "emreply", rows: 5, maxLength: 50000, ariaLabel: `Reply to ${it.from || "the sender"}` });
+          const save = mk("button", { type: "button", className: "embtn primary", textContent: "Save draft" });
+          const cancel = mk("button", { type: "button", className: "embtn", textContent: "Cancel" });
+          const close = () => { panel.hidden = true; panel.replaceChildren(); btn.focus(); };
+          cancel.onclick = close;
+          ta.onkeydown = (e) => { if (e.key === "Escape") { e.preventDefault(); close(); } };
+          save.onclick = async () => {
+            if (!ta.value.trim()) { status("Write the reply first. Nothing was saved.", true); ta.focus(); return; }
+            save.disabled = true;
+            status("Saving the draft (it is never sent)…");
+            const out = await post("/email/draft", { ...ref, id: it.id, body: ta.value });
+            save.disabled = false;
+            if (!out.ok) { status(out.data.error || "The draft was not saved.", true); return; }
+            const dr = out.data.draft || {};
+            panel.replaceChildren(mk("div", { className: "emnote", textContent: `Saved in Gmail Drafts as a reply in the same thread, to ${dr.to || "the sender"}, subject "${dr.subject || ""}". Not sent: send it from Gmail.` }));
+            status("Draft saved. Not sent.");
+          };
+          panel.dataset.kind = "draft";
+          openPanel(mk("label", { className: "emnote", textContent: `Reply to ${it.from || "the sender"} · "${it.subject}". Saved as a Gmail draft only; ORBIT never sends it.` }), ta, mk("div", { className: "emactions" }, save, cancel));
+          ta.focus();
+        };
+        actions.append(btn);
+      }
+      if (caps.markRead && it.unread) {
+        const btn = mk("button", { type: "button", className: "embtn", textContent: "Mark as read" });
+        btn.onclick = async () => { btn.disabled = true; await markIds([it.id], "one", "Marking this message as read"); btn.disabled = false; };
+        row.mark = btn;
+        actions.append(btn);
+      }
+      const g = caps.openInGmail || (it.gmail && it.gmail.search) ? gmailControl(mk, it.gmail, "Open in Gmail", status) : null;
+      if (g) actions.append(g);
+      list.append(li);
+    }
+    box.append(list);
+    if (r.kind === "group" && caps.markRead && r.unreadIds && r.unreadIds.length) {
+      const n = r.unreadIds.length;
+      const btn = mk("button", { type: "button", className: "embtn", textContent: `Mark ${n} shown unread as read` });
+      btn.onclick = async () => { btn.disabled = true; await markIds(r.unreadIds.slice(), "unread", `Marking the ${n} shown unread message${n === 1 ? "" : "s"} as read`); btn.disabled = false; };
+      box.append(mk("div", { className: "emactions emgroup" }, btn, mk("span", { className: "emnote", textContent: "Only the messages shown above as unread; nothing else in the mailbox." })));
+    }
+    box.append(live);
+    return box;
+  }
+
+  function parts(m, mk, conv) {
+    if (!m || !Array.isArray(m.email) || !conv || !conv.id) return [];
+    return m.email.filter((r) => r && typeof r.key === "string" && Array.isArray(r.items)).map((r) => ({ key: `email:${r.key}`, sig: JSON.stringify(r), build: () => resultNode(r, m, mk, conv) }));
+  }
+
+  globalThis.orbitEmail = { parts, safeUrl };
+})();
