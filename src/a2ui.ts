@@ -26,16 +26,55 @@ export const surfaceIdOf = (cardId: string) => `card_${cardId.replace(/[^0-9a-zA
 type Live = { found: boolean; state?: string; health?: string } | undefined;
 type Words = { title: string; ask: string; yes: string; no: string; done: string; note?: string };
 
+// Job cards (a build or research launch, an auto-fix launch, an update to a running job) in the words of the page's own cards
+// (`jobCardCopy` in src/web/index.html, which this mirrors): a short question, one plain sentence saying what will happen, and a
+// clear main action. One set of words wherever a job card is shown: the page, a channel, another client.
+type AutoFix = { prUrl?: string; reason?: string; attempt?: number; maxRetries?: number };
+type JobWords = { question: string; label: string; what: string; yes: string; warnings: string[] };
+const clipText = (text: string | undefined, n: number): string => {
+  const t = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (t.length <= n) return t;
+  const cut = t.slice(0, n - 1), sp = cut.lastIndexOf(" ");
+  return `${(sp > n * 0.6 ? cut.slice(0, sp) : cut).replace(/[\s,;:.\-–—]+$/, "")}…`;
+};
+// The first sentence of a brief's first line of prose, without Markdown marks.
+const briefGist = (text: string | undefined, n = 160): string => {
+  const line = String(text ?? "").split("\n").map((l) => l.replace(/^\s*(#{1,6}|[-*+>]|\d+[.)])\s+/, "").replace(/\*\*|__|`/g, "").trim()).find((l) => l) || "";
+  return clipText(line.match(/^.*?[.!?](?=\s|$)/)?.[0] || line, n);
+};
+export function jobWordsOf(c: Card): JobWords | undefined {
+  if (c.kind !== "job_launch" && c.kind !== "job_steer") return undefined;
+  if (c.kind === "job_steer") {
+    const job = String(c.job ?? "").trim();
+    const gist = clipText(c.text, 160);
+    return { question: "Send this update?", label: job ? `Update for job ${job}` : "Update for a job", yes: "Send update", warnings: [],
+      what: `${job ? `Send job ${job}` : "Send the job"} ${gist ? `this message: “${gist}”` : "a message"}. It reads it at its next check-in.` };
+  }
+  const routine = String(c.routine ?? "").trim();
+  const where = routine ? ` in ${routine}` : "";
+  const gist = briefGist(c.brief);
+  // An older build stored vault notes to copy at launch; that is no longer supported and the launch will be refused.
+  const warnings = c.context?.length ? ["This request was made by an older build that copied vault notes at launch. That is no longer supported, so starting it will be refused: ask for a new one that names the notes in the brief."] : [];
+  const a = (c as Card & { autoFix?: AutoFix }).autoFix;
+  if (a) {
+    const why = a.reason === "conflict" ? "a merge conflict" : a.reason === "checks" ? "failed CI checks" : "failed CI checks and a merge conflict";
+    return { question: "Start this fix?", label: `Fix build${where}`, yes: "Start fix", warnings,
+      what: `Run a build${where} to fix ${why} on ${a.prUrl || "the pull request"}${a.attempt ? ` (attempt ${a.attempt}${a.maxRetries ? ` of ${a.maxRetries}` : ""})` : ""}.` };
+  }
+  if (c.lane === "research") return { question: "Start this research?", label: "Research", yes: "Start research", warnings, what: gist ? `Research on the internet, with no repository access: ${gist}` : "Research on the internet, with no repository access." };
+  return { question: "Start this build?", label: `Build${where}`, yes: "Start build", warnings, what: gist ? `Run a build${where}: ${gist}` : `Run a build${where}.` };
+}
+
 // Plain words for each kind: what it is, the question, the two buttons, and how it reads once it has happened.
 function wordsOf(c: Card): Words {
   const n = (c.display && typeof c.display === "object" ? Object.keys(c.display).length : 0) || 0;
   switch (c.kind) {
     case "job_launch":
-      return c.lane === "research"
-        ? { title: "Start a research job", ask: "Start this research?", yes: "Start research", no: "Not now", done: "Research started" }
-        : { title: "Start a job", ask: "Start this job?", yes: "Start job", no: "Not now", done: "Job started" };
-    case "job_steer":
-      return { title: "Send a note to a running job", ask: "Send this to the job?", yes: "Send note", no: "Don't send", done: "Note sent to the job" };
+    case "job_steer": {
+      // While it waits the title is the question itself, so there is no second question line; once answered it is the card's name.
+      const j = jobWordsOf(c)!;
+      return { title: c.state === "open" ? j.question : j.label, ask: "", yes: j.yes, no: "Cancel", done: c.kind === "job_steer" ? "Update sent to the job" : c.lane === "research" ? "Research started" : "Job started" };
+    }
     case "vault_edit":
       return { title: "Change a protected note", ask: "Make this change to your vault?", yes: "Save change", no: "Leave it", done: "Saved to your vault" };
     case "email_send":
@@ -58,7 +97,6 @@ function wordsOf(c: Card): Words {
   }
 }
 
-const clip = (s: string, max: number) => (s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s);
 // Text props are Markdown in v1.0: values that come from records are shown literally, never as markup.
 const plain = (s: string) => s.replace(/([\\`*_{}\[\]<>#|~])/g, "\\$1");
 const label = (k: string) => {
@@ -66,12 +104,10 @@ const label = (k: string) => {
   return s ? s[0]!.toUpperCase() + s.slice(1) : k;
 };
 
-// One line saying what the action is, in the owner's terms. A job's brief and a steer's note are shortened here because they are
-// shown whole in the details; every other summary is the card's own sentence and is never cut.
+// One line saying what the action is, in the owner's terms. A job card's sentence carries only the gist of its brief or message,
+// which are shown whole in the details; every other summary is the card's own sentence and is never cut.
 function summaryOf(c: Card): string {
-  if (c.kind === "job_launch") return `On ${c.routine ?? "a runner"}: ${clip((c.brief ?? "").replace(/\s+/g, " ").trim(), 220)}`;
-  if (c.kind === "job_steer") return `To job ${c.job ?? "?"}: ${clip((c.text ?? "").replace(/\s+/g, " ").trim(), 220)}`;
-  return c.summary ?? "";
+  return jobWordsOf(c)?.what ?? c.summary ?? "";
 }
 
 // Whether a confirmed card has a recorded result. The card is claimed before its action runs and the result is written after it
@@ -115,10 +151,10 @@ export function cardSurface(c: Card, live?: Live): A2uiMessage {
   if (status) text("status", plain(status));
   // Everything a card asks about is shown whole: every warning, every detail row and every value, uncut. The owner confirms what
   // the card shows, so a card never shows less than what will run (a channel that cannot fit it offers no buttons: channel-cards.ts).
-  for (const [i, warning] of (c.warnings ?? []).entries()) text(`warning_${i}`, `**Heads up:** ${plain(warning)}`);
+  for (const [i, warning] of [...(jobWordsOf(c)?.warnings ?? []), ...(c.warnings ?? [])].entries()) text(`warning_${i}`, `**Heads up:** ${plain(warning)}`);
   if (c.duplicates?.length) text("similar", plain(`This looks like ${c.duplicates.map((d) => `${d.job} (${d.state})`).join(", ")}, started in the last day.`));
   // A job card's full brief and a steer's full note are details too: the summary above only shows their beginning.
-  const own: [string, string][] = c.kind === "job_launch" && c.brief ? [["Brief", c.brief]] : c.kind === "job_steer" && c.text ? [["Note", c.text]] : [];
+  const own: [string, string][] = c.kind === "job_launch" && c.brief ? [["Brief", c.brief]] : c.kind === "job_steer" && c.text ? [["Message", c.text]] : [];
   const rows = [...own, ...Object.entries(c.display ?? {}).filter(([, v]) => typeof v === "string" && v !== "")];
   if (rows.length) {
     out.push({ id: "divider", component: "Divider" });
@@ -132,7 +168,7 @@ export function cardSurface(c: Card, live?: Live): A2uiMessage {
     kids.push("details");
   }
   if (c.state === "open") {
-    text("ask", `**${w.ask}**`);
+    if (w.ask) text("ask", `**${w.ask}**`);
     const context = { proposalId: c.id, ...(c.digest ? { digest: c.digest } : {}) };
     out.push(
       { id: "yes_label", component: "Text", text: w.yes },

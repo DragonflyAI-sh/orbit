@@ -197,6 +197,38 @@ test("research, fix and update cards use their own plain wording and main action
   assert.match(lib.jobCardDetails(s, mk).text(), /Job: orbit-2026-ab[\s\S]*Full message/);
 });
 
+
+// One set of words for job cards: the server's description (src/a2ui.ts jobWordsOf, read by the A2UI cards, a channel and an app)
+// says exactly what the page's own card (jobCardCopy) says, for every kind of job card.
+test("job cards: the A2UI description uses the page's own words (question, sentence, main action) for every kind", async () => {
+  const { jobWordsOf, cardSurface } = await import("../src/a2ui.ts");
+  const base = { state: "open", createdAt: "2026-12-01T06:50:00Z", expiresAt: "2026-12-01T07:00:00Z" } as const;
+  const cards = [
+    { id: "p-1", kind: "job_launch", routine: "agent-platform", brief: LONG_BRIEF },
+    { id: "p-2", kind: "job_launch", routine: "", brief: "" },
+    { id: "p-3", kind: "job_launch", lane: "research", routine: "research", brief: "Research question: which CDN is cheapest?\n\nLong body." },
+    { id: "p-4", kind: "job_launch", routine: "orbit", brief: "b", autoFix: { prUrl: "https://github.com/o/r/pull/7", reason: "checks", attempt: 1, maxRetries: 3 } },
+    { id: "p-5", kind: "job_launch", routine: "orbit", brief: "b", autoFix: { prUrl: "https://github.com/o/r/pull/7", reason: "conflict" } },
+    { id: "p-6", kind: "job_launch", routine: "orbit", brief: "## Title\n- do the thing. Then more.", context: ["now.md"] },
+    { id: "p-7", kind: "job_steer", job: "orbit-1", text: `Please also add tests. ${"More words. ".repeat(40)}` },
+    { id: "p-8", kind: "job_steer", job: "", text: "" },
+  ];
+  for (const c of cards) {
+    const page = lib.jobCardCopy({ ...base, ...c })!;
+    const mine = jobWordsOf({ ...base, ...c } as never)!;
+    assert.deepEqual([mine.question, mine.label, mine.what, mine.yes], [page.question, page.label, page.what, page.primary], c.id);
+    assert.equal(mine.warnings.length, page.warnings.length, `${c.id}: the same warnings`);
+    // On the surface: the question is the title while it waits, the sentence is the summary, the buttons are the page's.
+    const by = new Map(cardSurface({ ...base, ...c } as never).createSurface.components.map((x) => [x.id, x]));
+    assert.equal(by.get("title")!.text, `### ${page.question}`, c.id);
+    assert.equal(by.get("yes_label")!.text, page.primary);
+    assert.equal(by.get("no_label")!.text, "Cancel");
+    assert.ok(!by.has("ask"), "the title is the question: no second question line");
+    // Once answered the title is the card's name, as on the page.
+    assert.equal(new Map(cardSurface({ ...base, ...c, state: "cancelled" } as never).createSurface.components.map((x) => [x.id, x])).get("title")!.text, `### ${page.label}`);
+  }
+  assert.equal(jobWordsOf({ ...base, id: "x", kind: "email_send" } as never), undefined, "only job cards");
+});
 test("older cards fall back to readable wording, and a card that will be refused says so up front", () => {
   const bare = lib.jobCardCopy({ id: "old-1", kind: "job_launch", state: "open" })!;
   assert.equal(bare.question, "Start this build?");
