@@ -223,6 +223,11 @@ export function emailReadMarker(d: { source: () => EmailAccount | undefined; pro
   }
 
   return {
+    // The same proposal step for an owner's click on a typed email result (src/server.ts POST /email/mark-read): the ids are already
+    // pinned to the result that was shown. Throws (with `code`) when anything is stale; nothing is written either way.
+    async proposeFor(principal: string, ids: string[]) {
+      return propose(principal, ids);
+    },
     // The chat tool, for the owner's own turns. `principal`: the owner login that will have to confirm; without one nothing is offered.
     tools(principal: string | undefined): ChatTool[] {
       if (!principal) return [];

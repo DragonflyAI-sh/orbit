@@ -20,6 +20,9 @@ import type { GalleryView } from "./photo-access.ts";
 import { GALLERIES_PER_MESSAGE_MAX, GALLERY_ITEMS_MAX, safeGalleries } from "./photo-ref.ts";
 import type { StoredGallery } from "./photo-ref.ts";
 import type { Card, CardState, StoredCall, Thread, ThreadMessage, Threads } from "./threads.ts";
+import { emailResultsOf } from "./email-results.ts";
+import type { EmailEnv, EmailResult } from "./email-results.ts";
+import { withoutDiagnostics } from "./post-details.ts";
 
 // A reply that failed because ChatGPT is limited (and the OpenRouter fallback could not answer either) still keeps Rai's message: it is
 // stored before the model is called, and the error says so, so nothing has to be typed again.
@@ -56,9 +59,9 @@ export type TurnPrep = {
 export type Live = { source: "jobs" | "ops-admin" | "ops-sys" | "workspace" | "workspace-admin" | "email-send"; found: boolean; state?: string; health?: string; detail?: string; url?: string; delivered?: boolean };
 export type CardView = Card & { live?: Live; a2ui?: A2uiMessage };
 // `galleries`: the message's stored galleries resolved for the page now (docs/photo-recall.md); the stored refs themselves are not sent.
-export type MessageView = Omit<ThreadMessage, "calls" | "gallery"> & { calls?: (Omit<StoredCall, "output"> & { outputChars: number })[]; galleries?: GalleryView[] };
+export type MessageView = Omit<ThreadMessage, "calls" | "gallery" | "memory"> & { calls?: (Omit<StoredCall, "output"> & { outputChars: number })[]; memory?: string[]; galleries?: GalleryView[]; email?: EmailResult[]; redacted?: "task-execution" };
 // summaryUnusable: a summary is stored but has no usable text, so it is not used and the full thread is sent instead.
-export type ThreadView = Omit<Thread, "messages" | "cards"> & { messages: MessageView[]; cards: CardView[]; busy: boolean; summaryUnusable?: true };
+export type ThreadView = Omit<Thread, "messages" | "cards"> & { messages: MessageView[]; cards: CardView[]; busy: boolean; summaryUnusable?: true; diagnostics: boolean };
 
 export type ThreadService = ReturnType<typeof threadService>;
 
@@ -118,6 +121,11 @@ export function threadService(d: {
   // Resolves a message's stored galleries for the page, under the policy of the conversation that shows them (src/photo-access.ts
   // photoDisplay). Present: photos_show may display galleries in this store's replies. Absent: display is refused.
   galleries?: (threadId: string, stored: StoredGallery[] | undefined) => GalleryView[] | undefined;
+  // Per-post diagnostics (src/post-details.ts): whether views carry tool calls, notes read and task-execution prompts. The server
+  // passes the admin-role decision; a service built without it (tests) keeps them.
+  diagnostics?: boolean;
+  // What the email provider offers now, for typed email results (src/email-results.ts). Without it no results are built.
+  email?: () => EmailEnv;
 }) {
   const { threads, model, proposals, jobs, admin, sys, recent } = d;
   const now = d.now ?? (() => new Date());
@@ -175,9 +183,13 @@ export function threadService(d: {
       ...t,
       busy: threads.isBusy(id),
       ...(summaryUnusable(t) ? { summaryUnusable: true as const } : {}),
-      messages: t.messages.map(({ calls, gallery, ...m }): MessageView => {
+      diagnostics: d.diagnostics !== false,
+      messages: t.messages.map((stored): MessageView => {
+        const { calls, gallery, ...m } = stored;
         const galleries = gallery?.length ? d.galleries?.(id, safeGalleries(gallery)) : undefined;
-        return { ...m, ...(calls ? { calls: calls.map(({ output, ...c }) => ({ ...c, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}) };
+        const email = d.email && m.role === "assistant" ? emailResultsOf(calls, d.email()) : [];
+        const v: MessageView = { ...m, ...(calls ? { calls: calls.map(({ output, ...c }) => ({ ...c, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}), ...(email.length ? { email } : {}) };
+        return d.diagnostics === false ? withoutDiagnostics(v) : v;
       }),
       // `a2ui`: the card as an A2UI v1.0 surface (src/a2ui.ts, docs/confirmations.md), built from the stored card at view time.
       cards: t.cards.map((c) => {

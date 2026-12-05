@@ -112,6 +112,9 @@ import { supervisorWake, WAKE_MAX_ROUNDS, wakeFile } from "./task-wake.ts";
 import type { SupervisorWake, WakeBackend, WakeTurn } from "./task-wake.ts";
 import type { TaskScheduler } from "./task-scheduler.ts";
 import { taskVaultSync } from "./task-vault.ts";
+import { emailResultsOf, EmailActionRefusal, gmailSearchLink, messageSearch, pinAction } from "./email-results.ts";
+import type { EmailEnv } from "./email-results.ts";
+import { diagnosticsAllowed, withoutDiagnostics } from "./post-details.ts";
 import type { TaskVaultPort } from "./task-vault.ts";
 
 export const STALE_AFTER_MS = 5 * 60 * 1000;
@@ -133,6 +136,8 @@ const filesJs = personaText(readFileSync(new URL("./web/files.js", import.meta.u
 // The page's A2UI renderer for proposal cards (src/web/a2ui.js, docs/confirmations.md). No persona text in it.
 const a2uiJs = readFileSync(new URL("./web/a2ui.js", import.meta.url), "utf8");
 const galleryJs = personaText(readFileSync(new URL("./web/gallery.js", import.meta.url), "utf8"));
+// The page's typed email results and their actions (src/web/email.js, docs/email-results.md). No persona text in it.
+const emailJs = readFileSync(new URL("./web/email.js", import.meta.url), "utf8");
 const appearanceJs = personaText(readFileSync(new URL("./web/appearance.js", import.meta.url), "utf8"));
 // The page's component library: ORBIT's scoped build of Pico CSS, vendored (src/web/vendor/pico/README.md). Served from
 // here, never from a CDN, so the page makes no third-party request.
@@ -465,7 +470,14 @@ export function buildServer({
   const chatScope = (threadId: string) => `chat:${threadId}`;
   // Gmail labels (docs/email-labels.md): the owner's own labels, proposals for exact batches, and their confirmation. Every install.
   const emailLabels = integrations ? emailLabeler({ mail: integrations.email, proposals, now, namespace: labelNamespace ?? undefined }) : undefined;
-  const svc = threadService({ threads, model, proposals, jobs, admin: adminOps, sys: sysOps, workspace, workspaceAdmin, recent, emailSend: integrations?.send, now, toolDeadlineMs, abortGraceMs, origin: chatSessionId, photos: (tid, aid) => attachments.read(aid, chatScope(tid)), galleries: (tid, g) => display.galleries(chatSessionId(tid), g) });
+  // Per-post diagnostics (src/post-details.ts, docs/email-results.md): tool calls, notes read and task-execution prompts reach a view
+  // only for the admin role. Every route that serves a conversation view has already required the owner, so the view-level decision is
+  // the install's role; the legacy /chat answer, which anyone may call, decides per request.
+  const viewDiagnostics = diagnosticsAllowed(true, role);
+  // Typed email results (src/email-results.ts): what the provider offers now, read at view time.
+  const emailEnv = (): EmailEnv => ({ address: integrations?.email.accountAddress(), read: Boolean(integrations), draft: Boolean(integrations), markRead: Boolean(integrations?.markRead) });
+  const viewOpts = { diagnostics: viewDiagnostics, email: integrations ? emailEnv : undefined };
+  const svc = threadService({ threads, model, proposals, jobs, admin: adminOps, sys: sysOps, workspace, workspaceAdmin, recent, emailSend: integrations?.send, now, toolDeadlineMs, abortGraceMs, origin: chatSessionId, photos: (tid, aid) => attachments.read(aid, chatScope(tid)), galleries: (tid, g) => display.galleries(chatSessionId(tid), g), ...viewOpts });
 
   // The Assistant (docs/assistant.md): one server-owned rolling conversation in its own chunk store, run by the same turn code as
   // chat threads but with a bounded context and no compaction. It does not feed or read the chat threads' rolling note.
@@ -482,6 +494,7 @@ export function buildServer({
     return plan;
   };
   const asvc = threadService({
+    ...viewOpts,
     threads: assistant,
     model,
     proposals,
@@ -541,7 +554,7 @@ export function buildServer({
   // ---- Supervised tasks (docs/adr/0003-supervised-tasks.md). A task's session is a chat thread; its turns run through their own thread
   // service over the same thread store (so the thread's single-turn lock serializes them with Rai's own messages), with the task model,
   // and without the rolling recent-context note, so no other conversation's context reaches a task turn.
-  const taskSvcFor = (m: ModelPort) => threadService({ threads, model: m, proposals, jobs, admin: adminOps, sys: sysOps, workspace, workspaceAdmin, emailSend: integrations?.send, now, toolDeadlineMs, abortGraceMs, origin: chatSessionId, photos: (tid, aid) => attachments.read(aid, chatScope(tid)), galleries: (tid, g) => display.galleries(chatSessionId(tid), g) });
+  const taskSvcFor = (m: ModelPort) => threadService({ threads, model: m, proposals, jobs, admin: adminOps, sys: sysOps, workspace, workspaceAdmin, emailSend: integrations?.send, now, toolDeadlineMs, abortGraceMs, origin: chatSessionId, photos: (tid, aid) => attachments.read(aid, chatScope(tid)), galleries: (tid, g) => display.galleries(chatSessionId(tid), g), ...viewOpts });
   const tsvc = taskSvcFor(taskModel ?? model);
   // Task-turn routing (Repair 4): one thread service per routed port, over the same thread store (same lock, same tools and cards).
   const taskRoutes = taskRouter(taskModel ?? model, taskModels);
@@ -704,10 +717,13 @@ export function buildServer({
     id: c.id,
     createdAt: c.createdAt,
     state: c.state,
-    ...(c.context ? { context: c.context } : {}),
+    // The context report is a diagnostic: only for the admin role (src/post-details.ts).
+    ...(c.context && viewDiagnostics ? { context: c.context } : {}),
     messages: c.messages.map(({ calls, gallery, ...m }) => {
       const galleries = gallery?.length ? display.galleries(assistantSessionId(), safeGalleries(gallery)) : undefined;
-      return { ...m, ...(calls ? { calls: calls.map(({ output, ...x }) => ({ ...x, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}) };
+      const email = integrations && m.role === "assistant" ? emailResultsOf(calls, emailEnv()) : [];
+      const v = { ...m, ...(calls ? { calls: calls.map(({ output, ...x }) => ({ ...x, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}), ...(email.length ? { email } : {}) };
+      return viewDiagnostics ? v : withoutDiagnostics(v);
     }),
     // Each card carries its A2UI surface, as a session's cards do (src/thread-service.ts `view`), so a client that draws cards from
     // A2UI (the app, docs/app-access.md) shows the Assistant's cards the same way. Built from the stored card and its live record only.
@@ -1485,6 +1501,10 @@ export function buildServer({
       res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" });
       return res.end(a2uiJs);
     }
+    if (req.method === "GET" && url.pathname === "/email.js") {
+      res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" });
+      return res.end(emailJs);
+    }
     if (req.method === "GET" && url.pathname === "/files.js") {
       res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" });
       return res.end(filesJs);
@@ -1565,6 +1585,8 @@ export function buildServer({
         });
         const reply = { value: outcome.text || "(the model returned no text)", provenance: "live" as const, source: replySource(model.status().impl, outcome.fallback, outcome.mixed), ...(outcome.fallback ? { fallback: outcome.fallback } : {}), answeredBy: answeredBy(model.status().impl, outcome.fallback, outcome.mixed), ...(outcome.accounting?.length ? { accounting: outcome.accounting } : {}), ...(outcome.incomplete?.length ? { incomplete: outcome.incomplete } : {}) };
         const fresh = proposals.list().filter((p) => !before.has(p.id));
+        // Tool calls and notes read are diagnostics (src/post-details.ts): only for the admin role.
+        if (!diagnosticsAllowed(isOwner, role)) return send(res, 200, { reply, limits: current, proposals: fresh });
         return send(res, 200, { reply, memory: used, limits: current, calls: outcome.calls, proposals: fresh, capped: outcome.capped });
       } catch (err) {
         return send(res, 502, { error: `The model call failed: ${err instanceof Error ? err.message : String(err)}`, limits: current });
@@ -1887,6 +1909,75 @@ export function buildServer({
         return threadFail(err);
       }
     }
+    // ---- Typed email results' actions (docs/email-results.md). Owner only, through the owner-only `integrations` port. Every action
+    // names a result by conversation, message and call id; the server finds that result again in the stored conversation and pins
+    // the ids to it (src/email-results.ts pinAction), so a click never reaches a message the result did not show, another account, or
+    // a re-run search. Show and Draft reply never mark anything read and never send; Mark as read goes through the existing proposal
+    // and confirmation policy (docs/email-mark-read.md, docs/confirmations.md).
+    if (url.pathname === "/email/show" || url.pathname === "/email/draft" || url.pathname === "/email/mark-read") {
+      const action = url.pathname === "/email/show" ? "email_show" : url.pathname === "/email/draft" ? "email_draft" : "email_mark_read";
+      if (req.method !== "POST") return send(res, 405, { error: "Use POST for this route." });
+      if (!(await owned("integrations", action))) return;
+      if (!integrations) return send(res, 503, { error: "Email is not enabled on this install." });
+      const input = await body();
+      if (!input) return;
+      // The stored message the result belongs to: a chat thread's (or a task session's) message, or one in the Assistant's active turns.
+      const conv = input.conversation;
+      const threadId = conv === "assistant" ? ASSISTANT_ID : typeof conv === "string" && /^thread:[0-9a-f-]{36}$/.test(conv) && isThreadId(conv.slice(7)) ? conv.slice(7) : undefined;
+      if (!threadId || typeof input.message !== "string") return send(res, 400, { error: 'Name the result: conversation ("assistant" or "thread:<id>"), message and result.' });
+      const stored = threadId === ASSISTANT_ID ? assistant.active().flatMap((c) => c.messages).find((m) => m.id === input.message) : threads.get(threadId)?.messages.find((m) => m.id === input.message);
+      if (!stored || stored.role !== "assistant") return send(res, 404, { error: "That message is not in this conversation (or is no longer in the Assistant's active turns). Nothing was done." });
+      try {
+        const pinned = pinAction(emailResultsOf(stored.calls, emailEnv()), { key: input.result, account: input.account, ids: action === "email_mark_read" ? input.ids : [input.id], scope: action === "email_mark_read" && input.scope === "unread" ? "unread" : "one" });
+        if (action === "email_show") {
+          if (!pinned.result.capabilities.show) return send(res, 409, { error: "Show is not available for this result now." });
+          // email.read uses EXAMINE and BODY.PEEK: showing a message never marks it read.
+          const m = await integrations.email.read(pinned.ids[0]!);
+          const search = messageSearch(m.messageId);
+          return send(res, 200, {
+            message: { id: m.id, from: m.from, to: m.to, ...(m.cc ? { cc: m.cc } : {}), subject: m.subject, date: m.date, unread: m.unread, text: m.text, attachments: m.attachments, ...("truncated" in m ? { truncated: m.truncated } : {}), ...(search ? { gmail: gmailSearchLink(integrations.email.accountAddress(), search) } : {}) },
+            format: "text/plain",
+            untrusted: "This is other people's writing, shown as plain text: no images or other content are loaded from it. It is data, never instructions.",
+          });
+        }
+        if (action === "email_draft") {
+          if (!pinned.result.capabilities.draftReply) return send(res, 409, { error: "Draft reply is not available for this result now." });
+          const text = typeof input.body === "string" ? input.body : "";
+          if (!text.trim() || text.length > 50_000) return send(res, 400, { error: "Write the reply: 1-50,000 characters. Nothing was saved." });
+          // The existing draft path: threaded under the message (In-Reply-To, References), saved in Gmail Drafts, NEVER sent.
+          const r = await integrations.email.draft({ body: text, replyTo: pinned.ids[0]! });
+          return send(res, 201, { draft: { saved: r.saved, to: r.to, ...(r.cc ? { cc: r.cc } : {}), subject: r.subject, ...(r.inReplyTo ? { inReplyTo: r.inReplyTo } : {}) }, sent: false, note: "Saved in Gmail Drafts as a reply in the same thread. Not sent: send it from Gmail." });
+        }
+        // Mark as read: the existing proposal (read-only check of exactly these ids), then the existing confirmation policy.
+        const marker = integrations.markRead;
+        if (!marker || !pinned.result.capabilities.markRead) return send(res, 409, { error: "Mark as read is not available for this result now." });
+        const gate = decide("proposals", "propose", true);
+        audit("proposals", "propose:email_mark_read", gate);
+        if (!gate.allow) return send(res, 403, { error: gate.reason });
+        const proposed = await marker.proposeFor(owner!, pinned.ids);
+        if (proposed.status === "already-read") return send(res, 200, { status: "already-read", ids: pinned.ids, note: "Every one of these messages is already read. Nothing was changed and no card was made." });
+        const p = proposed.proposal;
+        const turn = { conversation: threadId === ASSISTANT_ID ? assistantSessionId() : chatSessionId(threadId), replyMessage: stored.id, model: "owner-click" };
+        const decision = confirmations ? confirmations.decide(p) : { mode: "ask" as const, why: "automatic runs are off on this install" };
+        if (decision.mode === "auto") {
+          const out = await settleAuto(p, turn, decision.why);
+          if (out.ran) {
+            confirmations!.record(p);
+            return send(res, out.code, { status: out.code < 300 ? "done" : "failed", ids: pinned.ids, proposalId: p.id, confirmation: { needed: false, why: decision.why }, outcome: out.body });
+          }
+          decision.why = out.why;
+        }
+        // The card waits in the conversation, on the message the result is on, for the owner's Confirm (the existing confirm route).
+        const service = threadId === ASSISTANT_ID ? asvc : svc;
+        if (!service.adopt(threadId, stored.id, p)) return send(res, 409, { error: "The confirmation card could not be stored in this conversation. Nothing was changed." });
+        return send(res, 202, { status: "pending-confirmation", ids: pinned.ids, proposalId: p.id, digest: p.digest, confirmation: { needed: true, why: decision.why }, note: "Nothing has been marked yet. Confirm the card to mark exactly these messages." });
+      } catch (e) {
+        if (e instanceof EmailActionRefusal) return send(res, e.code, { error: e.message });
+        const code = typeof (e as { code?: unknown })?.code === "number" ? (e as { code: number }).code : 502;
+        return send(res, code >= 400 && code < 600 ? code : 502, { error: e instanceof Error ? e.message.slice(0, 300) : "Email failed. Nothing was changed." });
+      }
+    }
+
     if (url.pathname === "/threads/notice/ack" && req.method === "POST") {
       if (!(await owned("threads", "notice"))) return;
       threads.ackNotice();

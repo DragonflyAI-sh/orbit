@@ -143,9 +143,13 @@ async function install(role: InstanceRole): Promise<Install> {
   };
 }
 
+// `seen`: what each model step was sent, so a test can read the tool results the model got (the standard install's /chat answer
+// carries no tool calls: they are diagnostics for the admin role only, src/post-details.ts).
+let seen: string[] = [];
 const scripted = (steps: Step[]): ModelPort => {
   let i = 0;
-  return { ...mockModel("test"), step: async () => steps[Math.min(i++, steps.length - 1)] };
+  seen = [];
+  return { ...mockModel("test"), step: async (...a: unknown[]) => (seen.push(JSON.stringify(a)), steps[Math.min(i++, steps.length - 1)]) } as ModelPort;
 };
 const call = (name: string, args: unknown) => ({ call_id: `c_${name}`, name, arguments: JSON.stringify(args) });
 const json = (input: unknown) => ({ method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(input) });
@@ -174,8 +178,9 @@ test("standard install: the owner's model is never offered the admin tools, and 
 test("standard install: a job_launch or job_steer the model names anyway is refused at dispatch, and nothing is proposed or launched", async () => {
   std.setModel(scripted([{ text: "", calls: [call("job_launch", { routine: "orbit", brief: "Do X." }), call("job_steer", { job: "x", text: "go" })] }, { text: "Could not.", calls: [] }]));
   const body = await (await chat(std)).json();
-  assert.equal(body.calls.length, 2);
-  for (const c of body.calls) assert.equal(c.ok, false, JSON.stringify(c));
+  assert.equal(body.calls, undefined, "a standard install's answer carries no tool calls");
+  const results = seen.at(-1)!;
+  for (const id of ["c_job_launch", "c_job_steer"]) assert.match(results, new RegExp(`${id}[^}]*?\\\\"ok\\\\":false`), `${id} must be refused at dispatch`);
   assert.deepEqual(body.proposals ?? [], []);
   assert.deepEqual(std.props.list(), []);
   assert.deepEqual(std.fired, []);
@@ -184,7 +189,9 @@ test("standard install: a job_launch or job_steer the model names anyway is refu
 test("standard install: an ordinary tool call still runs", async () => {
   std.setModel(scripted([{ text: "", calls: [call("memory_search", { query: "synthetic" })] }, { text: "Found it.", calls: [] }]));
   const body = await (await chat(std)).json();
-  assert.equal(body.calls[0].ok, true, JSON.stringify(body.calls[0]));
+  assert.equal(body.reply.value, "Found it.");
+  assert.equal(body.calls, undefined, "a standard install's answer carries no tool calls");
+  assert.match(seen.at(-1)!, /c_memory_search[^}]*?\\"ok\\":true/);
 });
 
 test("standard install: the job and launch routes refuse the owner, whatever the client sends", async () => {

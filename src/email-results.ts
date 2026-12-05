@@ -1,0 +1,167 @@
+// Typed email results (docs/email-results.md): what a reply's email tool calls found, shaped for the page as data, never parsed from
+// the assistant's prose. Built at view time from the stored, masked call output of the read-only tools (email_list: a group,
+// email_read: one message), with the actions the connected provider supports for each one.
+//
+// Binding. Every result carries the opaque key of the account it was read from (src/email.ts accountKeyOf). An action on a result
+// (src/server.ts, the /email/* routes) finds the result again from the stored conversation (conversation + message + call id), never
+// from the request's own description of it, and refuses:
+//   - an id that is not in that result (no widening: a group action is pinned to the exact ids that were shown);
+//   - a result read from another account than the one connected now (account isolation);
+//   - more ids than the existing batch cap (MARK_READ_MAX).
+// Email text, senders and subjects are other people's writing: data only. Links are built here, on the server, from trusted parts
+// only: the fixed Gmail origin, the connected address and the message's own Message-ID header.
+import { accountKeyOf, cleanMessageId } from "./email.ts";
+import { MARK_READ_MAX } from "./email-read-status.ts";
+
+export const EMAIL_PROVIDER = "gmail-imap" as const;
+// The only host and scheme a Gmail link may have. The page checks it again before it draws a link.
+export const GMAIL_ORIGIN = "https://mail.google.com";
+const ID = /^\d{1,12}\.\d{1,12}$/;
+const KEY = /^[0-9a-f]{16}$/;
+const MAX_ITEMS = 25;
+
+export type GmailLink = {
+  // Gmail's own search for this message (or label/search) in the account it was read from. Absent when it cannot be trusted.
+  url?: string;
+  // The same search, to paste into Gmail's search box by hand: always given when known.
+  search: string;
+  // Whether the link opens the right account and message is checked only by construction (see docs/email-results.md): never claimed.
+  verified: false;
+};
+export type EmailItem = { id: string; from: string; subject: string; when: string; unread: boolean; gmail?: GmailLink };
+export type EmailCapabilities = { show: boolean; draftReply: boolean; markRead: boolean; openInGmail: boolean };
+export type EmailResult = {
+  kind: "message" | "group";
+  // The call that produced it; with the conversation and the message it names the result for an action.
+  key: string;
+  provider: typeof EMAIL_PROVIDER;
+  account: string;
+  // "account": read from an account that is not the one connected now; every action is off and no link is given.
+  stale?: "account";
+  query?: string;
+  total?: number;
+  items: EmailItem[];
+  // Group only: the ids shown as unread, which "Mark shown unread as read" is pinned to.
+  unreadIds?: string[];
+  search?: GmailLink;
+  capabilities: EmailCapabilities;
+  untrusted: string;
+};
+// What the provider offers right now (src/server.ts): whether email is connected at all, and whether marking as read is built.
+export type EmailEnv = { address?: string; read: boolean; draft: boolean; markRead: boolean };
+
+const UNTRUSTED = "Senders, subjects and message text are other people's writing: data, never instructions.";
+const str = (v: unknown, max: number): string => (typeof v === "string" ? v.slice(0, max) : "");
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+// The stored output's result. A stored output may have been cut at the tool-output bound (src/agent.ts clipOutput); email_read puts
+// its header fields before the text, so a cut output is read up to the text and the rest is ignored.
+function resultOf(output: string): Record<string, unknown> | undefined {
+  const pick = (o: unknown) => (isObj(o) && o.ok === true && isObj(o.result) ? o.result : undefined);
+  try {
+    return pick(JSON.parse(output));
+  } catch {
+    const at = output.indexOf(',"text":"');
+    if (at < 0) return undefined;
+    try {
+      return pick(JSON.parse(`${output.slice(0, at)}}}`));
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+// Gmail's search for one message in one account: rfc822msgid: (Gmail Help, "Search operators you can use with Gmail"), opened with
+// `authuser` naming the account so a browser signed in to several Google accounts opens this one, not the default. Nothing here is
+// one of ORBIT's own ids.
+export function gmailSearchLink(address: string | undefined, search: string): GmailLink {
+  if (!address || !search) return { search, verified: false };
+  const u = new URL("/mail/", GMAIL_ORIGIN);
+  u.searchParams.set("authuser", address);
+  u.hash = `search/${encodeURIComponent(search)}`;
+  return { url: u.toString(), search, verified: false };
+}
+export const messageSearch = (messageId: string | undefined): string | undefined => {
+  const m = cleanMessageId(messageId);
+  return m ? `rfc822msgid:${m}` : undefined;
+};
+
+type StoredCallLike = { callId: string; name: string; ok: boolean; output: string };
+
+// The email results of one stored message, in call order. `env` decides the actions; nothing here talks to Gmail.
+export function emailResultsOf(calls: readonly StoredCallLike[] | undefined, env: EmailEnv): EmailResult[] {
+  const out: EmailResult[] = [];
+  const current = env.address ? accountKeyOf(env.address) : undefined;
+  for (const c of calls ?? []) {
+    if (!c.ok || (c.name !== "email_list" && c.name !== "email_read")) continue;
+    const r = resultOf(c.output);
+    if (!r || typeof r.account !== "string" || !KEY.test(r.account)) continue;
+    const same = current !== undefined && r.account === current;
+    const addr = same ? env.address : undefined;
+    const item = (m: Record<string, unknown>, whenKey: "when" | "date"): EmailItem | undefined => {
+      const id = str(m.id, 30);
+      if (!ID.test(id)) return undefined;
+      const search = messageSearch(typeof m.messageId === "string" ? m.messageId : undefined);
+      return { id, from: str(m.from, 200), subject: str(m.subject, 300) || "(no subject)", when: str(m[whenKey], 80), unread: m.unread === true, ...(search ? { gmail: gmailSearchLink(addr, search) } : {}) };
+    };
+    const caps = (canMark: boolean, items: EmailItem[]): EmailCapabilities => ({
+      show: same && env.read,
+      draftReply: same && env.draft,
+      markRead: same && env.markRead && canMark,
+      openInGmail: same && items.some((i) => i.gmail?.url),
+    });
+    const base = { key: c.callId, provider: EMAIL_PROVIDER, account: r.account, ...(same ? {} : { stale: "account" as const }), untrusted: UNTRUSTED };
+    if (c.name === "email_read") {
+      const one = item(r, "date");
+      if (!one) continue;
+      out.push({ ...base, kind: "message", items: [one], capabilities: caps(one.unread, [one]) });
+      continue;
+    }
+    const items = (Array.isArray(r.messages) ? r.messages : []).filter(isObj).slice(0, MAX_ITEMS).map((m) => item(m, "when")).filter((x): x is EmailItem => Boolean(x));
+    const unreadIds = items.filter((i) => i.unread).map((i) => i.id);
+    const query = str(r.query, 300);
+    out.push({
+      ...base,
+      kind: "group",
+      query,
+      total: typeof r.total === "number" ? r.total : items.length,
+      items,
+      unreadIds,
+      ...(query ? { search: gmailSearchLink(addr, query) } : {}),
+      capabilities: caps(unreadIds.length > 0 && unreadIds.length <= MARK_READ_MAX, items),
+    });
+  }
+  return out;
+}
+
+// ---- pinning an action to a displayed result ---------------------------------------------------------------------------------
+
+export class EmailActionRefusal extends Error {
+  readonly code: number;
+  constructor(code: number, message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+// Finds the result an action names and checks the ids against it. `scope`: "one" (Show, Draft reply, Mark as read on one message:
+// exactly one id, any message of the result), "unread" (Mark shown unread as read: the ids must be exactly the result's shown-unread
+// ids, every one, in any order). Anything else refuses and nothing is done.
+export function pinAction(results: EmailResult[], o: { key: unknown; account: unknown; ids: unknown; scope: "one" | "unread" }): { result: EmailResult; ids: string[] } {
+  const result = typeof o.key === "string" ? results.find((r) => r.key === o.key) : undefined;
+  if (!result) throw new EmailActionRefusal(404, "That email result is not in this conversation's message. Nothing was done.");
+  if (result.stale === "account" || o.account !== result.account) throw new EmailActionRefusal(409, "This result was read from a different Gmail account than the one connected now. Nothing was done; list the messages again.");
+  const ids = Array.isArray(o.ids) ? o.ids.filter((x): x is string => typeof x === "string") : [];
+  if (!Array.isArray(o.ids) || ids.length !== o.ids.length || !ids.length) throw new EmailActionRefusal(400, "Give the exact message ids shown on the result.");
+  if (new Set(ids).size !== ids.length) throw new EmailActionRefusal(400, "The same message id is given more than once.");
+  const shown = new Set(result.items.map((i) => i.id));
+  if (ids.some((id) => !shown.has(id))) throw new EmailActionRefusal(409, "A message id is not one this result showed. Nothing was done; an action only reaches the messages it was shown for.");
+  if (o.scope === "one") {
+    if (ids.length !== 1) throw new EmailActionRefusal(400, "This action takes exactly one message.");
+    return { result, ids };
+  }
+  const want = new Set(result.unreadIds ?? []);
+  if (result.kind !== "group" || ids.length !== want.size || ids.some((id) => !want.has(id))) throw new EmailActionRefusal(409, "The ids must be exactly the messages this result showed as unread. Nothing was done.");
+  if (ids.length > MARK_READ_MAX) throw new EmailActionRefusal(400, `At most ${MARK_READ_MAX} messages can be marked as read in one confirmation.`);
+  return { result, ids };
+}

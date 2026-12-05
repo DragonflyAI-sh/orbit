@@ -16,6 +16,10 @@ the separate owner-confirmed label change (`docs/email-labels.md`); the two have
 
 ## Flow
 
+Besides the chat tool, the owner can start the same proposal from a typed email result on the page ("Mark as read", "Mark shown
+unread as read", docs/email-results.md): the ids are pinned to the result that was shown, and the proposal, policy and confirmation
+below are the same.
+
 1. The owner asks, for example "mark the two invoices from Miller as read". The model finds the ids with `email_list`, which
    returns `"<UIDVALIDITY>.<UID>"` ids such as `600001.102`.
 2. The model calls `email_mark_read {ids: [...]}` with 1 to 25 ids. The tool checks the ids, then reads the messages without
