@@ -69,3 +69,15 @@ any method must meet, because the owner check gates every privileged action and 
 | Device pairing | an `Identify` reading `Authorization: Bearer`, a one-time code shown on the owner's page, an owner-only device list with revoke | a hashed token store in the state directory, code expiry and rate limiting |
 | Passkeys | an `Identify` backed by a session a WebAuthn ceremony created | hand-written WebAuthn verification, a stable HTTPS domain, app-to-domain association files, and a first enrolment through an already trusted path |
 | Identity provider | an `Identify` that verifies a provider's ID token and maps it to the owner | client registration, key fetching and token verification, an owner mapping in configuration |
+
+## What an app draws
+
+A client app draws from what the routes already return, the same data the web page uses:
+
+- **Replies and notifications** are Markdown text. Render them without parsing HTML (the page's own renderer is the `markdown` block
+  in src/web/index.html).
+- **Confirmation cards** carry their A2UI v1.0 surface as `a2ui` (src/a2ui.ts), on a session's cards (`GET /threads/:id`) and on the
+  Assistant's (`GET /assistant`). A button press is the surface's `proposal_confirm` or `proposal_cancel` event; the app sends it to
+  `POST /chat/proposals/:id/confirm` or `/cancel` with the event's `digest`, and the instance checks the owner, the digest and single
+  use itself. The page's renderer is src/web/a2ui.js.
+

@@ -102,6 +102,53 @@ test("a settled card has no buttons and says who decided; an automatic one gives
   assert.match(String(cardSurface(card({ state: "cancelled" })).createSurface.components.find((c) => c.id === "status")!.text), /Nothing was done/);
 });
 
+test("a card is never cut: a long email body, every detail row and every warning are on the surface whole", () => {
+  const body = `${"x".repeat(4990)} THE END`;
+  const display: Record<string, string> = { From: "me@example.test", To: "a@example.test", Subject: "Hi", Body: body };
+  for (let i = 0; i < 30; i++) display[`Extra${i}`] = `value ${i}`;
+  const warnings = Array.from({ length: 12 }, (_, i) => `warning ${i} ${"w".repeat(500)} END${i}`);
+  const texts = cardSurface(card({ display, warnings, summary: `${"s".repeat(400)} SUMMARY-END` })).createSurface.components.filter((c) => c.component === "Text").map((c) => String(c.text));
+  assert.ok(texts.includes(body), "the whole body, not its first 2,000 characters");
+  for (let i = 0; i < 30; i++) assert.ok(texts.includes(`value ${i}`), `detail row ${i}`);
+  for (let i = 0; i < 12; i++) assert.ok(texts.some((t) => t.endsWith(`END${i}`)), `warning ${i}, whole`);
+  assert.ok(texts.some((t) => t.endsWith("SUMMARY-END")), "the card's own summary sentence is whole");
+  assert.ok(!texts.some((t) => t.endsWith("…")), "nothing ends in an ellipsis");
+});
+
+test("an open email card says what a confirmation does and that nothing is sent yet, and shows the digest's start", () => {
+  const by = new Map(cardSurface(card({ display: { From: "me@example.test", To: "a@example.test", Body: "Hi" }, digest: `sha256:${"ab".repeat(32)}` })).createSurface.components.map((c) => [c.id, c]));
+  assert.equal(by.get("note")!.text, "It will be SENT from me@example.test to everyone listed below when you confirm. Check every line. Nothing has been sent yet.");
+  assert.equal(by.get("digest")!.text, `Reference ${"ab".repeat(8)}`);
+  assert.equal(by.get("digest")!.variant, "caption");
+  // A settled card has neither.
+  const settled = new Map(cardSurface(card({ state: "cancelled" })).createSurface.components.map((c) => [c.id, c]));
+  assert.ok(!settled.has("note") && !settled.has("digest"));
+});
+
+test("a confirmed card is said to be done only when a result is recorded and it did not fail", () => {
+  const status = (extra: Partial<Card>, live?: { found: boolean; state?: string }) => String(cardSurface(card({ state: "confirmed", ...extra }), live).createSurface.components.find((c) => c.id === "status")!.text);
+  // Recorded and fine: Gmail's acceptance, never "sent" as if delivered.
+  assert.equal(status({ outcome: { opId: "op-1", httpStatus: 200 } }), "Gmail accepted the email for delivery (that is not proof of delivery). You confirmed this.");
+  // Claimed but nothing recorded (still running, or ORBIT stopped part-way): never "done".
+  const unknown = status({});
+  assert.match(unknown, /^You confirmed this\. No result is recorded yet: it is still in progress, or its outcome is unknown\. Do not assume it happened\.$/);
+  assert.doesNotMatch(unknown, /accepted|sent/i);
+  // A recorded failure: never "done" followed by a problem.
+  for (const outcome of [{ error: "Gmail refused the message" }, { httpStatus: 502 }, { opId: "op-2", httpStatus: 500, error: "no answer" }]) {
+    const failed = status({ outcome });
+    assert.match(failed, /^You confirmed this, but it did not complete/);
+    assert.match(failed, /Do not assume it happened\./);
+    assert.doesNotMatch(failed, /Gmail accepted/);
+  }
+  assert.match(status({ outcome: { error: "Gmail refused the message" } }), /did not complete: Gmail refused the message Do not assume/);
+  // The same for an automatic run and for another kind.
+  assert.match(status({ kind: "job_launch", decidedBy: "auto", autoWhy: "you asked", routine: "orbit", brief: "b", display: undefined }), /^Started for you, no click needed: you asked\. No result is recorded yet/);
+  assert.match(status({ kind: "job_launch", routine: "orbit", brief: "b", display: undefined }, { found: true, state: "running" }), /^Job started\. You confirmed this\. Now: running\.$/);
+  // A refusal keeps its whole reason.
+  const why = `${"r".repeat(400)} WHY-END`;
+  assert.ok(String(cardSurface(card({ state: "refused", outcome: { error: why } })).createSurface.components.find((c) => c.id === "status")!.text).endsWith("WHY-END"));
+});
+
 test("only a card's own confirm and cancel actions are accepted back from a surface", () => {
   const action = (name: string, context: object, surfaceId = surfaceIdOf(ID)) => ({ version: "1.0", action: { name, surfaceId, sourceComponentId: "yes", timestamp: "2026-12-02T10:00:01Z", context } });
   assert.deepEqual(proposalActionOf(action(A2UI_CONFIRM, { proposalId: ID, digest: "d" })), { ok: true, proposalId: ID, confirm: true, digest: "d" });
@@ -368,4 +415,27 @@ test("AG-UI run with the policy: the launch has already run, so the run ends in 
   } finally {
     fresh.close();
   }
+});
+
+// ---- the Assistant's cards carry their A2UI surface too ---------------------------------------------------------------------------
+
+test("an Assistant card carries its A2UI surface: buttons while open, none once answered", async () => {
+  type AssistantCards = { assistant: { chunks: { cards: (Card & { a2ui?: { version: string; createSurface: { surfaceId: string; components: { id: string }[] } } })[] }[] } };
+  const cardsOf = (v: AssistantCards) => v.assistant.chunks.flatMap((c) => c.cards);
+  ask.setModel(scripted([{ text: "", calls: [call("job_launch", { routine: "orbit", brief: "An Assistant launch about renaming the sidebar fixtures, for the A2UI surface test." })] }, { text: "It is waiting for you.", calls: [] }]));
+  const sent = await fetch(`${ask.base}/assistant/messages`, json({ text: "launch it from the assistant" }));
+  assert.ok(sent.status < 300, `message: ${sent.status} ${await sent.clone().text()}`);
+  const open = cardsOf((await sent.json()) as AssistantCards).at(-1)!;
+  assert.equal(open.state, "open");
+  assert.equal(open.a2ui?.version, "1.0");
+  assert.equal(open.a2ui!.createSurface.surfaceId, surfaceIdOf(open.id));
+  assert.ok(open.a2ui!.createSurface.components.some((x) => x.id === "yes") && open.a2ui!.createSurface.components.some((x) => x.id === "no"), "the open card's surface has both buttons");
+  // The surface is exactly what the card builder makes from the stored card: nothing from the model or the request is added.
+  assert.deepEqual(open.a2ui, JSON.parse(JSON.stringify(cardSurface(open as Card, (open as { live?: never }).live))));
+
+  const cancelled = await fetch(`${ask.base}/chat/proposals/${open.id}/cancel`, json({}));
+  assert.equal(cancelled.status, 200, await cancelled.clone().text());
+  const after = cardsOf((await (await fetch(`${ask.base}/assistant`)).json()) as AssistantCards).find((c) => c.id === open.id)!;
+  assert.equal(after.state, "cancelled");
+  assert.ok(!after.a2ui!.createSurface.components.some((x) => x.id === "yes"), "the answered card's surface has no buttons");
 });

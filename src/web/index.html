@@ -1797,6 +1797,19 @@
     el.append(box);
   }
 
+  // <proposal-result>
+  // What a card says after Confirm or Cancel was answered: the same words whichever renderer drew the card (the page's own card
+  // code, or the A2UI surface). `p` is the card, `ok` whether the route answered 2xx, `body` its JSON answer. Text only.
+  function proposalResultText(p, verb, ok, body) {
+    const steer = p.kind === "job_steer", sysop = p.kind === "ops_sys", vault = p.kind === "vault_edit", ws = p.kind === "workspace_op";
+    const esend = p.kind === "email_send", mail = p.kind === "email_labels", mread = p.kind === "email_mark_read";
+    const ops = p.kind === "ops_admin" || sysop || vault || ws || mail || mread || esend;
+    const job = jobCardCopy(p);
+    if (!ok && esend && verb === "confirm") return String(body.error || "Not sent.");
+    if (!ok) return `${verb === "confirm" ? (job ? job.failed : ops ? (mread ? "Not marked" : mail ? "Not changed" : ws ? "Not done" : vault ? "Not saved" : "Not dispatched") : steer ? "Steer failed" : "Launch failed") : "Not cancelled"}: ${body.error}`;
+    return verb === "cancel" ? (job ? job.cancelled : "Cancelled. Nothing was sent.") : esend ? `Gmail accepted the email for delivery (send ${String(body.opId).slice(0, 8)}, ${body.recipients} recipient${body.recipients === 1 ? "" : "s"}). That is not proof of delivery; it is in Gmail's Sent folder, and any bounce arrives in your inbox.` : mread ? String(body.note || body.outcome || "Done.") : mail ? String(body.message || "Confirmed; no result was reported. Check Gmail before assuming anything changed.") : ws && String(p.action).startsWith("ws_") ? String(body.message || body.status || "Done.") : ws ? (p.action === "exec" ? `Accepted as run ${body.opId} (${body.state}). Nothing is verified yet: ask ORBIT for its status.` : `Written: ${body.path} is now version ${String(body.version).slice(7, 19)}.`) : vault ? `Committed and pushed. ORBIT read the remote branch back: it points at commit ${String(body.commit).slice(0, 7)}.` : ops ? "Dispatched to the server helper. This is NOT verified yet: ORBIT will report the verified result when it has it (ask it for the operations)." : steer ? `Update queued for ${body.steered} (steer ${body.steer.n}); it reads it at its next check-in.` : `Launched job ${body.id}${body.launch?.sessionUrl ? " · " + body.launch.sessionUrl : ""}. Ask ORBIT for its status.`;
+  }
+  // </proposal-result>
   function showProposal(el, p, after) {
     const box = document.createElement("div");
     box.className = "proposal";
@@ -1839,9 +1852,7 @@
           ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ digest: p.digest }) }
           : { method: "POST" });
         const body = await res.json();
-        if (!res.ok && esend && verb === "confirm") return done(String(body.error || "Not sent."));
-        if (!res.ok) return done(`${verb === "confirm" ? (job ? job.failed : ops ? (mread ? "Not marked" : mail ? "Not changed" : ws ? "Not done" : vault ? "Not saved" : "Not dispatched") : steer ? "Steer failed" : "Launch failed") : "Not cancelled"}: ${body.error}`);
-        done(verb === "cancel" ? (job ? job.cancelled : "Cancelled. Nothing was sent.") : esend ? `Gmail accepted the email for delivery (send ${String(body.opId).slice(0, 8)}, ${body.recipients} recipient${body.recipients === 1 ? "" : "s"}). That is not proof of delivery; it is in Gmail's Sent folder, and any bounce arrives in your inbox.` : mread ? String(body.note || body.outcome || "Done.") : mail ? String(body.message || "Confirmed; no result was reported. Check Gmail before assuming anything changed.") : ws && String(p.action).startsWith("ws_") ? String(body.message || body.status || "Done.") : ws ? (p.action === "exec" ? `Accepted as run ${body.opId} (${body.state}). Nothing is verified yet: ask ORBIT for its status.` : `Written: ${body.path} is now version ${String(body.version).slice(7, 19)}.`) : vault ? `Committed and pushed. ORBIT read the remote branch back: it points at commit ${String(body.commit).slice(0, 7)}.` : ops ? "Dispatched to the server helper. This is NOT verified yet: ORBIT will report the verified result when it has it (ask it for the operations)." : steer ? `Update queued for ${body.steered} (steer ${body.steer.n}); it reads it at its next check-in.` : `Launched job ${body.id}${body.launch?.sessionUrl ? " · " + body.launch.sessionUrl : ""}. Ask ORBIT for its status.`);
+        done(proposalResultText(p, verb, res.ok, body));
       } catch { done("ORBIT did not answer."); }
     };
     const confirm = Object.assign(document.createElement("button"), { type: "button", textContent: job ? job.primary : esend ? "Confirm and send" : "Confirm" });
@@ -2025,11 +2036,16 @@
       problem.textContent = "";
       try {
         const res = await fetch(`/chat/proposals/${card.id}/${verb}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(verb === "confirm" && a.context.digest ? { digest: a.context.digest } : {}) });
-        if (!res.ok) problem.textContent = String((await res.json().catch(() => ({}))).error || `Not done (HTTP ${res.status}).`);
-      } catch { problem.textContent = "ORBIT did not answer. Nothing is known to have changed."; }
+        const body = await res.json().catch(() => ({}));
+        // The answer in the same words as the page's own cards (what was accepted, what is not verified yet, why it was refused).
+        problem.className = res.ok ? "cardstate" : "cardstate bad";
+        problem.textContent = proposalResultText(card, verb, res.ok, body);
+      } catch { problem.className = "cardstate bad"; problem.textContent = "ORBIT did not answer. Nothing is known to have changed."; }
       if (after) after();
     });
     if (!node) return null;
+    // A settled card also carries the record lines the page's own cards show (ids, what Gmail read back, the live record).
+    if (card.state !== "open") node.append(...cardStateNodes(card, el));
     node.append(problem);
     return node;
   }

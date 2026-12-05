@@ -71,8 +71,21 @@ A supervised (background) task turn is still offered read-only tools only, so no
 
 Each card is described as one A2UI v1.0 `createSurface` message over the basic catalog (`src/a2ui.ts`) and sent with the thread view as `card.a2ui`. The description is built from the stored, masked card, never from model text.
 
-- Open card: title, one-line summary, warnings, the details, the question, and two buttons in plain words ("Send email" / "Don't send"). The confirm button's action is the event `proposal_confirm` with `{proposalId, digest}`; cancel is `proposal_cancel`.
+- Open card: title, one-line summary, warnings, the details, the question, and two buttons in plain words ("Send email" / "Don't send"). The confirm button's action is the event `proposal_confirm` with `{proposalId, digest}`; cancel is `proposal_cancel`. Under the buttons: when it expires, and the first 16 characters of the digest ("Reference abab…"), as the page's own cards show it.
+- An email card also says what a confirmation does, in the words the page's own card uses: "It will be SENT from <address> to everyone listed below when you confirm. Check every line. Nothing has been sent yet."
 - Settled card: no buttons, and a status line ("Job started. Done for you, no click needed: you asked for this job in this conversation. Now: running.").
+
+**A card is never cut** (December 2026). Every warning, every detail row and every value is on the surface whole, and so is the card's own summary sentence; only a job's brief and a steer's note are shortened in the one-line summary, because they are whole in the details. The owner confirms what the card shows, so the card never shows less than what will run. Before this, a detail value was cut at 2,000 characters, the rows at 24 and the warnings at 8: an email of up to 50,000 characters would have been confirmed from its first 2,000. A channel with less room than the page offers no buttons for a card it cannot show whole (`src/channel-cards.ts`, unchanged).
+
+**A settled card says only what is recorded.** A card is claimed before its action runs and its result is written afterwards, so:
+
+| The card's record | The status line |
+|---|---|
+| a result is recorded and it is not a failure | "<Done words>. You confirmed this." (or "Done for you, no click needed: <why>."), then the live record |
+| nothing recorded yet | "You confirmed this. No result is recorded yet: it is still in progress, or its outcome is unknown. Do not assume it happened." |
+| an error, or an HTTP status of 400 or more | "You confirmed this, but it did not complete: <the whole reason> Do not assume it happened." |
+
+For an email the done words are "Gmail accepted the email for delivery (that is not proof of delivery)", never "sent". Before this, any confirmed card read "<Done>. … There was a problem: …", which claimed the action and its failure at once.
 
 A surface carries no authority. `proposalActionOf` accepts only those two events for that card's own surface; the page turns them into the same owner-checked `POST /chat/proposals/:id/confirm` and `/cancel`.
 
@@ -106,6 +119,10 @@ Limits of this version: the reply is sent when the turn has finished, not token 
 
 `src/web/a2ui.js` draws a card from `card.a2ui` (Card, Column, Row, List, Text, Divider, Button; literal values only; text written with `textContent`). It is a preview: open the page once with `?cards=a2ui` to turn it on in that browser, `?cards=classic` to turn it off. Off, or without the script, the page's own card code is used. A waiting card shows its details opened; a settled one folds them away.
 
+Where the preview applies: cards in Sessions (waiting and settled) and settled cards in the Assistant. A waiting card in the Assistant, on Home and on the Jobs page is always the page's own card.
+
+After a press, an A2UI card says the same words as the page's own card (`proposalResultText` in `src/web/index.html`, shared by both: what was accepted, what is not verified yet, or why it was refused), and a settled one also carries the page's record lines (`cardStateNodes`: ids, what Gmail read back, the live record). Checked in a browser by `test/a2ui-cards-browser.test.ts`; screenshots in `docs/ui-refresh/a2ui-cards/`.
+
 ## Discord
 
 A waiting card is posted in the instance's Discord channel with its two buttons, built from the same A2UI description, and a press is carried out by `decideProposal` like a click on the page. Server, host and workspace operations get no buttons there, and neither does a card that cannot be shown whole. Details: docs/discord.md, "Confirmations".
@@ -113,7 +130,10 @@ A waiting card is posted in the instance's Discord channel with its two buttons,
 ## Not built yet
 
 - The page still polls; it does not use `POST /agui` itself. Another AG-UI client can.
-- The A2UI cards are a preview, not the default: the page's browser tests assert the classic cards and could not be run on the laptop this was built on.
+- The A2UI cards are a preview, not the default. They are now safe to confirm from (whole content, truthful status, the page's own result words), which was the blocker. What is left before they can be the default:
+  - The page's own cards carry more than the surface does: a job card's question and one-sentence gist, the per-kind opening sentences for vault, server, host, workspace and Gmail label cards, and the auto-fix wording. The surface has its own shorter words for these ("Start a job", "Server change"). One set of words has to be chosen and described once, in `src/a2ui.ts`.
+  - A waiting card in the Assistant, on Home and on the Jobs page does not go through the A2UI path at all.
+  - About twenty test files assert the classic cards' structure and exact words (among them `test/workspace-approvals.test.ts`, `test/email-label-create.test.ts`, `test/desktop-design-browser.test.ts`, `test/tasks.test.ts`). Those tests are the wording contract for confirmations, so they are to be moved with care, kind by kind, not rewritten in one pass.
 - Token-by-token streaming of replies.
 - Task clarification and blocker requests as answerable A2UI prompts.
 - Making restart, deploy, vault refresh or workspace writes automatic. They are in `ALWAYS_ASK` until Rai decides.

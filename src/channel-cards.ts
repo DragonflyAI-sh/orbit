@@ -32,7 +32,7 @@ export type ChannelDecision = { ok: boolean; text: string; outcome?: ChannelOutc
 export type ChannelStatus = { open: true } | { open: false; settled: boolean; outcome?: ChannelOutcome; text: string; card?: ChannelCard };
 export type ChannelDecide = ((cardId: string, verb: "confirm" | "cancel") => Promise<ChannelDecision>) & { status?: (cardId: string) => ChannelStatus };
 
-// Whether every part of the card fits unclipped (src/a2ui.ts clips long values for the page, which can scroll).
+// Whether every part of the card fits a channel message whole (src/a2ui.ts never cuts a card; a channel has less room than the page).
 function shownWhole(c: Card): boolean {
   const parts = [c.summary ?? "", c.brief ?? "", c.text ?? "", ...Object.values(c.display ?? {}).map((v) => (typeof v === "string" ? v : "")), ...(c.warnings ?? [])];
   return parts.every((p) => p.length <= CHANNEL_FIELD_MAX) && (c.summary ?? "").length <= 300 && Object.keys(c.display ?? {}).length <= 24 && (c.warnings ?? []).length <= 8;
