@@ -1388,6 +1388,14 @@ export function buildServer({
     if (body.status === "unknown" || body.sent === "unknown") return { ok: false, outcome: "unknown", text: error || "Outcome unknown. It was not retried.", ...after() };
     return { ok: false, outcome: "failed", text: /^(Not |Outcome )/.test(error) ? error : `Not done${error ? `: ${error}` : "."}`, ...after() };
   };
+  channelDecide.status = (cardId) => {
+    const card = /^[0-9a-f-]{36}$/.test(cardId) ? asvc.view(ASSISTANT_ID)?.cards.find((c) => c.id === cardId) : undefined;
+    if (!card || !card.a2ui) return { open: false, settled: false, text: "That card is not part of this conversation. Nothing was done." };
+    const now = channelCard(card, card.a2ui);
+    if (card.state !== "open") return { open: false, settled: true, ...alreadyAnswer(card), card: { ...now, buttons: [] } };
+    if (!now.buttons.length) return { open: false, settled: false, text: "This one is confirmed on the web page only. Nothing was done." };
+    return { open: true };
+  };
   channels?.onTurn?.(channelTurn, channelDecide);
 
   // What the Integrations page shows (docs/integrations.md): each integration's state, what it lets the bot do and what it never

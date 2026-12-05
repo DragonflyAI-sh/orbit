@@ -25,7 +25,12 @@ export type ChannelOutcome = "done" | "sent" | "cancelled" | "already" | "expire
 // `open`: after this press the card is still waiting on the server and can be answered here (the press changed nothing: a refusal or
 // a failure before the card was claimed). The channel then keeps the buttons and does not treat the card as answered.
 export type ChannelDecision = { ok: boolean; text: string; outcome?: ChannelOutcome; card?: ChannelCard; open?: boolean };
-export type ChannelDecide = (cardId: string, verb: "confirm" | "cancel") => Promise<ChannelDecision>;
+// What the server has on record for a card, read without deciding anything (no claim, no action), so a channel can answer a press on a
+// card that is not waiting any more within Discord's 3 seconds and without touching the card: `open` while it can be answered here;
+// otherwise `settled` (answered on any surface, or expired: `outcome` and `text` say the stored result, `card` is its terminal text) or
+// not answerable here at all (not this conversation's card, or a kind confirmed on the web page only).
+export type ChannelStatus = { open: true } | { open: false; settled: boolean; outcome?: ChannelOutcome; text: string; card?: ChannelCard };
+export type ChannelDecide = ((cardId: string, verb: "confirm" | "cancel") => Promise<ChannelDecision>) & { status?: (cardId: string) => ChannelStatus };
 
 // Whether every part of the card fits unclipped (src/a2ui.ts clips long values for the page, which can scroll).
 function shownWhole(c: Card): boolean {
