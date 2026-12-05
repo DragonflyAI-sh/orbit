@@ -83,17 +83,22 @@ test("browser (?cards=a2ui): an email card shows its whole body, the notice and 
   assert.equal(open.wide, false, "nothing wider than the card");
   if (process.env.ORBIT_SCREENSHOTS) await page.screenshot({ path: `${process.env.ORBIT_SCREENSHOTS}/a2ui-email-card-open.png` });
 
-  // Refused: the server's reason, as the page's own email card shows it, and the card can be pressed again.
+  // Refused: the server's reason, as the page's own email card shows it; the answer replaces the buttons and takes the focus.
   answer = { code: 409, body: { error: "The email account changed since this was proposed. Nothing was sent." } };
   await page.click("#log .a2ui-card button >> nth=0");
   await page.waitForFunction(() => /Nothing was sent/.test(document.querySelector("#log .a2ui-card .cardstate")?.textContent ?? ""));
   assert.equal(await page.textContent("#log .a2ui-card .cardstate.bad"), "The email account changed since this was proposed. Nothing was sent.");
   assert.deepEqual(confirms[0], { digest: DIGEST }, "the press carries the card's digest");
+  assert.equal(await page.locator("#log .a2ui-card button").count(), 0, "the answer replaces the buttons");
+  assert.equal(await page.evaluate(() => document.activeElement?.className), "cardstate bad", "focus lands on the answer");
 
   // Accepted: Gmail's acceptance in the page's words, then the settled card with its record line and no buttons.
   answer = { code: 200, body: { opId: "0123456789abcdef", recipients: 1 } };
-  await page.waitForFunction(() => !(document.querySelector("#log .a2ui-card button") as HTMLButtonElement | null)?.disabled);
+  // The card is still waiting on the server: a fresh load draws it again with its buttons.
+  await page.reload();
+  await page.waitForSelector("#log .a2ui-card button");
   await page.click("#log .a2ui-card button >> nth=0");
+  await page.waitForFunction(() => /Gmail accepted the email for delivery/.test(document.querySelector("#log .a2ui-card")?.textContent ?? ""));
   await page.waitForFunction(() => !document.querySelector("#log .a2ui-card button"));
   const settled = await page.evaluate(() => (document.querySelector("#log .a2ui-card") as HTMLElement).innerText);
   assert.match(settled, /Gmail accepted the email for delivery \(that is not proof of delivery\)\. You confirmed this\./);
@@ -105,13 +110,30 @@ test("browser (?cards=a2ui): an email card shows its whole body, the notice and 
   await page.close();
 });
 
-test("browser: without ?cards=a2ui the page's own cards are still the default", { skip }, async () => {
+test("browser: the description-drawn card is the default; ?cards=classic goes back to the page's own card in that browser, and ?cards=a2ui returns", { skip }, async () => {
   card = { ...card, state: "open", outcome: undefined };
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   const page = await ctx.newPage();
   await page.goto(`${base}/sessions/${T}`);
   await page.waitForSelector("#log .proposal");
+  assert.equal(await page.locator("#log .a2ui-card").count(), 1, "the default, with nothing stored");
+  const look = await page.evaluate(() => {
+    const [yes, no] = [...document.querySelectorAll("#log .a2ui-card .pactions button")] as HTMLElement[];
+    const cs = (e: Element) => getComputedStyle(e);
+    return { texts: [yes!.textContent, no!.textContent], yesBg: cs(yes!).backgroundColor, noBg: cs(no!).backgroundColor, cardBg: cs(document.querySelector("#log .a2ui-card")!).backgroundColor, noBorder: cs(no!).borderTopWidth };
+  });
+  assert.deepEqual(look.texts, ["Send email", "Don't send"]);
+  assert.notEqual(look.yesBg, look.noBg, "one main action: the other button is the quiet one");
+  assert.equal(look.noBg, look.cardBg);
+  assert.equal(look.noBorder, "1px");
+  await page.goto(`${base}/sessions/${T}?cards=classic`);
+  await page.waitForSelector("#log .proposal");
   assert.equal(await page.locator("#log .a2ui-card").count(), 0);
   assert.deepEqual(await page.$$eval("#log .proposal .pactions button", (bs: HTMLElement[]) => bs.map((b) => b.textContent)), ["Confirm and send", "Cancel"]);
+  await page.goto(`${base}/sessions/${T}`);
+  await page.waitForSelector("#log .proposal");
+  assert.equal(await page.locator("#log .a2ui-card").count(), 0, "the choice is kept in this browser");
+  await page.goto(`${base}/sessions/${T}?cards=a2ui`);
+  await page.waitForSelector("#log .a2ui-card");
   await ctx.close();
 });

@@ -4,6 +4,8 @@ import type { AddressInfo } from "node:net";
 import { sidebarNote, sidebarView } from "../../src/sidebar.ts";
 import { dayIn, planOverview, projectDetail, projectSummary } from "../../src/plan.ts";
 import type { SidebarPhoto } from "../../src/sidebar.ts";
+import { cardSurface } from "../../src/a2ui.ts";
+import type { Card } from "../../src/threads.ts";
 import { serveWebAsset } from "./web-assets.ts";
 
 // A scripted fake of the routes the web page reads, with synthetic conversations of any length, for the app-shell layout
@@ -76,7 +78,9 @@ export function shellServer(opts: ShellOpts = {}) {
     if (o.pending) out.push({ id: "pending", role: "assistant", at: at(999), text: "Working on it — streaming a partial answer so far…", status: "pending", calls: [] });
     return out;
   };
-  const card = { id: "k1", kind: "job_launch", routine: "orbit", brief: "Synthetic job brief: tidy the test fixtures.\nSecond line of the brief.", state: "open", digest: "d".repeat(64), duplicates: [] };
+  // The card as the real server sends it: with its A2UI description (src/a2ui.ts), which is what the page draws by default.
+  const stored: Card = { id: "k1", kind: "job_launch", routine: "orbit", brief: "Synthetic job brief: tidy the test fixtures.\nSecond line of the brief.", state: "open", createdAt: "2026-11-18T05:00:00.000Z", expiresAt: "2026-11-18T05:30:00.000Z", digest: "d".repeat(64), duplicates: [] };
+  const card = { ...stored, a2ui: cardSurface(stored) };
   const assistant = () => ({
     session: { schema: 1, id: "assistant", createdAt: at(0) }, title: "Assistant", persisted: true, problems: [], busy: Boolean(o.pending), rev: 1, archivedChunks: 0,
     chunks: [{ seq: 1, id: "c1", createdAt: at(0), state: "open", cards: o.card ? [card] : [], messages: messages() }],
@@ -100,6 +104,7 @@ export function shellServer(opts: ShellOpts = {}) {
     if (p === "/gallery.js") { res.writeHead(200, { "content-type": "text/javascript" }); return res.end(readFileSync(new URL("../../src/web/gallery.js", import.meta.url))); }
     if (serveWebAsset(p, res)) return;
     if (p === "/photos.js") { res.writeHead(200, { "content-type": "text/javascript" }); return res.end(readFileSync(new URL("../../src/web/photos.js", import.meta.url))); }
+    if (p === "/a2ui.js") { res.writeHead(200, { "content-type": "text/javascript" }); return res.end(readFileSync(new URL("../../src/web/a2ui.js", import.meta.url))); }
     if (p === "/files.js") { res.writeHead(200, { "content-type": "text/javascript" }); return res.end(readFileSync(new URL("../../src/web/files.js", import.meta.url))); }
     if (p === "/status") return json(200, { ports: [{ port: "model", state: "live" }, { port: "vault", state: "live" }, { port: "jobs", state: "degraded" }], deploy: { at: at(0), commit: "0123456789abcdef0123456789abcdef01234567" } });
     if (p === "/notifications") return json(200, { inbox: notes() });

@@ -915,6 +915,9 @@
   .a2ui-list .a2ui-column { gap: 0; margin-top: var(--space-1); }
   .a2ui-button { width: auto; margin: 0; }
   .a2ui-button .a2ui-text { white-space: normal; }
+  /* One main action per card: the confirm button is the primary; every other button is the quiet secondary (the card's Cancel). */
+  .a2ui-card .pnote { font-size: var(--text-sm); color: var(--muted); }
+  .a2ui-card .pask { font-weight: var(--weight-strong); }
   /* Job cards (build, research, fix, update): the question as the title, one plain sentence under it, and the technical
      record (full brief, routine, ids, expiry) in a "Details" disclosure that starts closed. */
   .proposal .psum { line-height: 1.45; overflow-wrap: anywhere; }
@@ -2018,14 +2021,15 @@
     log.setAttribute("aria-busy", pending ? "true" : "false");
   }
 
-  // Cards drawn from their A2UI description (src/web/a2ui.js, docs/confirmations.md "Cards"). A preview: on only when this browser
-  // was opened once with ?cards=a2ui (?cards=classic turns it off again). Without a2ui.js, or for a card with no description, the
-  // page's own card code below is used.
+  // Cards are drawn from their A2UI description (src/web/a2ui.js, docs/confirmations.md "Cards"): the same description a channel
+  // and an app draw, so a card reads the same everywhere. That is the default. Opening the page once with ?cards=classic goes back
+  // to the page's own card code in this browser (?cards=a2ui returns to the default); it is also what draws a card that has no
+  // description, or every card when a2ui.js did not load.
   try {
     const want = new URLSearchParams(location.search).get("cards");
     if (want === "a2ui" || want === "classic") localStorage.setItem("orbit.cards", want);
   } catch {}
-  const a2uiCards = () => { try { return Boolean(window.A2UI) && localStorage.getItem("orbit.cards") === "a2ui"; } catch { return false; } };
+  const a2uiCards = () => { if (!window.A2UI) return false; try { return localStorage.getItem("orbit.cards") !== "classic"; } catch { return true; } };
   function renderA2uiCard(card, after) {
     const problem = el("div", { className: "cardstate bad", role: "status" });
     const node = window.A2UI.render(card.a2ui, async (msg) => {
@@ -2041,6 +2045,12 @@
         problem.className = res.ok ? "cardstate" : "cardstate bad";
         problem.textContent = proposalResultText(card, verb, res.ok, body);
       } catch { problem.className = "cardstate bad"; problem.textContent = "ORBIT did not answer. Nothing is known to have changed."; }
+      // As on the page's own cards: the answer replaces the buttons, and a keyboard user who pressed one lands on the answer. A card
+      // that is still waiting on the server is drawn again, with its buttons, when its record changes.
+      // (The pressed button was disabled while the request ran, which drops its focus to the page body.)
+      const hadFocus = node.contains(document.activeElement) || document.activeElement === document.body;
+      node.querySelector(".pactions")?.remove();
+      if (hadFocus) { problem.tabIndex = -1; problem.focus({ preventScroll: true }); }
       if (after) after();
     });
     if (!node) return null;
@@ -5345,7 +5355,9 @@
         return { sig: JSON.stringify(card), build: () => {
           if (card.state !== "open") return renderCard(card, null);
           const holder = el("div", { className: "cardwrap" });
-          showProposal(holder, card, () => aload(true));
+          // A waiting card in the Assistant (and so on Home) is drawn from its description too, like a session's.
+          const drawn = card.a2ui && a2uiCards() ? renderA2uiCard(card, () => aload(true)) : null;
+          if (drawn) holder.append(drawn); else showProposal(holder, card, () => aload(true));
           return holder;
         } };
       };

@@ -43,11 +43,16 @@
     return out;
   }
 
+  // The parts of ORBIT's cards that the page's stylesheet already knows, by the component's id: the one-sentence summary, the
+  // note that nothing has happened yet, the status of a settled card, the question, and a warning. Only a class name: an id the
+  // renderer does not know gets none.
+  const PART_CLASS = { summary: "psum", note: "pnote", status: "pstatus", ask: "pask", similar: "dup" };
   function textNode(c) {
     const raw = typeof c.text === "string" ? c.text : "";
     const heading = /^(#{1,5}) (.*)$/s.exec(raw);
     if (heading) return mk("div", { className: "ptitle a2ui-heading", role: "heading", ariaLevel: String(Math.min(6, heading[1].length + 1)) }, ...inline(heading[2]));
-    return mk("div", { className: c.variant === "caption" ? "a2ui-text a2ui-caption" : "a2ui-text" }, ...inline(raw));
+    const part = Object.prototype.hasOwnProperty.call(PART_CLASS, c.id) ? ` ${PART_CLASS[c.id]}` : /^warning_\d+$/.test(c.id) ? " dup" : "";
+    return mk("div", { className: `${c.variant === "caption" ? "a2ui-text a2ui-caption" : "a2ui-text"}${part}` }, ...inline(raw));
   }
 
   function render(message, onAction) {
@@ -72,14 +77,17 @@
         case "List": {
           const rows = kidsOf(c, depth).filter(Boolean);
           // Details stay out of the way until asked for, as on the page's own cards.
-          return mk("details", { className: "pdetails a2ui-list" }, mk("summary", { textContent: rows.length === 1 ? "Details" : `Details (${rows.length})` }), ...rows);
+          const d = mk("details", { className: "pdetails a2ui-list" }, mk("summary", { textContent: rows.length === 1 ? "Details" : `Details (${rows.length})` }), ...rows);
+          // ORBIT's hint (not in the basic catalog): this list starts folded away even while the card waits.
+          if (c.collapsed === true) d.dataset.collapsed = "true";
+          return d;
         }
         case "Divider": return mk("hr", { className: "a2ui-divider" });
         case "Text": return textNode(c);
         case "Button": {
           const event = c.action && c.action.event;
           if (!event || typeof event.name !== "string") return null;
-          const b = mk("button", { type: "button", className: c.variant === "primary" ? "a2ui-button primary" : c.variant === "borderless" ? "a2ui-button secondary outline" : "a2ui-button secondary" }, build(c.child, depth + 1));
+          const b = mk("button", { type: "button", className: c.variant === "primary" ? "a2ui-button primary" : "a2ui-button secondary cancel" }, build(c.child, depth + 1));
           b.addEventListener("click", async () => {
             if (b.disabled) return;
             for (const x of buttons) x.disabled = true;
@@ -101,7 +109,7 @@
     const root = build("root", 0);
     if (!root) return null;
     // A card that still asks a question shows exactly what it is asking about; a settled one keeps its details folded away.
-    if (buttons.length) for (const d of root.querySelectorAll("details")) d.open = true;
+    if (buttons.length) for (const d of root.querySelectorAll("details")) d.open = d.dataset.collapsed !== "true";
     root.dataset.a2uiSurface = surface.surfaceId;
     return root;
   }
