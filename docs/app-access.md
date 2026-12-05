@@ -39,7 +39,9 @@ What an app needs before it shows anything. Read-only, for anyone who can reach 
 `GET /status`):
 
 ```json
-{ "api": 1, "id": "nova", "name": "Nova", "role": "standard", "auth": ["tailnet"], "owner": true }
+{ "api": 1, "id": "nova", "name": "Nova", "role": "standard", "auth": ["tailnet"], "owner": true,
+  "look": { "light": { "bg": "#e8f7f8", "fg": "#1f2a30", "muted": "#4e5f66", "line": "#cde7ea", "card": "#ffffff", "accent": "#087481", "accent2": "#0b3d91", "onAccent": "#ffffff" },
+            "dark": { "bg": "#04111f", "…": "…" } } }
 ```
 
 | Field | Meaning |
@@ -48,6 +50,7 @@ What an app needs before it shows anything. Read-only, for anyone who can reach 
 | `id`, `name`, `role` | The instance's persona id, display name and role (docs/instance-roles.md). |
 | `auth` | The names of the identity methods this instance offers, in order. |
 | `owner` | Whether this request is from the owner: the same check every owner route makes. |
+| `look` | The instance's palette for light and dark, so an app can dress itself as this agent (below). |
 
 It never sends the owner's login, the caller's login, or anything from the state directory. `owner: false` is also the answer
 when the caller cannot be identified, so the app tells a person to turn Tailscale on rather than guessing why.
@@ -80,4 +83,14 @@ A client app draws from what the routes already return, the same data the web pa
   Assistant's (`GET /assistant`). A button press is the surface's `proposal_confirm` or `proposal_cancel` event; the app sends it to
   `POST /chat/proposals/:id/confirm` or `/cancel` with the event's `digest`, and the instance checks the owner, the digest and single
   use itself. The page's renderer is src/web/a2ui.js.
+
+## The look
+
+An agent's look on its web page is its avatar and a palette of CSS custom properties: the base palette in src/web/index.html, with
+the persona's `theme.css` on top. An app does not load an instance's CSS. Instead `GET /app/hello` carries `look`: eight colours for
+light and eight for dark (`bg`, `fg`, `muted`, `line`, `card`, `accent`, `accent2`, `onAccent`), read once at startup from those two
+sources by `personaLook` (src/persona.ts). Only six-digit hex colours are taken; anything else in a theme file is ignored and the
+base value stands, so no CSS expression or markup can reach a client through it. The avatar is `GET /avatar.png`, as on the page.
+
+An app that knows nothing about `look` ignores it; `api` is unchanged.
 

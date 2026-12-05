@@ -13,7 +13,8 @@ import { vaultMemory } from "../src/memory.ts";
 import { mockModel } from "../src/model.ts";
 import { nodes as devicePresence } from "../src/nodes.ts";
 import { notifier } from "../src/notify.ts";
-import { PERSONA } from "../src/persona.ts";
+import { readFileSync } from "node:fs";
+import { BASE_LOOK, PERSONA, personaLook } from "../src/persona.ts";
 import type { InstanceRole } from "../src/policy.ts";
 import { MOCK_PORT_NAMES, mockPort } from "../src/ports.ts";
 import { memoryReport, runner } from "../src/runs.ts";
@@ -156,7 +157,7 @@ test("GET /app/hello tells the owner which agent this is and that it recognises 
   const { res, text } = await hello(admin);
   assert.equal(res.status, 200);
   assert.equal(res.headers.get("cache-control"), "no-store");
-  assert.deepEqual(JSON.parse(text), { api: APP_API_VERSION, id: PERSONA.id, name: PERSONA.name, role: "admin", auth: ["tailnet"], owner: true });
+  assert.deepEqual(JSON.parse(text), { api: APP_API_VERSION, id: PERSONA.id, name: PERSONA.name, role: "admin", auth: ["tailnet"], owner: true, look: personaLook(readFileSync(new URL("../src/web/index.html", import.meta.url), "utf8")) });
   const std = await hello(standard);
   assert.equal(JSON.parse(std.text).role, "standard");
 });
@@ -170,7 +171,7 @@ test("GET /app/hello answers owner:false for anyone else, an unknown caller and 
     assert.equal(res.status, 200);
     const body = JSON.parse(text);
     assert.equal(body.owner, false);
-    assert.deepEqual(Object.keys(body).sort(), ["api", "auth", "id", "name", "owner", "role"]);
+    assert.deepEqual(Object.keys(body).sort(), ["api", "auth", "id", "look", "name", "owner", "role"]);
     assert.ok(!text.includes(OWNER) && !text.includes(OTHER), "no login is ever sent");
   }
   admin.setBroken(false);
@@ -220,4 +221,43 @@ test("the cross-site guard still refuses a state-changing request from another o
     const res = await fetch(`${admin.base}/threads`, { method: "POST", headers: { "content-type": "application/json", origin }, body: "{}" });
     assert.equal(res.status, 403, origin);
   }
+});
+
+// ---- the look ---------------------------------------------------------------------------------------------------------------------
+
+const HEX = /^#[0-9a-f]{6}$/;
+const pageCss = readFileSync(new URL("../src/web/index.html", import.meta.url), "utf8");
+
+test("the look read from the page with no persona theme is the base palette, and BASE_LOOK matches the page", () => {
+  assert.deepEqual(personaLook(pageCss, { themeCss: "" }), BASE_LOOK);
+  for (const scheme of [BASE_LOOK.light, BASE_LOOK.dark]) for (const v of Object.values(scheme)) assert.match(v, HEX);
+});
+
+test("a persona's theme.css overrides the colours it states, per scheme, and leaves the rest", () => {
+  const themeCss = `
+    :root { --bg: #E8F7F8; --fg: #1f2a30; --accent: #087481; --header-shadow: rgba(11, 61, 145, .18); }
+    @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg: #000000; } }
+    :root[data-theme="dark"] { --bg: #04111f; --accent: #66cccc; --on-accent: #04212a; }`;
+  const look = personaLook(pageCss, { themeCss });
+  assert.equal(look.light.bg, "#e8f7f8");
+  assert.equal(look.light.accent, "#087481");
+  assert.equal(look.light.card, BASE_LOOK.light.card, "a colour the theme does not state keeps the base value");
+  assert.equal(look.dark.bg, "#04111f", "dark comes from the explicit dark rule, not the media-query copy");
+  assert.equal(look.dark.onAccent, "#04212a");
+  assert.equal(look.dark.muted, BASE_LOOK.dark.muted);
+});
+
+test("only six-digit hex colours are taken from a theme: expressions, names and broken rules are ignored", () => {
+  const hostile = `
+    :root { --bg: url(https://evil.example.test/x); --fg: red; --accent: #fff; --line: #12345g; --card: #ffffff00; --muted: expression(alert(1)); --on-accent: #abcdef }
+    :root[data-theme="dark"] { --bg: #111111; } </style><script>alert(1)</script> { --fg: #222222; }
+    :root[data-theme="dark"] { --accent: var(--bg); --accent-2: #333333 !important; }`;
+  const look = personaLook(pageCss, { themeCss: hostile });
+  assert.deepEqual({ ...look.light, onAccent: BASE_LOOK.light.onAccent }, BASE_LOOK.light, "nothing but the one valid colour changed");
+  assert.equal(look.light.onAccent, "#abcdef");
+  assert.equal(look.dark.bg, "#111111");
+  assert.equal(look.dark.accent, BASE_LOOK.dark.accent);
+  assert.equal(look.dark.accent2, BASE_LOOK.dark.accent2);
+  for (const scheme of [look.light, look.dark]) for (const v of Object.values(scheme)) assert.match(v, HEX);
+  assert.ok(!JSON.stringify(look).includes("script") && !JSON.stringify(look).includes("url("));
 });

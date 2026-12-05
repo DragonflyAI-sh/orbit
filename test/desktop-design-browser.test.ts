@@ -194,7 +194,8 @@ test("browser: a job card's Details disclosure is closed by default and opens an
     const { page, ctx } = await open(w, h, "/#assistant");
     await page.waitForSelector("#alog .proposal .pdetails");
     const state = () => page.evaluate(() => {
-      const d = document.querySelector("#alog .proposal .pdetails") as HTMLDetailsElement, pre = d.querySelector("pre") as HTMLElement | null;
+      // The full brief: a <pre> on the page's own card, the detail's value on a card drawn from its description (the default).
+      const d = document.querySelector("#alog .proposal .pdetails") as HTMLDetailsElement, pre = d.querySelector("pre, .a2ui-column .a2ui-text:not(.a2ui-caption)") as HTMLElement | null;
       const b = [...document.querySelectorAll("#alog .proposal .pactions button")].map((x) => x.getBoundingClientRect());
       return { open: d.open, preShown: Boolean(pre && pre.checkVisibility() && pre.getBoundingClientRect().height > 0), focus: document.activeElement?.tagName, buttonsIn: b.length === 2 && b.every((r) => r.left >= 0 && r.right <= document.documentElement.clientWidth) };
     });

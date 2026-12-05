@@ -65,7 +65,9 @@ export function jobWordsOf(c: Card): JobWords | undefined {
   return { question: "Start this build?", label: `Build${where}`, yes: "Start build", warnings, what: gist ? `Run a build${where}: ${gist}` : `Run a build${where}.` };
 }
 
-// Plain words for each kind: what it is, the question, the two buttons, and how it reads once it has happened.
+// Plain words for each kind: what it is, the question, the two buttons, how it reads once it has happened, and (`note`) the
+// sentence a waiting card carries so that nobody reads a proposal as something already done. The notes are the closing words of
+// the page's own cards ("Proposed server action: … Nothing has been done yet."), whose opening is this card's title and summary.
 function wordsOf(c: Card): Words {
   const n = (c.display && typeof c.display === "object" ? Object.keys(c.display).length : 0) || 0;
   switch (c.kind) {
@@ -76,22 +78,28 @@ function wordsOf(c: Card): Words {
       return { title: c.state === "open" ? j.question : j.label, ask: "", yes: j.yes, no: "Cancel", done: c.kind === "job_steer" ? "Update sent to the job" : c.lane === "research" ? "Research started" : "Job started" };
     }
     case "vault_edit":
-      return { title: "Change a protected note", ask: "Make this change to your vault?", yes: "Save change", no: "Leave it", done: "Saved to your vault" };
+      return { title: "Change a protected note", ask: "Make this change to your vault?", yes: "Save change", no: "Leave it", done: "Saved to your vault", note: "Nothing has been written yet." };
     case "email_send":
       // What pressing the button does, in the words the page's own card has always used (docs/email-sending.md): who it is sent
       // from, that every listed recipient gets it, and that nothing has been sent yet. "Done" is Gmail's acceptance, never delivery.
       return { title: c.action === "reply" ? "Send a reply" : "Send an email", ask: "Send this exactly as shown?", yes: "Send email", no: "Don't send", done: "Gmail accepted the email for delivery (that is not proof of delivery)",
         note: `It will be SENT${typeof c.display?.From === "string" && c.display.From ? ` from ${c.display.From}` : ""} to everyone listed below when you confirm. Check every line. Nothing has been sent yet.` };
     case "email_labels":
-      return { title: c.action === "remove" ? "Remove Gmail labels" : "Add Gmail labels", ask: "Change these labels?", yes: "Change labels", no: "Leave them", done: "Labels changed" };
+      // "Done" is the confirmation, not a count: some messages may not have changed, and the record lines say which (Gmail's read-back).
+      return { title: c.action === "remove" ? "Remove Gmail labels" : "Add Gmail labels", ask: "Change these labels?", yes: "Change labels", no: "Leave them", done: "Label change carried out; Gmail's read-back says what changed",
+        note: `Nothing has been changed${c.display?.namespace ? " and no label has been created" : ""} yet.` };
     case "email_mark_read":
-      return { title: "Mark email as read", ask: "Mark these as read?", yes: "Mark as read", no: "Leave unread", done: "Marked as read" };
+      return { title: "Mark email as read", ask: "Mark these as read?", yes: "Mark as read", no: "Leave unread", done: "Marked as read", note: "Nothing has been marked yet. Sender names and subjects below are other people's text." };
     case "ops_admin":
-      return { title: "Server change", ask: "Go ahead with this on the server?", yes: "Go ahead", no: "Cancel", done: "Sent to the server" };
+      return { title: "Server change", ask: "Go ahead with this on the server?", yes: "Go ahead", no: "Cancel", done: "Sent to the server (not verified by this card)", note: "Nothing has been done yet." };
     case "ops_sys":
-      return { title: "Host change", ask: "This affects the whole host. Go ahead?", yes: "Go ahead", no: "Cancel", done: "Sent to the host" };
-    case "workspace_op":
-      return { title: c.action === "exec" ? "Run a command" : c.action?.startsWith("ws_") ? "Workspace setup" : "Change a file", ask: "Go ahead?", yes: "Go ahead", no: "Cancel", done: "Done" };
+      return { title: "Host change", ask: "This affects the whole host. Go ahead?", yes: "Go ahead", no: "Cancel", done: "Sent to the host (not verified by this card)", note: "Nothing has been done yet." };
+    case "workspace_op": {
+      // A command is only accepted to run: its result is the run's own status, never this card's "done".
+      const exec = c.action === "exec";
+      return { title: exec ? "Run a command" : c.action?.startsWith("ws_") ? "Workspace setup" : "Change a file", ask: "Go ahead?", yes: "Go ahead", no: "Cancel",
+        done: exec ? "Command accepted to run (its result is not verified by this card)" : "Done", note: "Nothing has been done yet." };
+    }
     default:
       return { title: "Action", ask: n ? "Go ahead?" : "Go ahead?", yes: "Go ahead", no: "Cancel", done: "Done" };
   }
@@ -164,7 +172,10 @@ export function cardSurface(c: Card, live?: Live): A2uiMessage {
       out.push({ id: `detail_${i}_label`, component: "Text", text: plain(label(k)), variant: "caption" }, { id: `detail_${i}_value`, component: "Text", text: plain(String(v)) }, { id: `detail_${i}`, component: "Column", children: [`detail_${i}_label`, `detail_${i}_value`] });
       ids.push(`detail_${i}`);
     }
-    out.push({ id: "details", component: "List", children: ids, direction: "vertical" });
+    // A job card's question and sentence already say what will happen, so its details (the whole brief or message) start folded
+    // away, as on the page's own job cards. `collapsed` is a hint outside the basic catalog: a renderer that does not know it shows
+    // the list. Every other waiting card asks the owner to read its details, so they are shown.
+    out.push({ id: "details", component: "List", children: ids, direction: "vertical", ...(jobWordsOf(c) ? { collapsed: true } : {}) });
     kids.push("details");
   }
   if (c.state === "open") {
