@@ -76,6 +76,9 @@ Each card is described as one A2UI v1.0 `createSurface` message over the basic c
 - An email card also says what a confirmation does, in the words the page's own card uses: "It will be SENT from <address> to everyone listed below when you confirm. Check every line. Nothing has been sent yet."
 - Settled card: no buttons, and a status line ("Job started. Done for you, no click needed: you asked for this job in this conversation. Now: running.").
 
+- Every other waiting card that changes something says that nothing has happened yet, in the closing words of the page's own cards: "Nothing has been written yet." (vault), "Nothing has been changed yet." or "…and no label has been created yet." (Gmail labels), "Nothing has been marked yet. Sender names and subjects below are other people's text." (mark as read), "Nothing has been done yet." (server, host, workspace).
+- Done words claim only what a confirmation establishes: a workspace command is "accepted to run (its result is not verified by this card)", a server or host change is "sent (not verified by this card)", a label change "carried out; Gmail's read-back says what changed".
+
 **A card is never cut** (December 2026). Every warning, every detail row and every value is on the surface whole, and so is the card's own summary sentence; only a job's brief and a steer's note are shortened in the one-line summary, because they are whole in the details. The owner confirms what the card shows, so the card never shows less than what will run. Before this, a detail value was cut at 2,000 characters, the rows at 24 and the warnings at 8: an email of up to 50,000 characters would have been confirmed from its first 2,000. A channel with less room than the page offers no buttons for a card it cannot show whole (`src/channel-cards.ts`, unchanged).
 
 **A settled card says only what is recorded.** A card is claimed before its action runs and its result is written afterwards, so:
@@ -118,11 +121,18 @@ Limits of this version: the reply is sent when the turn has finished, not token 
 
 ## The page
 
-`src/web/a2ui.js` draws a card from `card.a2ui` (Card, Column, Row, List, Text, Divider, Button; literal values only; text written with `textContent`). It is a preview: open the page once with `?cards=a2ui` to turn it on in that browser, `?cards=classic` to turn it off. Off, or without the script, the page's own card code is used. A waiting card shows its details opened; a settled one folds them away.
+`src/web/a2ui.js` draws a card from `card.a2ui` (Card, Column, Row, List, Text, Divider, Button; literal values only; text written with `textContent`).
 
-Where the preview applies: cards in Sessions (waiting and settled) and settled cards in the Assistant. A waiting card in the Assistant, on Home and on the Jobs page is always the page's own card.
+**This is the default** (December 2026): a card on the page is drawn from the same description a channel and an app draw, so it reads the same everywhere. Opening the page once with `?cards=classic` goes back to the page's own card code in that browser (`?cards=a2ui` returns to the default; kept in `localStorage["orbit.cards"]`). The page's own code also draws a card that has no description, and every card if `a2ui.js` did not load.
 
-After a press, an A2UI card says the same words as the page's own card (`proposalResultText` in `src/web/index.html`, shared by both: what was accepted, what is not verified yet, or why it was refused), and a settled one also carries the page's record lines (`cardStateNodes`: ids, what Gmail read back, the live record). Checked in a browser by `test/a2ui-cards-browser.test.ts`; screenshots in `docs/ui-refresh/a2ui-cards/`.
+- **Where:** cards in Sessions, in the Assistant and on Home, waiting and settled. The "Waiting for your click" list on the Jobs page is still the page's own card: that list carries no description.
+- **A waiting card shows what it asks about.** Its details are shown. A job card is the exception: its question and sentence already say what will happen, so its details (the whole brief or message) start folded away, as on the page's own job cards. The description marks that list `collapsed: true`, a hint outside the basic catalog that another renderer ignores.
+- **One main action.** The confirm button is the primary; the other is the quiet secondary.
+- **After a press** the answer replaces the buttons and takes the focus, in the same words as the page's own card (`proposalResultText` in `src/web/index.html`, shared by both: what was accepted, what is not verified yet, or why it was refused). A card still waiting on the server is drawn again, with its buttons, when its record changes.
+- **A settled card** folds its details away and also carries the page's record lines (`cardStateNodes`: ids, what Gmail read back, the live record).
+- **Style hooks.** The renderer gives the parts the stylesheet already knows their class by component id: `summary` → `psum`, `note` → `pnote`, `status` → `pstatus`, `ask` → `pask`, warnings → `dup`.
+
+Checked in a browser by `test/a2ui-cards-browser.test.ts` (an email card end to end, the default and the way back) and by the page's existing card tests, whose shared fixture (`test/helpers/shell-fixture.ts`) now serves cards with their description as the real server does. Screenshots: `docs/ui-refresh/a2ui-cards/`.
 
 ## Discord
 
@@ -131,10 +141,9 @@ A waiting card is posted in the instance's Discord channel with its two buttons,
 ## Not built yet
 
 - The page still polls; it does not use `POST /agui` itself. Another AG-UI client can.
-- The A2UI cards are a preview, not the default. They are now safe to confirm from (whole content, truthful status, the page's own result words), which was the blocker. What is left before they can be the default:
-  - Job cards are done: one set of words, the page's (above). Still different: the per-kind opening sentences of the page's vault, server, host, workspace and Gmail label cards ("Proposed server action: … Nothing has been done yet."), where the surface has its own shorter words ("Server change"), and a job card's extra detail rows on the page (Kind, Routine, Expires, Reference).
-  - A waiting card in the Assistant, on Home and on the Jobs page does not go through the A2UI path at all.
-  - About twenty test files assert the classic cards' structure and exact words (among them `test/workspace-approvals.test.ts`, `test/email-label-create.test.ts`, `test/desktop-design-browser.test.ts`, `test/tasks.test.ts`). Those tests are the wording contract for confirmations, so they are to be moved with care, kind by kind, not rewritten in one pass.
+- The Jobs page's "Waiting for your click" list is drawn by the page's own card code (it has no description to draw from).
+- The page's own cards say a little more than the description in two places: the per-kind opening line ("Proposed server action: <summary>") is the description's title and summary, not the same sentence; and a job card's extra detail rows (Kind, Routine, Expires, Reference) are not in the description, which shows the expiry and the digest's start under the buttons.
+- Several browser fixtures of their own (`test/home-page.test.ts`, `test/assistant-page.test.ts`, `test/chat-browser.test.ts`) serve cards without a description, so they exercise the page's own card code, which stays as the fallback.
 - Token-by-token streaming of replies.
 - Task clarification and blocker requests as answerable A2UI prompts.
 - Making restart, deploy, vault refresh or workspace writes automatic. They are in `ALWAYS_ASK` until Rai decides.

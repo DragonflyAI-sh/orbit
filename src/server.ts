@@ -81,7 +81,7 @@ import { photoSearchTool, photoSemantic as semanticSearch } from "./photo-semant
 import type { SemanticSources } from "./photo-semantic.ts";
 import type { Embedder } from "./embeddings.ts";
 import { nowNote, ZONE } from "./time.ts";
-import { labelNamespaceOf, PERSONA, personaPage, personaText } from "./persona.ts";
+import { labelNamespaceOf, PERSONA, personaLook, personaPage, personaText } from "./persona.ts";
 import type { ChannelTurn } from "./discord.ts";
 import { calendarTools } from "./calendar-tools.ts";
 import { checkCalendarUrl, maskCalendarUrl } from "./calendar.ts";
@@ -122,6 +122,8 @@ const MAX_NOTE_CHARS = 2000;
 const ZONE_META = /<meta name="orbit-time-zone" content="[^"]*">/;
 export const pageHtml = (html: string, zone: string): string => html.replace(ZONE_META, `<meta name="orbit-time-zone" content="${zone.replace(/[^A-Za-z0-9_+\-/]/g, "")}">`);
 const page = personaPage(pageHtml(readFileSync(new URL("./web/index.html", import.meta.url), "utf8"), ZONE));
+// The palette a client app adopts for this instance (GET /app/hello "look"): read once from the page's own styles and the persona's.
+const look = personaLook(readFileSync(new URL("./web/index.html", import.meta.url), "utf8"));
 const avatar = PERSONA.avatar ?? readFileSync(new URL("./web/avatar.png", import.meta.url));
 // Help pictures on the Integrations page (cropped Google Calendar settings, no personal details).
 const helpImages = new Map(["gcal-1-integrate.png", "gcal-2-secret.png"].map((f) => [f, readFileSync(new URL(`./web/${f}`, import.meta.url))]));
@@ -1522,7 +1524,7 @@ export function buildServer({
     if (url.pathname === "/app/hello") {
       if (req.method !== "GET") return send(res, 405, { error: "Use GET for this route." });
       res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" });
-      return res.end(`${JSON.stringify({ api: APP_API_VERSION, id: PERSONA.id, name: PERSONA.name, role, auth: identityMethods(identify), owner: await isOwnerOf(req) })}\n`);
+      return res.end(`${JSON.stringify({ api: APP_API_VERSION, id: PERSONA.id, name: PERSONA.name, role, auth: identityMethods(identify), owner: await isOwnerOf(req), look })}\n`);
     }
 
     if (req.method === "POST" && url.pathname === "/chat") {

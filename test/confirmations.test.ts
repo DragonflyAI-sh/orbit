@@ -125,6 +125,26 @@ test("an open email card says what a confirmation does and that nothing is sent 
   assert.ok(!settled.has("note") && !settled.has("digest"));
 });
 
+test("every waiting card that changes something says nothing has happened yet, in the page's own closing words", () => {
+  const note = (extra: Partial<Card>) => new Map(cardSurface(card(extra)).createSurface.components.map((c) => [c.id, c])).get("note")?.text;
+  assert.equal(note({ kind: "vault_edit" }), "Nothing has been written yet.");
+  assert.equal(note({ kind: "email_labels", action: "add" }), "Nothing has been changed yet.");
+  assert.equal(note({ kind: "email_labels", action: "add", display: { namespace: "ORBIT/" } }), "Nothing has been changed and no label has been created yet.");
+  assert.equal(note({ kind: "email_mark_read" }), "Nothing has been marked yet. Sender names and subjects below are other people's text.");
+  for (const kind of ["ops_admin", "ops_sys", "workspace_op"] as const) assert.equal(note({ kind, action: "x" }), "Nothing has been done yet.", kind);
+  assert.equal(note({ kind: "workspace_op", action: "exec" }), "Nothing has been done yet.");
+  // A settled card never carries it.
+  for (const kind of ["vault_edit", "ops_admin", "workspace_op", "email_labels"] as const) assert.equal(note({ kind, state: "cancelled" }), undefined, kind);
+});
+
+test("done words claim only what a confirmation establishes: a command is accepted, a server change is sent, a label change has a read-back", () => {
+  const status = (extra: Partial<Card>) => String(cardSurface(card({ state: "confirmed", outcome: { opId: "op-1", httpStatus: 200 }, ...extra })).createSurface.components.find((c) => c.id === "status")!.text);
+  assert.equal(status({ kind: "workspace_op", action: "exec" }), "Command accepted to run (its result is not verified by this card). You confirmed this.");
+  assert.equal(status({ kind: "ops_admin", action: "restart" }), "Sent to the server (not verified by this card). You confirmed this.");
+  assert.equal(status({ kind: "ops_sys", action: "reboot" }), "Sent to the host (not verified by this card). You confirmed this.");
+  assert.equal(status({ kind: "email_labels", action: "add" }), "Label change carried out; Gmail's read-back says what changed. You confirmed this.");
+});
+
 test("a confirmed card is said to be done only when a result is recorded and it did not fail", () => {
   const status = (extra: Partial<Card>, live?: { found: boolean; state?: string }) => String(cardSurface(card({ state: "confirmed", ...extra }), live).createSurface.components.find((c) => c.id === "status")!.text);
   // Recorded and fine: Gmail's acceptance, never "sent" as if delivered.

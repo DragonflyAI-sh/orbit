@@ -527,13 +527,17 @@ test("web card: shows the exact labels to create and messages as text (no markup
   try {
     await page.addInitScript(`localStorage.setItem("orbit.thread", ${JSON.stringify(t.id)})`);
     await page.goto(`${base}sessions`);
-    await page.waitForSelector("#log .proposal pre");
-    const head = await page.textContent("#log .proposal .ptitle");
-    assert.match(head, /Create label "ORBIT\/Needs reply" \(and its parent "ORBIT"\).*Nothing has been changed and no label has been created yet\./);
-    const pre = await page.textContent("#log .proposal pre");
-    assert.match(pre, /create parent: "ORBIT" \(new; created first/);
-    assert.match(pre, /create 1: "ORBIT\/Needs reply" \(new label\)/);
-    assert.match(pre, /message 1: 810001\.201 · .*<img src=x onerror="window\.__pwned=1">Pay now/, "the subject is shown as text");
+    // The card is drawn from its description (the default; docs/confirmations.md): a title, the summary, the note that nothing has
+    // happened yet, and every detail row shown while it waits.
+    await page.waitForSelector("#log .proposal .pactions button");
+    assert.equal(await page.textContent("#log .proposal .ptitle"), "Add Gmail labels");
+    assert.match((await page.textContent("#log .proposal .psum"))!, /Create label "ORBIT\/Needs reply" \(and its parent "ORBIT"\)/);
+    assert.equal(await page.textContent("#log .proposal .pnote"), "Nothing has been changed and no label has been created yet.");
+    assert.equal(await page.evaluate(() => (document.querySelector("#log .proposal details") as HTMLDetailsElement).open), true, "what it asks about is shown, not folded away");
+    const pre = (await page.evaluate(() => (document.querySelector("#log .proposal details") as HTMLElement).innerText)).replace(/\n+/g, " ");
+    assert.match(pre, /Create parent "ORBIT" \(new; created first/);
+    assert.match(pre, /Create 1 "ORBIT\/Needs reply" \(new label\)/);
+    assert.match(pre, /Message 1 810001\.201 · .*<img src=x onerror="window\.__pwned=1">Pay now/, "the subject is shown as text");
     assert.equal(await page.evaluate(() => document.querySelectorAll("#log .proposal img").length), 0, "no markup from Gmail or the model");
     assert.deepEqual(fake.creates, []);
     await page.click("#log .proposal button:not(.cancel)");

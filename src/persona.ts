@@ -230,3 +230,40 @@ export function personaModelSchema<T>(schema: T, p: Persona = PERSONA): T {
     Array.isArray(v) ? v.map(walk) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, k === "description" && typeof x === "string" ? personaModelText(x, p) : walk(x)])) : v;
   return walk(schema) as T;
 }
+
+// ---- The look a client app can adopt (docs/app-access.md, "The look"): the page's own palette, as data.
+// The page is styled by CSS custom properties: the base palette in src/web/index.html, then the persona's theme.css on top. An app
+// cannot (and should not) load an instance's CSS, so the eight colours that carry the look are read out of those two sources once at
+// startup and served as plain #rrggbb values, for light and for dark. Anything that is not exactly a six-digit hex colour is ignored,
+// so nothing from a theme file reaches a client as markup or as a CSS expression.
+export type LookColors = { bg: string; fg: string; muted: string; line: string; card: string; accent: string; accent2: string; onAccent: string };
+export type Look = { light: LookColors; dark: LookColors };
+const LOOK_PROPS: Readonly<Record<keyof LookColors, string>> = { bg: "--bg", fg: "--fg", muted: "--muted", line: "--line", card: "--card", accent: "--accent", accent2: "--accent-2", onAccent: "--on-accent" };
+// The base palette (src/web/index.html), used for any colour neither source states. test/app-access.test.ts pins it to the page.
+export const BASE_LOOK: Look = Object.freeze({
+  light: Object.freeze({ bg: "#f4f2fb", fg: "#1c1838", muted: "#5d5880", line: "#dcd6f0", card: "#fdfcff", accent: "#6d4fd8", accent2: "#1a6f9e", onAccent: "#ffffff" }),
+  dark: Object.freeze({ bg: "#080a1a", fg: "#e4e1fa", muted: "#9c97c4", line: "#262b4e", card: "#11142b", accent: "#8b6cf0", accent2: "#6fc3ff", onAccent: "#0b0d1f" }),
+});
+
+// The declarations of every rule whose selector is exactly `selector`, in order.
+function ruleBodies(css: string, selector: string): string[] {
+  const esc = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(?:^|[}\\s])${esc}\\s*\\{([^{}]*)\\}`, "g");
+  const out: string[] = [];
+  for (let m = re.exec(css); m; m = re.exec(css)) out.push(m[1]!);
+  return out;
+}
+function overlay(colors: LookColors, body: string): void {
+  for (const key of Object.keys(LOOK_PROPS) as (keyof LookColors)[]) {
+    const m = new RegExp(`(?:^|[;\\s])${LOOK_PROPS[key]}\\s*:\\s*(#[0-9a-fA-F]{6})\\s*(?:;|$)`).exec(body);
+    if (m) colors[key] = m[1]!.toLowerCase();
+  }
+}
+export function personaLook(baseCss: string, p: Pick<Persona, "themeCss"> = PERSONA): Look {
+  const look: Look = { light: { ...BASE_LOOK.light }, dark: { ...BASE_LOOK.dark } };
+  for (const css of [baseCss, p.themeCss ?? ""]) {
+    for (const body of ruleBodies(css, ":root")) overlay(look.light, body);
+    for (const body of ruleBodies(css, ':root[data-theme="dark"]')) overlay(look.dark, body);
+  }
+  return look;
+}
