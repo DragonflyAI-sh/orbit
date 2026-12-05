@@ -36,8 +36,15 @@ for (const width of [390, 1280]) {
     await page.waitForSelector(".jrow");
     assert.deepEqual(await noPageScroll(page), { doc: true, jobs: true }, "nothing wider than the screen");
     const first = await page.$eval(".jrow", (r: HTMLElement) => r.innerText);
-    assert.match(first, /state: /);
-    assert.match(first, /health: /);
+    // The chips are words (docs/jobs-page.md, "Chips"); the API's own values stay in their tooltips.
+    const chips = await page.$eval(".jrow", (r: HTMLElement) => [".badge.state", ".badge.health"].map((q) => { const b = r.querySelector(q) as HTMLElement; return [b.textContent, b.title]; }));
+    assert.match(chips[0]![0]!, /^(Not started|Running|Done|Blocked|Failed)$/);
+    assert.match(chips[0]![1]!, /^state: (registered|running|done|blocked|failed)$/);
+    assert.match(chips[1]![0]!, /^(Checked in|Awaiting first check-in|First check-in overdue|Quiet|Finished|Launch failed)$/);
+    assert.match(chips[1]![1]!, /^health: [a-z-]+$/);
+    assert.doesNotMatch(first, /state: |health: /, "no prefixes in the row's text");
+    assert.deepEqual(await page.$$eval("#jobf-state option", (os: HTMLOptionElement[]) => os.map((o) => [o.value, o.textContent])),
+      [["", "State: any"], ["registered", "State: Not started"], ["running", "State: Running"], ["done", "State: Done"], ["blocked", "State: Blocked"], ["failed", "State: Failed"]], "the filter reads the same words and still sends the API's values");
     assert.match(await page.$eval("#jobs .jstatus", (n: HTMLElement) => n.textContent), /Showing 1–50 of 6\d, newest first/);
     await page.click("text=Older →");
     await page.waitForFunction(() => /Showing 51–/.test(document.querySelector("#jobs .jstatus")!.textContent!));
@@ -49,7 +56,7 @@ for (const width of [390, 1280]) {
     assert.equal(await page.evaluate(() => document.activeElement?.id), "jobsearch", "typing keeps focus while the list updates");
     await page.fill("#jobsearch", "");
     await page.selectOption("#jobf-state", "done");
-    await page.waitForFunction(() => [...document.querySelectorAll(".jrow .badge.state")].every((b) => b.textContent === "state: done") && document.querySelectorAll(".jrow").length > 0);
+    await page.waitForFunction(() => [...document.querySelectorAll(".jrow .badge.state")].every((b) => b.textContent === "Done") && document.querySelectorAll(".jrow").length > 0);
     assert.deepEqual(problems, []);
     await page.close();
   });

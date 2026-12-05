@@ -40,6 +40,16 @@ Secret-shaped values (credential assignments, private keys, bearer tokens, provi
 - Research brief fetches before `briefServed` show as unknown once the runner has reported.
 - The Routine's live prompt was never recorded; only the repository's reference copy is linked.
 
+## Chips
+
+Each job's state and health chips read as words, without the "state:" and "health:" prefixes (`<job-chip-words>` in
+`src/web/index.html`): Not started (the API's `registered`), Running, Done, Blocked, Failed; and Checked in, Awaiting first
+check-in, First check-in overdue, Quiet, Finished, Launch failed. The health words keep their meaning (docs/job-progress.md):
+before the runner's first check-in nothing is shown as healthy, and an overdue check-in is not shown as a failure. The API's
+own value is each chip's tooltip ("state: registered") and class, an unknown value is shown as it is, and the State and
+Health filters list the same words while still sending the API's values. A pending steer count reads "1 steer not yet
+received" or "2 steers not yet received". Before and after: `docs/ui-refresh/job-chips/`.
+
 ## Page behaviour
 
 The list toolbar (search, filters, attention) and every detail section are built once and patched only when their data changes, so a refresh (every 15 seconds while the Jobs page is visible; the page is also drawn once when it opens, even in a hidden background tab, so a Jobs link opened in a new tab is not blank when shown) keeps the search text and focus, folded sections, expanded text, loaded older events, the steer draft, and scroll positions. Long text starts folded with *Expand full text* and is never cut. All runner and user text goes in as text nodes or through `linkify` (https only); external links are only `https://github.com/…` and `https://claude.ai/…` addresses that pass a strict shape check on the server and again in the page.

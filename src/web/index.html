@@ -3905,6 +3905,17 @@
   // never shown as healthy; "first check-in overdue" is not a failure and not a cause (src/job-progress.ts).
   const HEALTH_TEXT = { ok: "checked in", "awaiting-first-checkin": "awaiting first check-in", "not-started": "first check-in overdue", quiet: "quiet", finished: "finished", "launch-failed": "launch failed" };
   const healthText = (h) => HEALTH_TEXT[h] ?? h;
+  // <job-chip-words>
+  // The state and health chips in words, without the "state:" and "health:" prefixes (docs/jobs-page.md, "Chips"). The API's own
+  // value stays in each chip's tooltip and class, and the filters still send it. "registered" reads "Not started": ORBIT has
+  // recorded the job and no start has been recorded, which claims nothing about why. The health words are HEALTH_TEXT's, unchanged
+  // in meaning, with a capital. An unknown value is shown as it is.
+  const STATE_TEXT = { registered: "Not started", running: "Running", done: "Done", blocked: "Blocked", failed: "Failed" };
+  const capital = (t) => { const x = String(t ?? ""); return x ? x[0].toUpperCase() + x.slice(1) : x; };
+  const stateChipText = (st) => STATE_TEXT[st] ?? String(st);
+  const healthChipText = (h) => capital(HEALTH_TEXT[h] ?? h);
+  const steersText = (n) => `${n} steer${n === 1 ? "" : "s"} not yet received`;
+  // </job-chip-words>
   // Dispatch time and runner activity are different facts: the runner's last event when there is one, otherwise say none arrived yet.
   const runnerActivity = (r, prefix) => r.runnerActivityAt ? when(r.runnerActivityAt, `${prefix}last runner activity`) : el("span", { className: "meta", textContent: `${prefix}no runner activity yet` });
 
@@ -3918,8 +3929,8 @@
     const chips = el("div", { className: "row chips" }, el("span", { className: "id", textContent: r.id }),
       chip(`${r.lane === "research" ? "research" : "build"} · ${r.routine || "no routine"}`),
       chip(r.kind === "review" ? `review of ${r.reviewOf}` : r.kind || "work"),
-      el("span", { className: `badge state state-${r.state}`, textContent: `state: ${r.state}` }),
-      el("span", { className: `badge health health-${r.health}`, textContent: `health: ${healthText(r.health)}`, title: r.health }));
+      el("span", { className: `badge state state-${r.state}`, textContent: stateChipText(r.state), title: `state: ${r.state}` }),
+      el("span", { className: `badge health health-${r.health}`, textContent: healthChipText(r.health), title: `health: ${r.health}` }));
     if (r.toolCommitStatus === "mismatch") chips.append(toolCommitBadge(r));
     li.append(chips);
     const latest = r.latest?.text ? firstLineOf(r.latest.text) : r.latest ? `${r.latest.type}${r.latest.status ? ": " + r.latest.status : ""}` : "No report yet";
@@ -3934,7 +3945,7 @@
     for (const p of problems) li.append(el("div", { className: "latest one health-launch-failed", textContent: p }));
     const meta = el("div", { className: "row meta" }, when(r.launchedAt || r.createdAt, r.launchedAt ? "launched" : "registered"), runnerActivity(r, "· "));
     if (r.latest) meta.append(el("span", { textContent: `via ${r.latest.via === "git" ? "git" : "the API"}` }));
-    if (r.pendingSteers) meta.append(el("span", { className: "health-quiet", textContent: `${r.pendingSteers} steer(s) not yet received` }));
+    if (r.pendingSteers) meta.append(el("span", { className: "health-quiet", textContent: steersText(r.pendingSteers) }));
     const pr = safeLink(r.prUrl, "pull request");
     if (pr) meta.append(pr); else if (r.prOpening) meta.append(el("span", { textContent: "opening pull request…" }));
     if (r.prTitleSource && r.prTitleSource !== "pr-title-section") meta.append(el("span", { textContent: "PR title made by ORBIT" }));
@@ -3957,22 +3968,22 @@
     search.dataset.key = "search";
     let timer = null;
     search.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(() => { q.q = search.value.trim(); go(); }, 250); });
-    const select = (key, name, values) => {
+    const select = (key, name, values, word = (v) => v) => {
       const s = el("select", { id: `jobf-${key}` });
       s.dataset.key = `f:${key}`;
       s.setAttribute("aria-label", name);
       const fill = (vals) => {
         const keep = q[key];
-        s.replaceChildren(el("option", { value: "", textContent: `${name}: any` }), ...vals.map((v) => el("option", { value: v, textContent: `${name}: ${v}` })));
-        if (keep && !vals.includes(keep)) s.append(el("option", { value: keep, textContent: `${name}: ${keep}` }));
+        s.replaceChildren(el("option", { value: "", textContent: `${name}: any` }), ...vals.map((v) => el("option", { value: v, textContent: `${name}: ${word(v)}` })));
+        if (keep && !vals.includes(keep)) s.append(el("option", { value: keep, textContent: `${name}: ${word(keep)}` }));
         s.value = keep;
       };
       fill(values);
       s.addEventListener("change", () => { q[key] = s.value; go(); });
       return { s, fill };
     };
-    const state = select("state", "State", ["registered", "running", "done", "blocked", "failed"]);
-    const health = select("health", "Health", ["ok", "awaiting-first-checkin", "not-started", "quiet", "launch-failed", "finished"]);
+    const state = select("state", "State", ["registered", "running", "done", "blocked", "failed"], stateChipText);
+    const health = select("health", "Health", ["ok", "awaiting-first-checkin", "not-started", "quiet", "launch-failed", "finished"], healthChipText);
     const lane = select("lane", "Lane", ["build", "research"]);
     const kind = select("kind", "Kind", ["work", "review", "research"]);
     const routine = select("routine", "Routine", []);
@@ -4103,7 +4114,7 @@
     const src = note(`Title: ${TITLE_SOURCE_TEXT[o.title.source] ?? o.title.source}`);
     const chips = el("div", { className: "row chips" }, el("span", { className: "id", textContent: o.id }), copyButton(() => o.id, "job id", "id"),
       chip(`${o.lane} · ${o.routine || "no routine"}`), chip(o.kind === "review" ? `review of ${o.reviewOf}` : o.kind),
-      el("span", { className: `badge state state-${o.state}`, textContent: `state: ${o.state}` }), el("span", { className: `badge health health-${o.health}`, textContent: `health: ${healthText(o.health)}`, title: o.health }), toolCommitBadge(o));
+      el("span", { className: `badge state state-${o.state}`, textContent: stateChipText(o.state), title: `state: ${o.state}` }), el("span", { className: `badge health health-${o.health}`, textContent: healthChipText(o.health), title: `health: ${o.health}` }), toolCommitBadge(o));
     const session = safeLink(o.sessionUrl, "Claude session"), pr = safeLink(o.prUrl, "pull request");
     if (session) chips.append(session);
     if (pr) chips.append(pr);

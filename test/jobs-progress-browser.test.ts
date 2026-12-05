@@ -38,11 +38,11 @@ test("browser: awaiting first check-in and an overdue job's alert are labelled h
   await page.goto(`${base}/#jobs`);
   await page.waitForSelector(".jrow");
   const row = await page.$$eval(".jrow", (rs: HTMLElement[]) => rs.map((r) => r.innerText).find((t) => t.includes("research-awaiting")) ?? "");
-  assert.match(row, /health: awaiting first check-in/);
+  assert.match(row, /Awaiting first check-in/);
   assert.match(row, /no runner activity yet/);
   assert.doesNotMatch(row, /last activity/, "a dispatch time is never labelled as activity");
   const overdueRow = await page.$$eval(".jrow", (rs: HTMLElement[]) => rs.map((r) => r.innerText).find((t) => t.includes("research-overdue")) ?? "");
-  assert.match(overdueRow, /health: first check-in overdue/);
+  assert.match(overdueRow, /First check-in overdue/);
 
   await page.goto(`${base}/#jobs/research-awaiting`);
   await page.waitForSelector(".jdetail");

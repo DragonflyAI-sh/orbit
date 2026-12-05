@@ -401,6 +401,19 @@ test("redactText keeps commit ids, URLs and prose, and masks credential shapes",
 
 const html = readFileSync(new URL("../src/web/index.html", import.meta.url), "utf8");
 const block = (name: string) => html.match(new RegExp(`// <${name}>([\\s\\S]*?)// </${name}>`))?.[1] ?? "";
+const words = new Function(`${html.match(/const HEALTH_TEXT = \{[^}]*\};/)![0]} ${block("job-chip-words")}; return { stateChipText, healthChipText, steersText };`)() as {
+  stateChipText: (s: unknown) => string; healthChipText: (h: unknown) => string; steersText: (n: number) => string;
+};
+test("job chips: state and health in words, an unknown value as it is, and a steer count that reads right", () => {
+  assert.deepEqual(["registered", "running", "done", "blocked", "failed"].map(words.stateChipText), ["Not started", "Running", "Done", "Blocked", "Failed"]);
+  assert.equal(words.stateChipText("something-new"), "something-new", "an unknown state is never renamed or hidden");
+  assert.deepEqual(["ok", "awaiting-first-checkin", "not-started", "quiet", "finished", "launch-failed"].map(words.healthChipText),
+    ["Checked in", "Awaiting first check-in", "First check-in overdue", "Quiet", "Finished", "Launch failed"]);
+  assert.equal(words.healthChipText("something-new"), "Something-new");
+  // Before the first check-in nothing proves the runner executed: that is never worded as healthy or as a failure.
+  assert.doesNotMatch(words.healthChipText("awaiting-first-checkin") + words.healthChipText("not-started"), /ok|healthy|failed|Failed/i);
+  assert.deepEqual([1, 2].map(words.steersText), ["1 steer not yet received", "2 steers not yet received"]);
+});
 const lib = new Function(`${block("routing")}; ${block("jobs-lib")}; return { pageFor, canonicalAddress, jobFromHash, jobHref, rowsQuery, internalHref, isLongText };`)() as {
   pageFor(p: string, h: string, j: boolean, a: boolean): string;
   canonicalAddress(p: string, s: string, h: string): string | null;
