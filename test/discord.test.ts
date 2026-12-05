@@ -133,8 +133,9 @@ test("a long reply is posted whole, in order, in parts within Discord's limit; p
   await h.ch.idle();
   await h.ch.idle();
   const [proposed, busy, failed] = h.posts().slice(n).map((p) => p.body.content as string);
-  assert.match(proposed!, /^Proposed\.\n\n🔒 2 proposals are waiting for your confirmation on http:\/\/vultr:8792\/\. Nothing has run yet\.$/);
-  assert.match(busy!, /already in progress.*not run/);
+  // What cannot be answered in the channel links straight to the conversation in the web app.
+  assert.match(proposed!, /^Proposed\.\n\n🔒 2 proposals are waiting for your confirmation on http:\/\/vultr:8792\/#assistant\. Nothing has run yet\.$/);
+  assert.equal(busy, "A reply is already in progress. This message was not run; send it again when that reply is done.", "no guess about which interface the other reply came from");
   assert.match(failed!, /⚠️ model is down/);
   h.ch.stop();
 });
@@ -238,7 +239,7 @@ test("attachments: photos are fetched as JPEG through Discord's proxy, text file
   h.ch.stop();
 });
 
-test("a turn from the web page's Assistant tab is shown in the channel too, in order, never pinging", async () => {
+test("a turn sent from another interface is shown in the channel too, in order, never pinging, and without saying where it was typed", async () => {
   const h = harness(async () => ({ reply: "from discord" }));
   const ws = await h.ready();
   h.ch.mirror({ text: "hi from the browser\nsecond line", photos: 2, reply: "Hello!", proposals: 1 });
@@ -246,8 +247,9 @@ test("a turn from the web page's Assistant tab is shown in the channel too, in o
   await h.until(() => h.ch.handled() === 1);
   await h.ch.idle();
   const posts = h.posts().map((p) => p.body.content as string);
-  assert.deepEqual(posts.slice(0, 2), ["🌐 **From the web page:**\n> hi from the browser\n> second line\n> 📷 2 photos", "Hello!\n\n🔒 1 proposal is waiting for your confirmation on the web page. Nothing has run yet."]);
+  assert.deepEqual(posts.slice(0, 2), ["**You:**\n> hi from the browser\n> second line\n> 📷 2 photos", "Hello!\n\n🔒 1 proposal is waiting for your confirmation on the web page. Nothing has run yet."]);
   assert.equal(posts[2], "from discord");
+  assert.ok(!posts.some((p) => /from the web|🌐/i.test(p)), "one conversation: no interface is named");
   assert.ok(h.posts().every((p) => p.body.allowed_mentions.parse.length === 0));
   h.ch.stop();
 });

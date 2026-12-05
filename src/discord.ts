@@ -145,6 +145,12 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
 
   // A card the owner may answer here: its text and one row of two buttons. The button ids name the card and the answer only; what
   // the answer does is decided by the server from its own stored card (src/server.ts channelDecide), never by anything in Discord.
+  // Where to go for what cannot be done in the channel (a confirmation that is not answered here, an outcome to check): a link
+  // straight to the conversation in the web app when the instance's address is known, otherwise the words alone.
+  const webLink = o.webUrl ? `${o.webUrl.replace(/\/*$/, "")}/#assistant` : undefined;
+  const web = webLink ?? "the web page";
+  // A line from the server that sends the owner to the web page gets that link added.
+  const linked = (text: string) => (webLink && /\bweb page\b/.test(text) && !text.includes(webLink) ? `${text} ${webLink}` : text);
   const BUTTON_ID = /^orbit:(confirm|cancel):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
   async function postCard(card: ChannelCard): Promise<void> {
     if (!o.decide || card.buttons.length !== 2) return;
@@ -152,7 +158,7 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
     const res = await rest("POST", `/channels/${config.channelId}/messages`, { content: `🔒 ${card.text}`.slice(0, MAX_CONTENT), allowed_mentions: { parse: [] }, components }).catch((e) => e as Error);
     if (res instanceof Error || !res.ok) {
       log("card_post_failed", { card: card.id, status: res instanceof Error ? res.message.slice(0, 120) : res.status });
-      await post(`🔒 A confirmation is waiting, but it could not be shown here. Answer it on${o.webUrl ? ` ${o.webUrl}` : " the web page"}. Nothing has run yet.`);
+      await post(`🔒 A confirmation is waiting, but it could not be shown here. Answer it on ${web}. Nothing has run yet.`);
     }
   }
 
@@ -217,7 +223,7 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
     // controls: it was answered elsewhere) is brought up to date with the stored outcome by this press's own acknowledgement.
     const status = o.decide.status?.(cardId);
     if (status && !status.open) {
-      const line = `${MARK[status.outcome ?? "failed"]} ${status.text}`;
+      const line = `${MARK[status.outcome ?? "failed"]} ${linked(status.text)}`;
       if (!status.settled) {
         log("press_not_answerable", { card: cardId, verb });
         return privately(line);
@@ -239,10 +245,10 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
         try {
           out = await o.decide!(cardId, verb);
         } catch (e) {
-          out = { ok: false, outcome: "unknown", text: `ORBIT could not finish this (${e instanceof Error ? e.message.slice(0, 160) : "error"}). The outcome is unknown: check the web page before trying again.` };
+          out = { ok: false, outcome: "unknown", text: `ORBIT could not finish this (${e instanceof Error ? e.message.slice(0, 160) : "error"}). The outcome is unknown: check ${web} before trying again.` };
         }
         log("card_answered", { card: cardId, verb, ok: out.ok, outcome: out.outcome });
-        const line = `${MARK[out.outcome ?? (out.ok ? (verb === "confirm" ? "done" : "cancelled") : "failed")]} ${out.text}`;
+        const line = `${MARK[out.outcome ?? (out.ok ? (verb === "confirm" ? "done" : "cancelled") : "failed")]} ${linked(out.text)}`;
         // A press that changed nothing on the server (the card is still open there) is not an answer: it is not remembered, and the
         // card keeps its buttons, so the owner can press again and the server decides again from its own record.
         const stillOpen = out.open === true;
@@ -340,16 +346,15 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
 
   // The reply as posted in the channel: the answer, any error, and how many proposals wait on the web page.
   function formatResult(out: ChannelTurnResult): string {
-    const web = o.webUrl ? ` ${o.webUrl}` : " the web page";
     const lines: string[] = [];
-    if (out.busy) lines.push(`A reply is already in progress (maybe from the web page). This message was not run; send it again when that reply is done.`);
+    if (out.busy) lines.push(`A reply is already in progress. This message was not run; send it again when that reply is done.`);
     else {
       if (out.reply) lines.push(out.reply);
       if (out.error) lines.push(`${out.reply ? "\n\n" : ""}⚠️ ${out.error}`);
       if (!out.reply && !out.error) lines.push("(The turn finished without a reply.)");
-      if (out.proposals) lines.push(`\n\n🔒 ${out.proposals === 1 ? "1 proposal is" : `${out.proposals} proposals are`} waiting for your confirmation on${web}. Nothing has run yet.`);
+      if (out.proposals) lines.push(`\n\n🔒 ${out.proposals === 1 ? "1 proposal is" : `${out.proposals} proposals are`} waiting for your confirmation on ${web}. Nothing has run yet.`);
       // Cards that can be answered here follow as their own messages (postCard); without a decide hook they wait on the web page too.
-      if (out.cards?.length && !o.decide) lines.push(`\n\n🔒 ${out.cards.length === 1 ? "1 proposal is" : `${out.cards.length} proposals are`} waiting for your confirmation on${web}. Nothing has run yet.`);
+      if (out.cards?.length && !o.decide) lines.push(`\n\n🔒 ${out.cards.length === 1 ? "1 proposal is" : `${out.cards.length} proposals are`} waiting for your confirmation on ${web}. Nothing has run yet.`);
     }
     return lines.join("");
   }
@@ -540,8 +545,8 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
     status(): PortStatus {
       return { port: "discord", state, impl: "discord-gateway", detail, verifiedAt };
     },
-    // A turn from the web page's Assistant tab, shown in the channel too (same conversation): the owner's message, quoted and
-    // marked as sent from the web, then the reply. Queued behind Discord turns so the channel keeps the conversation's order;
+    // A turn sent from another interface (the web page, the app), shown in the channel too: it is one conversation, so the channel
+    // shows the owner's message, quoted under "You", and the reply, without saying where it was typed. Queued behind Discord turns so the channel keeps the conversation's order;
     // skipped while the bot is not connected.
     mirror(turn: { text: string; photos: number; reply?: string; error?: string; proposals: number; cards?: ChannelCard[] }) {
       if (state === "down") return;
@@ -549,7 +554,7 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
       const photos = turn.photos ? `\n> 📷 ${turn.photos === 1 ? "1 photo" : `${turn.photos} photos`}` : "";
       queue = queue
         .then(async () => {
-          if (await post(`🌐 **From the web page:**\n${said}${photos}`) && (await post(formatResult(turn)))) for (const card of turn.cards ?? []) await postCard(card);
+          if (await post(`**You:**\n${said}${photos}`) && (await post(formatResult(turn)))) for (const card of turn.cards ?? []) await postCard(card);
         })
         .catch((e) => log("mirror_failed", { detail: e instanceof Error ? e.message.slice(0, 200) : "error" }));
     },

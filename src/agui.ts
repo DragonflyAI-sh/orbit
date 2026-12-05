@@ -1,4 +1,4 @@
-import { surfaceIdOf, type A2uiMessage } from "./a2ui.ts";
+import { surfaceIdOf, type A2uiMessage, jobWordsOf } from "./a2ui.ts";
 import type { Card } from "./threads.ts";
 
 // AG-UI (docs/confirmations.md, "AG-UI"): the Agent-User Interaction protocol, spec 1.0 (https://github.com/ag-ui-protocol/ag-ui,
@@ -123,7 +123,8 @@ export function interruptsOf(cards: ViewCard[]): Record<string, unknown>[] {
     .map((c) => ({
       id: c.id,
       reason: CONFIRMATION_REASON,
-      message: c.summary ?? (c.kind === "job_launch" ? `Start a job on ${c.routine ?? "a runner"}?` : c.kind === "job_steer" ? `Send a note to job ${c.job ?? ""}?` : "Go ahead?"),
+      // A job card's question and sentence, in the same words as its card (src/a2ui.ts jobWordsOf).
+      message: c.summary ?? ((j) => (j ? `${j.question} ${j.what}` : "Go ahead?"))(jobWordsOf(c)),
       expiresAt: c.expiresAt,
       responseSchema: { type: "object", properties: { digest: { type: "string", description: "The digest shown on the card; required for every kind that has one." } }, additionalProperties: true },
       metadata: { kind: c.kind, surfaceId: surfaceIdOf(c.id), ...(c.digest ? { digest: c.digest } : {}) },

@@ -71,7 +71,8 @@ A supervised (background) task turn is still offered read-only tools only, so no
 
 Each card is described as one A2UI v1.0 `createSurface` message over the basic catalog (`src/a2ui.ts`) and sent with the thread view as `card.a2ui`. The description is built from the stored, masked card, never from model text.
 
-- Open card: title, one-line summary, warnings, the details, the question, and two buttons in plain words ("Send email" / "Don't send"). The confirm button's action is the event `proposal_confirm` with `{proposalId, digest}`; cancel is `proposal_cancel`. Under the buttons: when it expires, and the first 16 characters of the digest ("Reference abab…"), as the page's own cards show it.
+- Open card: title, one-line summary, warnings, the details, the question, and two buttons in plain words ("Send email" / "Don't send").
+- **Job cards use the page's words** (`jobWordsOf`, which mirrors the page's `jobCardCopy`; `test/threads-page.test.ts` checks the two agree for every kind of job card): the question is the title ("Start this build?", "Start this research?", "Start this fix?", "Send this update?"), one sentence says what will happen ("Run a build in orbit: <the brief's first sentence>"), and the buttons are "Start build" (or "Start research", "Start fix", "Send update") and "Cancel". The whole brief or message is in the details. Once answered, the title is the card's name ("Build in orbit"). So a job card reads the same on the page, in a channel and in an app. The confirm button's action is the event `proposal_confirm` with `{proposalId, digest}`; cancel is `proposal_cancel`. Under the buttons: when it expires, and the first 16 characters of the digest ("Reference abab…"), as the page's own cards show it.
 - An email card also says what a confirmation does, in the words the page's own card uses: "It will be SENT from <address> to everyone listed below when you confirm. Check every line. Nothing has been sent yet."
 - Settled card: no buttons, and a status line ("Job started. Done for you, no click needed: you asked for this job in this conversation. Now: running.").
 
@@ -131,7 +132,7 @@ A waiting card is posted in the instance's Discord channel with its two buttons,
 
 - The page still polls; it does not use `POST /agui` itself. Another AG-UI client can.
 - The A2UI cards are a preview, not the default. They are now safe to confirm from (whole content, truthful status, the page's own result words), which was the blocker. What is left before they can be the default:
-  - The page's own cards carry more than the surface does: a job card's question and one-sentence gist, the per-kind opening sentences for vault, server, host, workspace and Gmail label cards, and the auto-fix wording. The surface has its own shorter words for these ("Start a job", "Server change"). One set of words has to be chosen and described once, in `src/a2ui.ts`.
+  - Job cards are done: one set of words, the page's (above). Still different: the per-kind opening sentences of the page's vault, server, host, workspace and Gmail label cards ("Proposed server action: … Nothing has been done yet."), where the surface has its own shorter words ("Server change"), and a job card's extra detail rows on the page (Kind, Routine, Expires, Reference).
   - A waiting card in the Assistant, on Home and on the Jobs page does not go through the A2UI path at all.
   - About twenty test files assert the classic cards' structure and exact words (among them `test/workspace-approvals.test.ts`, `test/email-label-create.test.ts`, `test/desktop-design-browser.test.ts`, `test/tasks.test.ts`). Those tests are the wording contract for confirmations, so they are to be moved with care, kind by kind, not rewritten in one pass.
 - Token-by-token streaming of replies.
