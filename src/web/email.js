@@ -27,11 +27,14 @@
       try { await navigator.clipboard.writeText(text); status(`Copied: ${text}`); } catch { status(`Copy this into Gmail's search box: ${text}`); }
     } });
   }
-  // "Open in Gmail" when the server gave a trusted link; otherwise the exact search to copy (the link could not be trusted).
+  // A Gmail control, named for what it really does (docs/email-results.md, "Gmail links"): "Open in Gmail" only for a link the
+  // server marked as a validated route to that exact message (`kind: "message"`); a search link says it is a search; with no
+  // trusted link, the exact search to copy.
   function gmailControl(mk, g, label, status) {
     if (!g) return null;
     const url = safeUrl(g.url);
-    if (url) return mk("a", { className: "embtn emlink", href: url, target: "_blank", rel: "noopener noreferrer", textContent: label, title: `Opens Gmail's search ${g.search} in the account this was read from` });
+    if (url && g.kind === "message" && g.verified === true) return mk("a", { className: "embtn emlink", href: url, target: "_blank", rel: "noopener noreferrer", textContent: "Open in Gmail", title: "Opens this message in Gmail, in the account it was read from" });
+    if (url) return mk("a", { className: "embtn emlink", href: url, target: "_blank", rel: "noopener noreferrer", textContent: label, title: `Runs Gmail's search ${g.search} in the account this was read from. It does not open the message directly.` });
     return g.search ? copyButton(mk, "Copy Gmail search", g.search, status) : null;
   }
 
@@ -145,7 +148,7 @@
         row.mark = btn;
         actions.append(btn);
       }
-      const g = caps.openInGmail || (it.gmail && it.gmail.search) ? gmailControl(mk, it.gmail, "Open in Gmail", status) : null;
+      const g = caps.openInGmail || (it.gmail && it.gmail.search) ? gmailControl(mk, it.gmail, "Search in Gmail", status) : null;
       if (g) actions.append(g);
       list.append(li);
     }

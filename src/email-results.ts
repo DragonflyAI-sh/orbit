@@ -21,12 +21,15 @@ const KEY = /^[0-9a-f]{16}$/;
 const MAX_ITEMS = 25;
 
 export type GmailLink = {
-  // Gmail's own search for this message (or label/search) in the account it was read from. Absent when it cannot be trusted.
+  // "search": `url` runs Gmail's search (the message's exact Message-ID, or a group's label/search) and is labelled as a search.
+  // "message": `url` opens that exact message through a direct route that was validated (VALIDATED_DIRECT_ROUTE); never a guess.
+  kind: "search" | "message";
+  // The link, in the account it was read from. Absent when it cannot be trusted (another account, no address).
   url?: string;
-  // The same search, to paste into Gmail's search box by hand: always given when known.
+  // The search, to paste into Gmail's search box by hand: always given when known.
   search: string;
-  // Whether the link opens the right account and message is checked only by construction (see docs/email-results.md): never claimed.
-  verified: false;
+  // true only for a "message" link built by a validated direct route. A search link is checked by construction only: never claimed.
+  verified: boolean;
 };
 export type EmailItem = { id: string; from: string; subject: string; when: string; unread: boolean; gmail?: GmailLink };
 export type EmailCapabilities = { show: boolean; draftReply: boolean; markRead: boolean; openInGmail: boolean };
@@ -75,11 +78,46 @@ function resultOf(output: string): Record<string, unknown> | undefined {
 // `authuser` naming the account so a browser signed in to several Google accounts opens this one, not the default. Nothing here is
 // one of ORBIT's own ids.
 export function gmailSearchLink(address: string | undefined, search: string): GmailLink {
-  if (!address || !search) return { search, verified: false };
+  if (!address || !search) return { kind: "search", search, verified: false };
   const u = new URL("/mail/", GMAIL_ORIGIN);
   u.searchParams.set("authuser", address);
   u.hash = `search/${encodeURIComponent(search)}`;
-  return { url: u.toString(), search, verified: false };
+  return { kind: "search", url: u.toString(), search, verified: false };
+}
+
+// ---- one message: a direct route or the search ------------------------------------------------------------------------------
+//
+// A direct link to one exact message needs (1) a Gmail-native, account-bound locator the connected provider supplies for that
+// message, Gmail's IMAP X-GM-MSGID (Google, "Gmail IMAP Extensions"), never ORBIT's "<UIDVALIDITY>.<UID>" id or the RFC Message-ID;
+// and (2) a Gmail web route for that locator that was validated: opened in an approved test account, signed in next to another
+// account, landing on that exact message (not just its thread) in the right account. Google documents no such web route.
+//
+// Today neither holds: the IMAP provider (src/email.ts) fetches no X-GM-MSGID, and no route was validated (no approved test account
+// was available; see docs/email-results.md, "Gmail links"). So VALIDATED_DIRECT_ROUTE is undefined and a message's link is always
+// the exact Message-ID search, labelled as a search. Setting a route here is the one place to change that, after a validation.
+export type DirectRoute = {
+  // Where and when the route was validated (an approved test account, a multi-message thread); shown in review, not to the page.
+  validated: string;
+  build(address: string, gmailMsgId: string): string;
+};
+export const VALIDATED_DIRECT_ROUTE: DirectRoute | undefined = undefined;
+const GM_MSGID = /^[1-9]\d{0,19}$/;
+
+// The link for one message read from the account `address` (undefined: not the connected account, so no link at all). A direct
+// link only with a validated route AND the provider's own locator AND a built URL on Gmail's origin that names that account;
+// otherwise the Message-ID search; with neither, nothing.
+export function messageLink(address: string | undefined, o: { messageId?: string; gmailMsgId?: unknown }, route: DirectRoute | undefined = VALIDATED_DIRECT_ROUTE): GmailLink | undefined {
+  const search = messageSearch(o.messageId);
+  if (address && route && typeof o.gmailMsgId === "string" && GM_MSGID.test(o.gmailMsgId)) {
+    let url: URL | undefined;
+    try {
+      url = new URL(route.build(address, o.gmailMsgId));
+    } catch {
+      url = undefined;
+    }
+    if (url && url.origin === GMAIL_ORIGIN && url.searchParams.get("authuser") === address) return { kind: "message", url: url.toString(), search: search ?? "", verified: true };
+  }
+  return search ? gmailSearchLink(address, search) : undefined;
 }
 export const messageSearch = (messageId: string | undefined): string | undefined => {
   const m = cleanMessageId(messageId);
@@ -101,8 +139,8 @@ export function emailResultsOf(calls: readonly StoredCallLike[] | undefined, env
     const item = (m: Record<string, unknown>, whenKey: "when" | "date"): EmailItem | undefined => {
       const id = str(m.id, 30);
       if (!ID.test(id)) return undefined;
-      const search = messageSearch(typeof m.messageId === "string" ? m.messageId : undefined);
-      return { id, from: str(m.from, 200), subject: str(m.subject, 300) || "(no subject)", when: str(m[whenKey], 80), unread: m.unread === true, ...(search ? { gmail: gmailSearchLink(addr, search) } : {}) };
+      const gmail = messageLink(addr, { messageId: typeof m.messageId === "string" ? m.messageId : undefined, gmailMsgId: m.gmailMsgId });
+      return { id, from: str(m.from, 200), subject: str(m.subject, 300) || "(no subject)", when: str(m[whenKey], 80), unread: m.unread === true, ...(gmail ? { gmail } : {}) };
     };
     const caps = (canMark: boolean, items: EmailItem[]): EmailCapabilities => ({
       show: same && env.read,

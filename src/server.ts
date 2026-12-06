@@ -114,7 +114,7 @@ import type { TaskScheduler } from "./task-scheduler.ts";
 import { taskVaultSync } from "./task-vault.ts";
 import { emailResultsOf, EmailActionRefusal, gmailSearchLink, messageSearch, pinAction } from "./email-results.ts";
 import type { EmailEnv } from "./email-results.ts";
-import { diagnosticsAllowed, withoutDiagnostics } from "./post-details.ts";
+import { diagnosticsAllowed, privilegedCard, taskProvenanceOf, withoutDiagnostics, withoutPrivilegedCards } from "./post-details.ts";
 import type { TaskVaultPort } from "./task-vault.ts";
 
 export const STALE_AFTER_MS = 5 * 60 * 1000;
@@ -712,26 +712,35 @@ export function buildServer({
   // Runner events that arrived after an owner reconciliation (while ORBIT was down, too) are logged and reported once. main.ts repeats this
   // on its tick. Never changes a job.
   if (jobs) for (const l of recon.observe(jobs)) console.log(JSON.stringify({ at: clock().toISOString(), event: "launch_reconciliation_late_runner", job: l.job, after: l.after, contradicts: l.contradicts }));
-  const chunkView = (c: Chunk) => ({
-    seq: c.seq,
-    id: c.id,
-    createdAt: c.createdAt,
-    state: c.state,
-    // The context report is a diagnostic: only for the admin role (src/post-details.ts).
-    ...(c.context && viewDiagnostics ? { context: c.context } : {}),
-    messages: c.messages.map(({ calls, gallery, ...m }) => {
+  const chunkView = (c: Chunk) => {
+    // A chunk is one turn: one the supervisor wake started is a task run (src/post-details.ts taskProvenanceOf), and the page puts
+    // the cards of its posts inside their Details disclosure.
+    const task = taskProvenanceOf({ messages: c.messages });
+    const messages = c.messages.map(({ calls, gallery, ...m }) => {
       const galleries = gallery?.length ? display.galleries(assistantSessionId(), safeGalleries(gallery)) : undefined;
       const email = integrations && m.role === "assistant" ? emailResultsOf(calls, emailEnv()) : [];
-      const v = { ...m, ...(calls ? { calls: calls.map(({ output, ...x }) => ({ ...x, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}), ...(email.length ? { email } : {}) };
+      const v = { ...m, ...(calls ? { calls: calls.map(({ output, ...x }) => ({ ...x, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}), ...(email.length ? { email } : {}), ...(task ? { task } : {}) };
       return viewDiagnostics ? v : withoutDiagnostics(v);
-    }),
+    });
     // Each card carries its A2UI surface, as a session's cards do (src/thread-service.ts `view`), so a client that draws cards from
     // A2UI (the app, docs/app-access.md) shows the Assistant's cards the same way. Built from the stored card and its live record only.
-    cards: c.cards.map((card) => {
+    const cards = c.cards.map((card) => {
       const live = asvc.liveOf(card);
       return { ...card, live, a2ui: cardSurface(card, live) };
-    }),
-  });
+    });
+    // Privileged execution cards are for the admin role only (src/post-details.ts withoutPrivilegedCards).
+    const shown = viewDiagnostics ? { cards, messages } : withoutPrivilegedCards(cards, messages);
+    return {
+      seq: c.seq,
+      id: c.id,
+      createdAt: c.createdAt,
+      state: c.state,
+      // The context report is a diagnostic: only for the admin role (src/post-details.ts).
+      ...(c.context && viewDiagnostics ? { context: c.context } : {}),
+      messages: shown.messages,
+      cards: shown.cards,
+    };
+  };
   const assistantView = () => {
     asvc.reconcile(ASSISTANT_ID);
     const plan = assistant.plan();
@@ -1586,7 +1595,7 @@ export function buildServer({
         const reply = { value: outcome.text || "(the model returned no text)", provenance: "live" as const, source: replySource(model.status().impl, outcome.fallback, outcome.mixed), ...(outcome.fallback ? { fallback: outcome.fallback } : {}), answeredBy: answeredBy(model.status().impl, outcome.fallback, outcome.mixed), ...(outcome.accounting?.length ? { accounting: outcome.accounting } : {}), ...(outcome.incomplete?.length ? { incomplete: outcome.incomplete } : {}) };
         const fresh = proposals.list().filter((p) => !before.has(p.id));
         // Tool calls and notes read are diagnostics (src/post-details.ts): only for the admin role.
-        if (!diagnosticsAllowed(isOwner, role)) return send(res, 200, { reply, limits: current, proposals: fresh });
+        if (!diagnosticsAllowed(isOwner, role)) return send(res, 200, { reply, limits: current, proposals: fresh.filter((p) => !privilegedCard(p.kind)) });
         return send(res, 200, { reply, memory: used, limits: current, calls: outcome.calls, proposals: fresh, capped: outcome.capped });
       } catch (err) {
         return send(res, 502, { error: `The model call failed: ${err instanceof Error ? err.message : String(err)}`, limits: current });

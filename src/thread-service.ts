@@ -22,7 +22,7 @@ import type { StoredGallery } from "./photo-ref.ts";
 import type { Card, CardState, StoredCall, Thread, ThreadMessage, Threads } from "./threads.ts";
 import { emailResultsOf } from "./email-results.ts";
 import type { EmailEnv, EmailResult } from "./email-results.ts";
-import { withoutDiagnostics } from "./post-details.ts";
+import { taskProvenanceOf, withoutDiagnostics, withoutPrivilegedCards, type TaskProvenance } from "./post-details.ts";
 
 // A reply that failed because ChatGPT is limited (and the OpenRouter fallback could not answer either) still keeps Rai's message: it is
 // stored before the model is called, and the error says so, so nothing has to be typed again.
@@ -59,7 +59,7 @@ export type TurnPrep = {
 export type Live = { source: "jobs" | "ops-admin" | "ops-sys" | "workspace" | "workspace-admin" | "email-send"; found: boolean; state?: string; health?: string; detail?: string; url?: string; delivered?: boolean };
 export type CardView = Card & { live?: Live; a2ui?: A2uiMessage };
 // `galleries`: the message's stored galleries resolved for the page now (docs/photo-recall.md); the stored refs themselves are not sent.
-export type MessageView = Omit<ThreadMessage, "calls" | "gallery" | "memory"> & { calls?: (Omit<StoredCall, "output"> & { outputChars: number })[]; memory?: string[]; galleries?: GalleryView[]; email?: EmailResult[]; redacted?: "task-execution" };
+export type MessageView = Omit<ThreadMessage, "calls" | "gallery" | "memory"> & { calls?: (Omit<StoredCall, "output"> & { outputChars: number })[]; memory?: string[]; galleries?: GalleryView[]; email?: EmailResult[]; redacted?: "task-execution"; task?: TaskProvenance };
 // summaryUnusable: a summary is stored but has no usable text, so it is not used and the full thread is sent instead.
 export type ThreadView = Omit<Thread, "messages" | "cards"> & { messages: MessageView[]; cards: CardView[]; busy: boolean; summaryUnusable?: true; diagnostics: boolean };
 
@@ -179,23 +179,30 @@ export function threadService(d: {
     reconcile(id);
     const t = threads.get(id);
     if (!t) return undefined;
+    // `task`: the explicit task provenance of every post of a task's session (src/post-details.ts taskProvenanceOf); the page puts
+    // those posts' cards inside their Details disclosure.
+    const task = taskProvenanceOf(t);
+    const messages = t.messages.map((stored): MessageView => {
+      const { calls, gallery, ...m } = stored;
+      const galleries = gallery?.length ? d.galleries?.(id, safeGalleries(gallery)) : undefined;
+      const email = d.email && m.role === "assistant" ? emailResultsOf(calls, d.email()) : [];
+      const v: MessageView = { ...m, ...(calls ? { calls: calls.map(({ output, ...c }) => ({ ...c, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}), ...(email.length ? { email } : {}), ...(task ? { task } : {}) };
+      return d.diagnostics === false ? withoutDiagnostics(v) : v;
+    });
+    // `a2ui`: the card as an A2UI v1.0 surface (src/a2ui.ts, docs/confirmations.md), built from the stored card at view time.
+    const cards = t.cards.map((c): CardView => {
+      const live = liveOf(c);
+      return { ...c, live, a2ui: cardSurface(c, live) };
+    });
+    // Privileged execution cards (jobs, server operations, workspace) are for the admin role only: removed, with every reference.
+    const shown = d.diagnostics === false ? withoutPrivilegedCards(cards, messages) : { cards, messages };
     return {
       ...t,
       busy: threads.isBusy(id),
       ...(summaryUnusable(t) ? { summaryUnusable: true as const } : {}),
       diagnostics: d.diagnostics !== false,
-      messages: t.messages.map((stored): MessageView => {
-        const { calls, gallery, ...m } = stored;
-        const galleries = gallery?.length ? d.galleries?.(id, safeGalleries(gallery)) : undefined;
-        const email = d.email && m.role === "assistant" ? emailResultsOf(calls, d.email()) : [];
-        const v: MessageView = { ...m, ...(calls ? { calls: calls.map(({ output, ...c }) => ({ ...c, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}), ...(email.length ? { email } : {}) };
-        return d.diagnostics === false ? withoutDiagnostics(v) : v;
-      }),
-      // `a2ui`: the card as an A2UI v1.0 surface (src/a2ui.ts, docs/confirmations.md), built from the stored card at view time.
-      cards: t.cards.map((c) => {
-        const live = liveOf(c);
-        return { ...c, live, a2ui: cardSurface(c, live) };
-      }),
+      messages: shown.messages,
+      cards: shown.cards,
     };
   }
 
