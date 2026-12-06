@@ -20,9 +20,9 @@ import type { GalleryView } from "./photo-access.ts";
 import { GALLERIES_PER_MESSAGE_MAX, GALLERY_ITEMS_MAX, safeGalleries } from "./photo-ref.ts";
 import type { StoredGallery } from "./photo-ref.ts";
 import type { Card, CardState, StoredCall, Thread, ThreadMessage, Threads } from "./threads.ts";
-import { emailResultsOf } from "./email-results.ts";
-import type { EmailEnv, EmailResult } from "./email-results.ts";
-import { taskProvenanceOf, withoutDiagnostics, withoutPrivilegedCards, type TaskProvenance } from "./post-details.ts";
+import { emailResultsOf, labelsAddedOf } from "./email-results.ts";
+import type { EmailEnv, EmailResult, LabelsAdded } from "./email-results.ts";
+import { placeSettledCards, taskProvenanceOf, withoutDiagnostics, withoutPrivilegedCards, type TaskProvenance } from "./post-details.ts";
 
 // A reply that failed because ChatGPT is limited (and the OpenRouter fallback could not answer either) still keeps Rai's message: it is
 // stored before the model is called, and the error says so, so nothing has to be typed again.
@@ -57,9 +57,10 @@ export type TurnPrep = {
 };
 
 export type Live = { source: "jobs" | "ops-admin" | "ops-sys" | "workspace" | "workspace-admin" | "email-send"; found: boolean; state?: string; health?: string; detail?: string; url?: string; delivered?: boolean };
-export type CardView = Card & { live?: Live; a2ui?: A2uiMessage };
+// `details`: a settled card the page draws only inside its post's Details disclosure (admin role only; src/post-details.ts placeSettledCards).
+export type CardView = Card & { live?: Live; a2ui?: A2uiMessage; details?: true };
 // `galleries`: the message's stored galleries resolved for the page now (docs/photo-recall.md); the stored refs themselves are not sent.
-export type MessageView = Omit<ThreadMessage, "calls" | "gallery" | "memory"> & { calls?: (Omit<StoredCall, "output"> & { outputChars: number })[]; memory?: string[]; galleries?: GalleryView[]; email?: EmailResult[]; redacted?: "task-execution"; task?: TaskProvenance };
+export type MessageView = Omit<ThreadMessage, "calls" | "gallery" | "memory"> & { calls?: (Omit<StoredCall, "output"> & { outputChars: number })[]; memory?: string[]; galleries?: GalleryView[]; email?: EmailResult[]; labelsAdded?: LabelsAdded; redacted?: "task-execution"; task?: TaskProvenance };
 // summaryUnusable: a summary is stored but has no usable text, so it is not used and the full thread is sent instead.
 export type ThreadView = Omit<Thread, "messages" | "cards"> & { messages: MessageView[]; cards: CardView[]; busy: boolean; summaryUnusable?: true; diagnostics: boolean };
 
@@ -185,8 +186,11 @@ export function threadService(d: {
     const messages = t.messages.map((stored): MessageView => {
       const { calls, gallery, ...m } = stored;
       const galleries = gallery?.length ? d.galleries?.(id, safeGalleries(gallery)) : undefined;
-      const email = d.email && m.role === "assistant" ? emailResultsOf(calls, d.email()) : [];
-      const v: MessageView = { ...m, ...(calls ? { calls: calls.map(({ output, ...c }) => ({ ...c, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}), ...(email.length ? { email } : {}), ...(task ? { task } : {}) };
+      const env = d.email && m.role === "assistant" ? d.email() : undefined;
+      const email = env ? emailResultsOf(calls, env) : [];
+      // Labels added by this reply's confirmed label cards: a short summary with links, for everyone who sees the reply (src/email-results.ts).
+      const labelsAdded = env && m.cards?.length ? labelsAddedOf(t.cards.filter((c) => m.cards!.includes(c.id)), env.address) : undefined;
+      const v: MessageView = { ...m, ...(calls ? { calls: calls.map(({ output, ...c }) => ({ ...c, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}), ...(email.length ? { email } : {}), ...(labelsAdded ? { labelsAdded } : {}), ...(task ? { task } : {}) };
       return d.diagnostics === false ? withoutDiagnostics(v) : v;
     });
     // `a2ui`: the card as an A2UI v1.0 surface (src/a2ui.ts, docs/confirmations.md), built from the stored card at view time.
@@ -195,7 +199,9 @@ export function threadService(d: {
       return { ...c, live, a2ui: cardSurface(c, live) };
     });
     // Privileged execution cards (jobs, server operations, workspace) are for the admin role only: removed, with every reference.
-    const shown = d.diagnostics === false ? withoutPrivilegedCards(cards, messages) : { cards, messages };
+    const allowed = d.diagnostics === false ? withoutPrivilegedCards(cards, messages) : { cards, messages };
+    // Settled Gmail label-change cards: inside Details for the admin role, removed with every reference for everyone else.
+    const shown = placeSettledCards(allowed.cards, allowed.messages, d.diagnostics !== false);
     return {
       ...t,
       busy: threads.isBusy(id),
@@ -431,8 +437,21 @@ export function threadService(d: {
     }
   }
 
+  // One stored card as the view draws it (live record and A2UI surface), whatever its placement: for the server's own decisions
+  // (a channel's buttons and replies), never sent to a page as it is.
+  function cardView(cardId: string): CardView | undefined {
+    // Reconciled first, as view() is: an open card whose proposal is gone reads as expired.
+    const tid = threads.threadOfCard(cardId);
+    if (tid) reconcile(tid);
+    const c = threads.card(cardId);
+    if (!c) return undefined;
+    const live = liveOf(c);
+    return { ...c, live, a2ui: cardSurface(c, live) };
+  }
+
   return {
     view,
+    cardView,
     liveOf,
     cardLines,
     turn,
@@ -471,7 +490,7 @@ export function threadService(d: {
     // What a confirmation returned, recorded on the card: ids into the authoritative records, or a refusal.
     settle(proposalId: string, result: { code: number; body: unknown }): void {
       if (!threads.threadOfCard(proposalId)) return;
-      const b = (result.body ?? {}) as { id?: unknown; opId?: unknown; commit?: unknown; steer?: { n?: unknown }; error?: unknown; job?: { id?: unknown }; labels?: unknown };
+      const b = (result.body ?? {}) as { id?: unknown; opId?: unknown; commit?: unknown; steer?: { n?: unknown }; error?: unknown; job?: { id?: unknown }; labels?: unknown; applied?: unknown; account?: unknown };
       const jobId = typeof b.id === "string" ? b.id : typeof b.job?.id === "string" ? b.job.id : undefined;
       const opId = typeof b.opId === "string" ? b.opId : undefined;
       const steerN = typeof b.steer?.n === "number" ? b.steer.n : undefined;
@@ -485,7 +504,10 @@ export function threadService(d: {
       const wrote = labels ? (labels.changed ?? 0) + (labels.unverified ?? 0) + (labels.unknown ?? 0) + (labels.created ?? 0) > 0 : false;
       const produced = Boolean(jobId || steerN || commit || wrote || (opId && !wsEntry && entry?.state !== "not_dispatched") || (wsEntry && wsEntry.state !== "failed"));
       const state: CardState = result.code < 300 || produced ? "confirmed" : "refused";
-      threads.recordOutcome(proposalId, { ...(jobId ? { jobId } : {}), ...(opId ? { opId } : {}), ...(commit ? { commit } : {}), ...(steerN ? { steerN } : {}), ...(labels ? { labels } : {}), httpStatus: result.code, ...(error ? { error: error.slice(0, 300) } : {}) }, state);
+      // The labels a Gmail "add" put on its messages, by name, and the account's opaque key (src/email-labels.ts confirm).
+      const applied = Array.isArray(b.applied) ? b.applied.filter((n): n is string => typeof n === "string" && n.length > 0 && n.length <= 200 && maskText(n) === n).slice(0, 10) : undefined;
+      const account = typeof b.account === "string" && /^[0-9a-f]{16}$/.test(b.account) ? b.account : undefined;
+      threads.recordOutcome(proposalId, { ...(jobId ? { jobId } : {}), ...(opId ? { opId } : {}), ...(commit ? { commit } : {}), ...(steerN ? { steerN } : {}), ...(labels ? { labels } : {}), ...(applied ? { applied } : {}), ...(account ? { account } : {}), httpStatus: result.code, ...(error ? { error: error.slice(0, 300) } : {}) }, state);
     },
   };
 }

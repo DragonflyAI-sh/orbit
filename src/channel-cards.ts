@@ -84,3 +84,8 @@ export function channelCard(c: Card, surface: A2uiMessage): ChannelCard {
   const here = waiting && CHANNEL_CONFIRMABLE.has(c.kind) && shownWhole(c) && text.length <= CHANNEL_TEXT_MAX && buttons.length === 2;
   return { id: c.id, kind: c.kind, text: text.slice(0, CHANNEL_TEXT_MAX), buttons: here ? buttons : [] };
 }
+
+// A settled Gmail label-change card in a channel (src/post-details.ts settledDetailCard): a channel has no admin-only Details
+// disclosure, so once the card is answered its message keeps this one neutral line (and the outcome line), never the card's data.
+export const SETTLED_LABEL_CHANNEL_TEXT = "**Gmail label change**";
+export const settledChannelCard = (c: { id: string; kind: CardKind }): ChannelCard => ({ id: c.id, kind: c.kind, text: SETTLED_LABEL_CHANNEL_TEXT, buttons: [] });

@@ -27,15 +27,46 @@
       try { await navigator.clipboard.writeText(text); status(`Copied: ${text}`); } catch { status(`Copy this into Gmail's search box: ${text}`); }
     } });
   }
-  // A Gmail control, named for what it really does (docs/email-results.md, "Gmail links"): "Open in Gmail" only for a link the
-  // server marked as a validated route to that exact message (`kind: "message"`); a search link says it is a search; with no
-  // trusted link, the exact search to copy.
-  function gmailControl(mk, g, label, status) {
+  // A Gmail control (docs/email-results.md, "Gmail links"). Every Gmail navigation link is labelled "Open in Gmail". Which URL it
+  // opens is the server's choice and is not changed here: a validated route to that exact message (`kind: "message"`), or else the
+  // account-bound Gmail search, whose fallback says so in its supporting text (tooltip and accessible description), never in the
+  // label. With no trusted link, the exact search to copy.
+  const GMAIL_LABEL = "Open in Gmail";
+  function gmailControl(mk, g, status) {
     if (!g) return null;
     const url = safeUrl(g.url);
-    if (url && g.kind === "message" && g.verified === true) return mk("a", { className: "embtn emlink", href: url, target: "_blank", rel: "noopener noreferrer", textContent: "Open in Gmail", title: "Opens this message in Gmail, in the account it was read from" });
-    if (url) return mk("a", { className: "embtn emlink", href: url, target: "_blank", rel: "noopener noreferrer", textContent: label, title: `Runs Gmail's search ${g.search} in the account this was read from. It does not open the message directly.` });
-    return g.search ? copyButton(mk, "Copy Gmail search", g.search, status) : null;
+    if (!url) return g.search ? copyButton(mk, "Copy Gmail search", g.search, status) : null;
+    const direct = g.kind === "message" && g.verified === true;
+    const title = direct ? "Opens this message in Gmail, in the account it was read from" : `Opens Gmail's search ${g.search} in the account this was read from. It does not open the message directly.`;
+    return mk("a", { className: "embtn emlink", href: url, target: "_blank", rel: "noopener noreferrer", textContent: GMAIL_LABEL, title });
+  }
+
+  // "Labels added" (docs/email-results.md): after Gmail labels were added (by a click or automatically), a short summary in the
+  // reply's normal flow, never inside Details: one line per label with its "Open in Gmail" link (Gmail opened at that label, in the
+  // account it was added in), and a plain note when some of it did not happen. Label names are the owner's own: textContent only.
+  function labelsNode(s, mk) {
+    const n = s.labels.length;
+    const box = mk("section", { className: "emailres emlabels", ariaLabel: "Labels added in Gmail" });
+    if (n) {
+      const head = n === 1 ? `Added the label "${s.labels[0].name}"` : `Added ${n} labels`;
+      const count = s.messages > 0 ? ` to ${s.messages} email${s.messages === 1 ? "" : "s"}.` : ".";
+      box.append(mk("div", { className: "emhead" }, mk("span", { className: "emtitle", textContent: `${head}${count}` })));
+      const list = mk("ul", { className: "emlist" });
+      for (const l of s.labels) {
+        const url = l.gmail ? safeUrl(l.gmail.url) : null;
+        const row = mk("li", { className: "emrow emlabel" }, mk("span", { className: "emlabelname", textContent: l.name }));
+        if (url) {
+          row.append(mk("span", { className: "emsep", textContent: " — ", ariaHidden: "true" }));
+          const a = mk("a", { className: "embtn emlink", href: url, target: "_blank", rel: "noopener noreferrer", textContent: GMAIL_LABEL, title: `Opens Gmail showing the emails labelled "${l.name}"` });
+          a.setAttribute("aria-label", `${l.name} — ${GMAIL_LABEL}`);
+          row.append(a);
+        }
+        list.append(row);
+      }
+      box.append(list);
+    }
+    if (s.note) box.append(mk("div", { className: "emnote", role: "note", textContent: s.note }));
+    return box;
   }
 
   function resultNode(r, m, mk, conv) {
@@ -50,7 +81,7 @@
     if (r.kind === "group") {
       const shown = r.items.length;
       head.append(mk("span", { className: "emtitle", textContent: `${r.query ? `"${r.query}"` : "Email"}: ${shown} shown${typeof r.total === "number" && r.total > shown ? ` of ${r.total}` : ""}${r.unreadIds && r.unreadIds.length ? ` · ${r.unreadIds.length} unread` : ""}` }));
-      const g = gmailControl(mk, r.search, "Open search in Gmail", status);
+      const g = gmailControl(mk, r.search, status);
       if (g) head.append(g);
     } else head.append(mk("span", { className: "emtitle", textContent: "Email" }));
     box.append(head);
@@ -148,7 +179,7 @@
         row.mark = btn;
         actions.append(btn);
       }
-      const g = caps.openInGmail || (it.gmail && it.gmail.search) ? gmailControl(mk, it.gmail, "Search in Gmail", status) : null;
+      const g = caps.openInGmail || (it.gmail && it.gmail.search) ? gmailControl(mk, it.gmail, status) : null;
       if (g) actions.append(g);
       list.append(li);
     }
@@ -164,8 +195,11 @@
   }
 
   function parts(m, mk, conv) {
-    if (!m || !Array.isArray(m.email) || !conv || !conv.id) return [];
-    return m.email.filter((r) => r && typeof r.key === "string" && Array.isArray(r.items)).map((r) => ({ key: `email:${r.key}`, sig: JSON.stringify(r), build: () => resultNode(r, m, mk, conv) }));
+    if (!m || !conv || !conv.id) return [];
+    const out = Array.isArray(m.email) ? m.email.filter((r) => r && typeof r.key === "string" && Array.isArray(r.items)).map((r) => ({ key: `email:${r.key}`, sig: JSON.stringify(r), build: () => resultNode(r, m, mk, conv) })) : [];
+    const s = m.labelsAdded;
+    if (s && Array.isArray(s.labels) && (s.labels.length || s.note)) out.push({ key: "email:labels", sig: JSON.stringify(s), build: () => labelsNode(s, mk) });
+    return out;
   }
 
   globalThis.orbitEmail = { parts, safeUrl };

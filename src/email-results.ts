@@ -21,9 +21,10 @@ const KEY = /^[0-9a-f]{16}$/;
 const MAX_ITEMS = 25;
 
 export type GmailLink = {
-  // "search": `url` runs Gmail's search (the message's exact Message-ID, or a group's label/search) and is labelled as a search.
+  // "search": `url` runs Gmail's search (the message's exact Message-ID, or a group's label/search); its supporting text says so.
   // "message": `url` opens that exact message through a direct route that was validated (VALIDATED_DIRECT_ROUTE); never a guess.
-  kind: "search" | "message";
+  // "label": `url` opens Gmail at one of the owner's labels, by its exact name (gmailLabelLink). Every kind is labelled "Open in Gmail".
+  kind: "search" | "message" | "label";
   // The link, in the account it was read from. Absent when it cannot be trusted (another account, no address).
   url?: string;
   // The search, to paste into Gmail's search box by hand: always given when known.
@@ -83,6 +84,52 @@ export function gmailSearchLink(address: string | undefined, search: string): Gm
   u.searchParams.set("authuser", address);
   u.hash = `search/${encodeURIComponent(search)}`;
   return { kind: "search", url: u.toString(), search, verified: false };
+}
+
+// One of the owner's own labels, by its exact name as Gmail lists it (a label a confirmed change just put on messages): Gmail's own
+// label view, `#label/<name>` (the route Gmail itself uses when a label is picked in its sidebar; a nested label keeps its "/",
+// encoded, and a space is "+", as Gmail writes it), in the account `address` (undefined: not the connected account, so no link).
+// `search` is the same label as a search to paste by hand. Nothing here is guessed: the name is the one Gmail confirmed.
+export function gmailLabelLink(address: string | undefined, name: string): GmailLink {
+  const search = `label:"${name.replace(/["\\]/g, "")}"`;
+  if (!address || !name) return { kind: "label", search, verified: false };
+  const u = new URL("/mail/", GMAIL_ORIGIN);
+  u.searchParams.set("authuser", address);
+  u.hash = `label/${encodeURIComponent(name).replace(/%20/g, "+")}`;
+  return { kind: "label", url: u.toString(), search, verified: false };
+}
+
+// ---- Labels added (docs/email-results.md, "Labels added") -------------------------------------------------------------------
+//
+// The short summary under a reply after Gmail labels were added (by a click or automatically): one entry per distinct label Gmail
+// shows on at least one of the messages, each with its "Open in Gmail" link, and a plain note when some of it did not happen. Built
+// at view time from the reply's confirmed label cards' recorded outcome only, for everyone who sees the reply (it is not the card,
+// which stays in the admin's Details). A label is linked only in the account it was added in, when that is the one connected now.
+export type LabelsAdded = { labels: { name: string; gmail?: GmailLink }[]; messages: number; note?: string };
+type LabelCardLike = { kind: string; state: string; action?: string; outcome?: { labels?: Record<string, number>; applied?: string[]; account?: string } };
+export function labelsAddedOf(cards: readonly LabelCardLike[], address: string | undefined): LabelsAdded | undefined {
+  const current = address ? accountKeyOf(address) : undefined;
+  const adds = cards.filter((c) => c.kind === "email_labels" && c.state === "confirmed" && c.action === "add" && Array.isArray(c.outcome?.applied));
+  if (!adds.length) return undefined;
+  const seen = new Map<string, { name: string; gmail?: GmailLink }>();
+  let messages = 0, missed = 0, notCreated = 0, none = 0;
+  for (const c of adds) {
+    const n = c.outcome!.labels ?? {};
+    const num = (k: string) => (typeof n[k] === "number" && n[k]! > 0 ? n[k]! : 0);
+    messages += num("changed") + num("already");
+    missed += num("failed") + num("unverified") + num("unknown") + num("notAttempted") + num("notFound");
+    notCreated += num("notCreated");
+    const applied = c.outcome!.applied!;
+    if (!applied.length) none++;
+    const same = current !== undefined && c.outcome!.account === current;
+    for (const name of applied) if (!seen.has(name)) seen.set(name, same ? { name, gmail: gmailLabelLink(address, name) } : { name });
+  }
+  const notes = [
+    notCreated ? `${notCreated === 1 ? "A new label" : "Some new labels"} couldn't be made, so ${notCreated === 1 ? "it wasn't" : "they weren't"} added.` : "",
+    missed ? `${missed} email${missed === 1 ? "" : "s"} couldn't be labelled. Check ${missed === 1 ? "it" : "them"} in Gmail, or ask me to try again.` : "",
+    !seen.size && !notCreated && !missed && none ? "The labels weren't added. Check Gmail, or ask me to try again." : "",
+  ].filter(Boolean);
+  return { labels: [...seen.values()], messages, ...(notes.length ? { note: notes.join(" ") } : {}) };
 }
 
 // ---- one message: a direct route or the search ------------------------------------------------------------------------------

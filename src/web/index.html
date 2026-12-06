@@ -904,6 +904,8 @@
   .emailres .emfrom { font-weight: 600; overflow-wrap: anywhere; }
   .emailres .emwhen { color: var(--muted); font-size: var(--text-xs); }
   .emailres .emsubj { overflow-wrap: anywhere; }
+  .emailres .emlabel { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; }
+  .emailres .emlabelname { font-weight: 600; overflow-wrap: anywhere; }
   .emailres .embadge { font-size: var(--text-xs); color: var(--muted); border: 1px solid var(--line); border-radius: var(--radius-pill); padding: 0 6px; }
   .emailres .embadge.unread { color: var(--fg); font-weight: 600; }
   .emailres .emactions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; align-items: center; }
@@ -1842,8 +1844,8 @@
     const ops = p.kind === "ops_admin" || sysop || vault || ws || mail || mread || esend;
     const job = jobCardCopy(p);
     if (!ok && esend && verb === "confirm") return String(body.error || "Not sent.");
-    if (!ok) return `${verb === "confirm" ? (job ? job.failed : ops ? (mread ? "Not marked" : mail ? "Not changed" : ws ? "Not done" : vault ? "Not saved" : "Not dispatched") : steer ? "Steer failed" : "Launch failed") : "Not cancelled"}: ${body.error}`;
-    return verb === "cancel" ? (job ? job.cancelled : "Cancelled. Nothing was sent.") : esend ? `Gmail accepted the email for delivery (send ${String(body.opId).slice(0, 8)}, ${body.recipients} recipient${body.recipients === 1 ? "" : "s"}). That is not proof of delivery; it is in Gmail's Sent folder, and any bounce arrives in your inbox.` : mread ? String(body.note || body.outcome || "Done.") : mail ? String(body.message || "Confirmed; no result was reported. Check Gmail before assuming anything changed.") : ws && String(p.action).startsWith("ws_") ? String(body.message || body.status || "Done.") : ws ? (p.action === "exec" ? `Accepted as run ${body.opId} (${body.state}). Nothing is verified yet: ask ORBIT for its status.` : `Written: ${body.path} is now version ${String(body.version).slice(7, 19)}.`) : vault ? `Committed and pushed. ORBIT read the remote branch back: it points at commit ${String(body.commit).slice(0, 7)}.` : ops ? "Dispatched to the server helper. This is NOT verified yet: ORBIT will report the verified result when it has it (ask it for the operations)." : steer ? `Update queued for ${body.steered} (steer ${body.steer.n}); it reads it at its next check-in.` : `Launched job ${body.id}${body.launch?.sessionUrl ? " · " + body.launch.sessionUrl : ""}. Ask ORBIT for its status.`;
+    if (!ok) return `${verb === "confirm" ? (job ? job.failed : ops ? (mread ? "Not marked" : mail ? "Labels not changed" : ws ? "Not done" : vault ? "Not saved" : "Not dispatched") : steer ? "Steer failed" : "Launch failed") : "Not cancelled"}: ${body.error}`;
+    return verb === "cancel" ? (job ? job.cancelled : "Cancelled. Nothing was sent.") : esend ? `Gmail accepted the email for delivery (send ${String(body.opId).slice(0, 8)}, ${body.recipients} recipient${body.recipients === 1 ? "" : "s"}). That is not proof of delivery; it is in Gmail's Sent folder, and any bounce arrives in your inbox.` : mread ? String(body.note || body.outcome || "Done.") : mail ? (body.verified === false ? "Partly done: some emails couldn't be labelled. Check Gmail, or ask me to try again." : body.verified === true ? "Done. Your Gmail labels are updated." : "Sent to Gmail, but no result came back. Check Gmail before assuming anything changed.") : ws && String(p.action).startsWith("ws_") ? String(body.message || body.status || "Done.") : ws ? (p.action === "exec" ? `Accepted as run ${body.opId} (${body.state}). Nothing is verified yet: ask ORBIT for its status.` : `Written: ${body.path} is now version ${String(body.version).slice(7, 19)}.`) : vault ? `Committed and pushed. ORBIT read the remote branch back: it points at commit ${String(body.commit).slice(0, 7)}.` : ops ? "Dispatched to the server helper. This is NOT verified yet: ORBIT will report the verified result when it has it (ask it for the operations)." : steer ? `Update queued for ${body.steered} (steer ${body.steer.n}); it reads it at its next check-in.` : `Launched job ${body.id}${body.launch?.sessionUrl ? " · " + body.launch.sessionUrl : ""}. Ask ORBIT for its status.`;
   }
   // </proposal-result>
   function showProposal(el, p, after) {
@@ -1873,9 +1875,11 @@
     const dups = (p.duplicates || []).map((d) => Object.assign(document.createElement("div"), { className: "dup", textContent: `Possible duplicate: this brief is ${Math.round(d.similarity * 100)}% similar to job ${d.job} (${d.state}), launched ${d.launchedAt || "recently"}. Check before confirming.` }));
     // The answer replaces the buttons; a keyboard user who pressed one lands on the answer instead of the page body.
     let hadFocus = false;
-    const done = (text) => {
+    const done = (text, settled) => {
       const result = Object.assign(document.createElement("div"), { textContent: text, tabIndex: -1 });
-      box.replaceChildren(head, ...lead, result, body);
+      // A settled Gmail label change is not drawn inline any more (docs/email-results.md, "Settled label changes"): only the answer
+      // stays until the refresh moves the card into the post's Details (admin) or removes it.
+      if (settled && mail) { result.setAttribute("role", "status"); box.replaceChildren(result); } else box.replaceChildren(head, ...lead, result, body);
       if (hadFocus) result.focus({ preventScroll: true });
       if (after) after();
     };
@@ -1888,7 +1892,7 @@
           ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ digest: p.digest }) }
           : { method: "POST" });
         const body = await res.json();
-        done(proposalResultText(p, verb, res.ok, body));
+        done(proposalResultText(p, verb, res.ok, body), res.ok);
       } catch { done("ORBIT did not answer."); }
     };
     const confirm = Object.assign(document.createElement("button"), { type: "button", textContent: job ? job.primary : esend ? "Confirm and send" : "Confirm" });
@@ -2083,6 +2087,8 @@
       // (The pressed button was disabled while the request ran, which drops its focus to the page body.)
       const hadFocus = node.contains(document.activeElement) || document.activeElement === document.body;
       node.querySelector(".pactions")?.remove();
+      // A settled Gmail label change is not drawn inline any more: only the answer stays until the refresh (docs/email-results.md).
+      if (card.kind === "email_labels" && problem.className === "cardstate") { problem.setAttribute("role", "status"); node.replaceChildren(problem); }
       if (hadFocus) { problem.tabIndex = -1; problem.focus({ preventScroll: true }); }
       if (after) after();
     });
@@ -2144,7 +2150,7 @@
     // Photos waiting in the tray belong to the thread they were uploaded into: switching threads drops them (unsent uploads expire).
     if (switched && chatTray && chatTray.count()) chatTray.clear();
     const byId = new Map(view.cards.map((c) => [c.id, c]));
-    const cardSpec = (id) => { const c = byId.get(id); return c ? { sig: JSON.stringify(c), open: c.state === "open", build: () => renderCard(c, view.id) } : null; };
+    const cardSpec = (id) => { const c = byId.get(id); return c ? { sig: JSON.stringify(c), open: c.state === "open", details: c.details === true && c.state !== "open", build: () => renderCard(c, view.id) } : null; };
     const specs = [];
     if (pendingNotice) { const n = pendingNotice; specs.push({ key: "notice", sig: JSON.stringify(n), build: () => noticeBanner(n) }); }
     if (view.task) { const t = view.task; specs.push({ key: "task", sig: JSON.stringify(t), build: () => taskBanner(t, view.id) }); }
@@ -5047,7 +5053,7 @@
     parts.push(...galleryParts(m, mk, galleryBase));
     // Typed email results (src/web/email.js): data from the reply's email tool calls, with their actions. Never inside Details.
     const emailUi = typeof globalThis !== "undefined" ? globalThis.orbitEmail : undefined;
-    if (emailUi && conv && Array.isArray(m.email) && m.email.length) parts.push(...emailUi.parts(m, mk, conv));
+    if (emailUi && conv && ((Array.isArray(m.email) && m.email.length) || m.labelsAdded)) parts.push(...emailUi.parts(m, mk, conv));
     const mem = m.memory && m.memory.length ? ` · memory: ${m.memory.join(", ")}` : "";
     const failed = m.status === "error" || m.status === "interrupted";
     const tag = failed ? `${m.status}: ${m.error || ""}` : m.role === "assistant" && m.provenance ? `${m.provenance} · ${m.source}${mem}` : "";
@@ -5067,13 +5073,14 @@
     // A task post's cards (`m.task`, explicit provenance from the server: a task's session or a supervisor-wake turn) are task
     // execution, status and proposal cards: they go inside the post's Details (closed), never inline. A card that waits for a
     // decision gets a compact cue in the normal flow that opens Details at that card, so the approver can still act on it. Every
-    // other post keeps its cards in the normal flow.
+    // other post keeps its cards in the normal flow, except a settled Gmail label-change card (`details`, set by the server only
+    // for the admin role; everyone else never receives one): it goes inside the post's Details in any post, never inline.
     const taskPost = m.task === "session" || m.task === "wake";
     const waiting = [];
     for (const id of m.cards || []) {
       const c = cardSpec && cardSpec(id);
       if (!c) continue;
-      if (!taskPost) { parts.push({ key: `card:${id}`, sig: c.sig, build: c.build }); continue; }
+      if (!taskPost && !c.details) { parts.push({ key: `card:${id}`, sig: c.sig, build: c.build }); continue; }
       if (c.open) waiting.push(id);
       parts.push({ key: `card:${id}`, meta: true, sig: c.sig, build: () => { const n = c.build(); n.dataset.card = id; return n; } });
     }
@@ -5431,7 +5438,7 @@
       const cardSpec = (id) => {
         const card = byId.get(id);
         if (!card) return null;
-        return { sig: JSON.stringify(card), open: card.state === "open", build: () => {
+        return { sig: JSON.stringify(card), open: card.state === "open", details: card.details === true && card.state !== "open", build: () => {
           if (card.state !== "open") return renderCard(card, null);
           const holder = el("div", { className: "cardwrap" });
           // A waiting card in the Assistant (and so on Home) is drawn from its description too, like a session's.

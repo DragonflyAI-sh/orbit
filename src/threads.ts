@@ -115,7 +115,9 @@ export type Card = {
   // What the confirmation produced: ids that point into the authoritative records, never a claim of success.
   // `labels`: a confirmed Gmail label change, per-message outcome counts (src/email-labels.ts); only "changed" was read back from Gmail.
   // A change that created labels also counts them: `created` and `reused` were listed by Gmail; `notCreated` were refused or unverified.
-  outcome?: { jobId?: string; opId?: string; steerN?: number; commit?: string; httpStatus?: number; error?: string; labels?: Record<string, number> };
+  // `applied`, `account` (a Gmail label "add"): the label names Gmail shows on at least one of the messages (never the automatic
+  // marker unless it was asked for), and the opaque key of the account they are in: for the reply's "Labels added" summary.
+  outcome?: { jobId?: string; opId?: string; steerN?: number; commit?: string; httpStatus?: number; error?: string; labels?: Record<string, number>; applied?: string[]; account?: string };
 };
 
 export type MessageStatus = "pending" | "done" | "error" | "interrupted";

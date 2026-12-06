@@ -477,9 +477,15 @@ test("server, ORBIT: the card previews the creation; wrong digest and non-owner 
   assert.deepEqual(fake.creates, ["ORBIT", "ORBIT/Needs reply"]);
   assert.equal((await x.api(`/chat/proposals/${card.id}/confirm`, "POST", { digest: card.digest })).status, 409, "single use");
   assert.deepEqual(fake.creates, ["ORBIT", "ORBIT/Needs reply"]);
-  const settled = (await x.api(`/threads/${t.id}`)).data.thread.cards.find((c: any) => c.id === card.id);
-  assert.equal(settled.state, "confirmed");
-  assert.deepEqual([settled.outcome.labels.created, settled.outcome.labels.changed], [2, 1]);
+  // A standard install (not the admin role): the settled label card and every reference to it are removed from the view
+  // (docs/email-results.md, "Settled label changes"); the reply keeps a short summary of the label added, without the marker.
+  const view = (await x.api(`/threads/${t.id}`)).data.thread;
+  assert.equal(view.cards.find((c: any) => c.id === card.id), undefined);
+  assert.doesNotMatch(JSON.stringify(view), new RegExp(card.id));
+  const reply = view.messages.at(-1);
+  assert.deepEqual(reply.labelsAdded.labels.map((l: any) => l.name), ["ORBIT/Needs reply"], "the automatic ORBIT marker is not listed");
+  assert.equal(reply.labelsAdded.messages, 1);
+  assert.equal(new URL(reply.labelsAdded.labels[0].gmail.url).hash, "#label/ORBIT%2FNeeds+reply");
 });
 
 test("server, Nova: creation-only card; cancel creates nothing; an instance with no namespace gets no card", async () => {
@@ -542,11 +548,15 @@ test("web card: shows the exact labels to create and messages as text (no markup
     assert.deepEqual(fake.creates, []);
     await page.click("#log .proposal button:not(.cancel)");
     // The answer replaces the buttons; a thread poll may instead redraw the card from its settled record. Either says what Gmail listed.
-    await page.waitForFunction(() => /Created "ORBIT" and "ORBIT\/Needs reply"|Labels: 2 created/.test(document.getElementById("log")?.textContent ?? ""));
+    // The answer is a short, friendly line; the refresh then takes the settled card out of this standard install's view and the reply
+    // shows what was added, with its Gmail link (docs/email-results.md, "Labels added").
+    await page.waitForFunction(() => /Done\. Your Gmail labels are updated\.|Added the label "ORBIT\/Needs reply"/.test(document.getElementById("log")?.textContent ?? ""));
     assert.equal(await page.evaluate(() => (window as any).__pwned), undefined);
     assert.deepEqual(fake.creates, ["ORBIT", "ORBIT/Needs reply"]);
     await page.reload();
-    await page.waitForFunction(() => /Labels: 2 created, 0 already existed/.test(document.getElementById("log")?.textContent ?? ""));
+    await page.waitForFunction(() => /Added the label "ORBIT\/Needs reply" to 1 email\./.test(document.getElementById("log")?.textContent ?? ""));
+    assert.equal(await page.evaluate(() => document.querySelectorAll("#log .proposal, #log .cardwrap").length), 0, "no settled card on a standard install");
+    assert.equal(await page.textContent("#log .emlabels a"), "Open in Gmail");
   } finally {
     await page.close();
   }

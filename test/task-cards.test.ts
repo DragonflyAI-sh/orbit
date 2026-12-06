@@ -282,7 +282,8 @@ for (const mode of ["a2ui", "classic"] as const) {
     assert.doesNotMatch(await cue.textContent(), /SYNTH|orbit|routine/i, "the cue carries no card or admin detail");
     // The email result is not a task card: it stays inline and visible.
     assert.equal(await page.$eval(`${row(sel, 1)} .emailres`, (e: Element) => e.closest("details") === null && (e as HTMLElement).offsetParent !== null), true);
-    assert.equal(await page.$eval(`${row(sel, 1)} .emailres a`, (a: Element) => a.textContent), "Search in Gmail", "a search link says it is a search");
+    assert.equal(await page.$eval(`${row(sel, 1)} .emailres a`, (a: Element) => a.textContent), "Open in Gmail", "every Gmail navigation link is labelled Open in Gmail");
+    assert.match(await page.$eval(`${row(sel, 1)} .emailres a`, (a: Element) => a.getAttribute("title") ?? ""), /search/, "its supporting text says it opens a search");
     // Phone width: the cue does not widen the page.
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true);
     // The approver opens it from the cue with the keyboard: Details opens at the waiting card, focus on it, and Confirm works.
