@@ -44,7 +44,7 @@ import { parseJob } from "./schedule.ts";
 import type { Watch } from "./watch.ts";
 import { findDuplicates, withDuplicateWarning } from "./duplicates.ts";
 import { cardSurface, proposalActionOf } from "./a2ui.ts";
-import { channelCard, type ChannelCard, type ChannelDecide, type ChannelOutcome } from "./channel-cards.ts";
+import { channelCard, settledChannelCard, type ChannelCard, type ChannelDecide, type ChannelOutcome } from "./channel-cards.ts";
 import { cardActivity, messageEvents, parseRunInput, proposalResult, runError, runFinished, runStarted, sse, SSE_KEEPALIVE, type AguiEvent } from "./agui.ts";
 import { withAutoRun, type AutoSettle } from "./auto-run.ts";
 import { routineInfo, withBuildRouting, type RoutingConfig } from "./build-routing.ts";
@@ -112,9 +112,9 @@ import { supervisorWake, WAKE_MAX_ROUNDS, wakeFile } from "./task-wake.ts";
 import type { SupervisorWake, WakeBackend, WakeTurn } from "./task-wake.ts";
 import type { TaskScheduler } from "./task-scheduler.ts";
 import { taskVaultSync } from "./task-vault.ts";
-import { emailResultsOf, EmailActionRefusal, gmailSearchLink, messageSearch, pinAction } from "./email-results.ts";
+import { emailResultsOf, EmailActionRefusal, gmailSearchLink, labelsAddedOf, messageSearch, pinAction } from "./email-results.ts";
 import type { EmailEnv } from "./email-results.ts";
-import { diagnosticsAllowed, privilegedCard, taskProvenanceOf, withoutDiagnostics, withoutPrivilegedCards } from "./post-details.ts";
+import { diagnosticsAllowed, placeSettledCards, privilegedCard, settledDetailCard, taskProvenanceOf, withoutCards, withoutDiagnostics, withoutPrivilegedCards } from "./post-details.ts";
 import type { TaskVaultPort } from "./task-vault.ts";
 
 export const STALE_AFTER_MS = 5 * 60 * 1000;
@@ -718,8 +718,11 @@ export function buildServer({
     const task = taskProvenanceOf({ messages: c.messages });
     const messages = c.messages.map(({ calls, gallery, ...m }) => {
       const galleries = gallery?.length ? display.galleries(assistantSessionId(), safeGalleries(gallery)) : undefined;
-      const email = integrations && m.role === "assistant" ? emailResultsOf(calls, emailEnv()) : [];
-      const v = { ...m, ...(calls ? { calls: calls.map(({ output, ...x }) => ({ ...x, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}), ...(email.length ? { email } : {}), ...(task ? { task } : {}) };
+      const env = integrations && m.role === "assistant" ? emailEnv() : undefined;
+      const email = env ? emailResultsOf(calls, env) : [];
+      // Labels added by this reply's confirmed label cards (src/email-results.ts labelsAddedOf): for everyone who sees the reply.
+      const labelsAdded = env && m.cards?.length ? labelsAddedOf(c.cards.filter((x) => m.cards!.includes(x.id)), env.address) : undefined;
+      const v = { ...m, ...(calls ? { calls: calls.map(({ output, ...x }) => ({ ...x, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}), ...(email.length ? { email } : {}), ...(labelsAdded ? { labelsAdded } : {}), ...(task ? { task } : {}) };
       return viewDiagnostics ? v : withoutDiagnostics(v);
     });
     // Each card carries its A2UI surface, as a session's cards do (src/thread-service.ts `view`), so a client that draws cards from
@@ -729,7 +732,9 @@ export function buildServer({
       return { ...card, live, a2ui: cardSurface(card, live) };
     });
     // Privileged execution cards are for the admin role only (src/post-details.ts withoutPrivilegedCards).
-    const shown = viewDiagnostics ? { cards, messages } : withoutPrivilegedCards(cards, messages);
+    const allowed = viewDiagnostics ? { cards, messages } : withoutPrivilegedCards(cards, messages);
+    // Settled Gmail label-change cards (src/post-details.ts placeSettledCards): in Details for the admin role, else removed.
+    const shown = placeSettledCards(allowed.cards, allowed.messages, viewDiagnostics);
     return {
       seq: c.seq,
       id: c.id,
@@ -1292,8 +1297,14 @@ export function buildServer({
   };
   // The cards of a reply that still wait for the owner, as a channel shows them: those it may confirm there (with buttons), and how
   // many it may not (they wait on the web page).
+  // A stored card of the Assistant as a channel may see it: the stored card itself (src/thread-service.ts cardView, so a card the page
+  // shows only in Details is still answered there), and, as in the views, never a privileged execution card outside the admin role.
+  const channelCardOf = (cardId: string) => {
+    const c = asvc.cardView(cardId);
+    return c && (viewDiagnostics || !privilegedCard(c.kind)) ? c : undefined;
+  };
   const channelWaiting = (cardIds: string[]): { cards: ChannelCard[]; webOnly: number } => {
-    const open = (asvc.view(ASSISTANT_ID)?.cards ?? []).filter((c) => cardIds.includes(c.id) && c.state === "open" && proposals.peek(c.id));
+    const open = cardIds.map((id) => channelCardOf(id)).filter((c): c is NonNullable<typeof c> => Boolean(c && c.state === "open" && proposals.peek(c.id)));
     const shown = open.map((c) => (c.a2ui ? channelCard(c, c.a2ui) : undefined));
     const cards = shown.filter((c): c is ChannelCard => Boolean(c?.buttons.length));
     return { cards, webOnly: open.length - cards.length };
@@ -1375,7 +1386,7 @@ export function buildServer({
     return status >= 300 ? { outcome: "already", text: `Already handled: it did not complete${why}. Nothing was done again.` } : { outcome: "already", text: "Already done. Nothing was done again." };
   };
   const channelDecide: ChannelDecide = async (cardId, verb) => {
-    const view = () => asvc.view(ASSISTANT_ID)?.cards.find((c) => c.id === cardId);
+    const view = () => channelCardOf(cardId);
     const card = /^[0-9a-f-]{36}$/.test(cardId) ? view() : undefined;
     if (!card || !card.a2ui) return { ok: false, text: "That card is not part of this conversation. Nothing was done." };
     const shown = channelCard(card, card.a2ui);
@@ -1383,6 +1394,8 @@ export function buildServer({
     const after = () => {
       const c = view();
       if (!c?.a2ui) return {};
+      // A settled Gmail label-change card is not mirrored: the channel's message keeps one neutral line, never the card's data.
+      if (settledDetailCard(c)) return { card: settledChannelCard(c), open: false };
       const now = channelCard(c, c.a2ui);
       return { card: { ...now, buttons: [] }, open: c.state === "open" && now.buttons.length === 2 };
     };
@@ -1421,8 +1434,9 @@ export function buildServer({
     return { ok: false, outcome: "failed", text: /^(Not |Outcome )/.test(error) ? error : `Not done${error ? `: ${error}` : "."}`, ...after() };
   };
   channelDecide.status = (cardId) => {
-    const card = /^[0-9a-f-]{36}$/.test(cardId) ? asvc.view(ASSISTANT_ID)?.cards.find((c) => c.id === cardId) : undefined;
+    const card = /^[0-9a-f-]{36}$/.test(cardId) ? channelCardOf(cardId) : undefined;
     if (!card || !card.a2ui) return { open: false, settled: false, text: "That card is not part of this conversation. Nothing was done." };
+    if (settledDetailCard(card)) return { open: false, settled: true, ...alreadyAnswer(card), card: settledChannelCard(card) };
     const now = channelCard(card, card.a2ui);
     if (card.state !== "open") return { open: false, settled: true, ...alreadyAnswer(card), card: { ...now, buttons: [] } };
     if (!now.buttons.length) return { open: false, settled: false, text: "This one is confirmed on the web page only. Nothing was done." };
@@ -2527,14 +2541,17 @@ export function buildServer({
           const r = proposalsEnabled ? await decideProposal(x.interruptId, confirming, async () => x.payload, gate, () => identify(req)) : { code: 503, body: { error: "Confirmations are not enabled on this install." } };
           if (r !== SENT) emit(proposalResult(x.interruptId, confirming, r.code, r.body));
           const card = svc.view(id)?.cards.find((c) => c.id === x.interruptId);
-          const shown = card ? cardActivity(card) : undefined;
+          // AG-UI has no admin-only Details disclosure: a settled Gmail label-change card is never sent (src/post-details.ts).
+          const shown = card && !settledDetailCard(card) ? cardActivity(card) : undefined;
           if (shown) emit(shown);
         }
         if (run.text !== undefined) {
           const before = thread.messages.length;
           const prep = await prepare(isOwner, run.text, "chat", chatSessionId(id));
           const out = await svc.turn(id, run.text, { notes: prep.notes, memory: prep.used, limits: prep.current, tools: prep.offered, allow: allowAgent(isOwner), isOwner });
-          for (const e of messageEvents(out.thread.messages.slice(before), out.thread.cards)) emit(e);
+          // Without settled Gmail label-change cards or any reference to them: AG-UI has no admin-only disclosure to put them in.
+          const sent = withoutCards(out.thread.cards, out.thread.messages.slice(before), settledDetailCard);
+          for (const e of messageEvents(sent.messages, sent.cards)) emit(e);
           if (out.error) {
             emit(runError(out.error, "turn_failed"));
             return;

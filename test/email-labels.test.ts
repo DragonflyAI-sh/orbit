@@ -302,10 +302,14 @@ test("server, standard install: the owner confirms with the digest; no write bef
   const again = await x.api(`/chat/proposals/${card.id}/confirm`, "POST", { digest: card.digest });
   assert.equal(again.status, 409, "single use");
   assert.equal(fake.stores.length, 2);
+  // A standard install is not the admin role: the settled card is removed with every reference (docs/email-results.md,
+  // "Settled label changes"); the reply keeps the short "Labels added" summary.
   const view = await x.api(`/threads/${t.id}`);
-  const settled = view.data.thread.cards.find((c: any) => c.id === card.id);
-  assert.equal(settled.state, "confirmed");
-  assert.equal(settled.outcome.labels.changed, 2);
+  assert.equal(view.data.thread.cards.find((c: any) => c.id === card.id), undefined);
+  assert.doesNotMatch(JSON.stringify(view.data), new RegExp(card.id));
+  const reply = view.data.thread.messages.at(-1);
+  assert.deepEqual(reply.labelsAdded.labels.map((l: any) => l.name), ["Clients"]);
+  assert.equal(reply.labelsAdded.messages, 2);
 });
 
 test("server: cancel spends the proposal and nothing is written", async () => {

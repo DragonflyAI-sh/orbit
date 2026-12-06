@@ -41,10 +41,29 @@ export function taskProvenanceOf(o: { taskSession?: boolean; messages: readonly 
 // read, email sends) stay for the owner, who must be able to act on them.
 export const privilegedCard = (kind: string): boolean => isAdminProposalKind(kind);
 export function withoutPrivilegedCards<C extends { id: string; kind: string }, M extends { cards?: string[] }>(cards: readonly C[], messages: readonly M[]): { cards: C[]; messages: M[] } {
-  const hidden = new Set(cards.filter((c) => privilegedCard(c.kind)).map((c) => c.id));
+  return withoutCards(cards, messages, (c) => privilegedCard(c.kind));
+}
+
+// ---- Settled Gmail label-change cards (docs/email-results.md, "Settled label changes") -------------------------------------------
+//
+// A Gmail label-change card (kind "email_labels", e.g. "Add Gmail labels") that is no longer waiting (confirmed by a click or run
+// automatically by the confirmation policy, cancelled, expired or refused) is execution detail: in any post (a task's, the
+// Assistant's or an ordinary chat's) it goes only into that post's Details disclosure, and only for the admin role (the same
+// authority as diagnostics, above). The reply's text and its typed email results stay in view for everyone.
+// - admin: the card stays in the view, marked `details: true`; the page draws it inside the post's Details (closed), never inline.
+// - everyone else: the card and every reference to it are removed on the server, so no response or event carries one.
+// A card that still waits (state "open") is an owner decision: it is untouched and stays inline, with its own confirmation gates.
+// Surfaces with no admin-only disclosure (AG-UI, chat channels) never receive a settled one, whatever the role.
+export const settledDetailCard = (c: { kind: string; state: string }): boolean => c.kind === "email_labels" && c.state !== "open";
+export function withoutCards<C extends { id: string }, M extends { cards?: string[] }>(cards: readonly C[], messages: readonly M[], drop: (c: C) => boolean): { cards: C[]; messages: M[] } {
+  const hidden = new Set(cards.filter(drop).map((c) => c.id));
   if (!hidden.size) return { cards: [...cards], messages: [...messages] };
   return {
     cards: cards.filter((c) => !hidden.has(c.id)),
     messages: messages.map((m) => (m.cards?.some((id) => hidden.has(id)) ? { ...m, cards: m.cards.filter((id) => !hidden.has(id)) } : m)),
   };
+}
+export function placeSettledCards<C extends { id: string; kind: string; state: string }, M extends { cards?: string[] }>(cards: readonly C[], messages: readonly M[], admin: boolean): { cards: (C & { details?: true })[]; messages: M[] } {
+  if (!admin) return withoutCards(cards, messages, settledDetailCard);
+  return { cards: cards.map((c) => (settledDetailCard(c) ? { ...c, details: true as const } : c)), messages: [...messages] };
 }

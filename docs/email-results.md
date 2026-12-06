@@ -44,8 +44,50 @@ turn ("task execution").
   (`message.cards`), from every view served without diagnostics (thread and task-session views, the Assistant's chunks, AG-UI
   activities and interrupts, which are built from the view) and from the legacy `/chat` answer's `proposals` for a non-admin
   caller. Owner-facing decisions (`vault_edit`, `email_labels`, `email_mark_read`, `email_send`) stay, so the owner of a standard
-  install can still open Details and act on them; Details then holds only the cards, because the diagnostics were never sent. A
+  install can still open Details and act on them (a settled Gmail label change does not stay: see below); Details then holds only the cards, because the diagnostics were never sent. A
   standard install cannot confirm the privileged kinds anyway (docs/instance-roles.md).
+
+### Settled label changes (every post)
+
+A Gmail label-change card (`email_labels`, shown as "Add Gmail labels" or "Remove Gmail labels") that is no longer waiting
+(confirmed by a click, run automatically by the confirmation policy, cancelled, expired or refused) is execution detail in every
+post, not only a task's: an Assistant reply, a chat session reply or a task post. The rule is decided on the server
+(`src/post-details.ts` `settledDetailCard`, `placeSettledCards`) with the same authority as diagnostics:
+
+- **Admin role**: the card stays in the view with `details: true`, and the page draws it only inside that post's Details
+  disclosure, closed when drawn, on streaming, polls and reloads, in both renderers (A2UI and classic). It is never drawn inline.
+- **Everyone else**: the card and every reference to it (`cards` of the view, each message's `cards` ids) are removed from thread
+  views and Assistant chunks, so no response or event carries one.
+- **AG-UI and chat channels** have no admin-only disclosure, so they never carry a settled one, whatever the role: AG-UI sends
+  no activity for it, and a channel message that showed the waiting card is reduced to one neutral line ("Gmail label change")
+  plus the outcome.
+
+What stays in view for everyone: the reply's text (its summary of what changed) and the typed email results with their actions.
+A label card that still waits for the owner (`state: "open"`, for example with `ORBIT_AUTO_CONFIRM=off`) is untouched: inline,
+with its digest, Confirm and Cancel and every server-side gate. When the owner answers it, the page replaces it with the answer
+line only, and the next refresh moves the card into Details (admin) or removes it. A card the confirmation policy runs
+automatically is stored and claimed in the same synchronous step (`settleAuto`: `adopt`, then `claim`), so no view ever carries it
+as waiting. No policy, gate or other card kind changes.
+
+### Labels added (every reply, everyone who sees it)
+
+After Gmail labels were added to messages (by a click or automatically), the reply shows a short summary in its normal flow,
+outside Details, for everyone who sees the reply: "Added the label "Newsletters" to 3 emails." (or "Added 2 labels …"), then one
+line per distinct label with its **Open in Gmail** link, for example "Newsletters — Open in Gmail". It is built at view time
+(`src/email-results.ts` `labelsAddedOf`, as the message view's `labelsAdded`) from the reply's confirmed label cards' recorded
+outcome only, never from the reply's text:
+
+- **Which labels.** Only labels Gmail shows on at least one of the messages after the change (read back as changed, or already
+  there), by the exact name Gmail lists (`src/email-labels.ts` confirm, `applied`). The assistant's automatic marker ("ORBIT" or
+  "Nova") is not listed unless it was asked for as a label. Removals show no summary.
+- **Which link.** `gmailLabelLink`: Gmail's own origin, `authuser` set to the connected address, and Gmail's label view for that
+  exact name (`#label/<name>`, a nested label's "/" encoded, a space written "+", as Gmail writes it). A label is linked only when
+  the account it was added in (its opaque key, recorded with the outcome) is the one connected now; otherwise its name is shown
+  without a link. Nothing is guessed. This route is Gmail's own sidebar link for a label; it was not checked against a live mailbox
+  here (no live mailbox access).
+- **What didn't happen.** A short note in everyday words: emails that couldn't be labelled ("2 emails couldn't be labelled. Check
+  them in Gmail, or ask me to try again."), a new label that couldn't be made, or no label added at all. Technical detail (counts,
+  Gmail's answers) stays in the admin's Details.
 
 ## 2. Typed email results
 
@@ -70,7 +112,7 @@ the result, and never re-runs the search.
 | **Draft reply** | `POST /email/draft {…, id, body}` | the existing draft path (`email.draft`): a reply threaded under that message (`In-Reply-To`, `References`), saved in Gmail Drafts | sends |
 | **Mark as read** (one) | `POST /email/mark-read {…, ids: [id], scope: "one"}` | the existing `email_mark_read` proposal for that message, then the existing confirmation policy | marks anything else |
 | **Mark shown unread as read** (group) | `POST /email/mark-read {…, ids: unreadIds, scope: "unread"}` | the same, for exactly the ids the result showed as unread (all of them, no subset, no additions), at most 25 | widens to the mailbox or a new search |
-| **Search in Gmail** | a link | Gmail's search for that exact message's Message-ID in that account (below); a direct "Open in Gmail" only through a validated route | claims to open the message directly |
+| **Open in Gmail** | a link | Gmail's search for that exact message's Message-ID in that account (below), or a direct route only once one is validated | claims in its supporting text to open the message directly when it is a search |
 
 Mark as read follows docs/email-mark-read.md and docs/confirmations.md unchanged: the proposal re-reads the messages read-only and
 refuses anything stale; with the default policy it runs straight away through the same `settleAuto` path a tool call uses (card
@@ -97,9 +139,11 @@ server from trusted parts only:
 A Message-ID that is not one clean printable token gets neither link nor search. When no link can be trusted (stale account), the
 page offers the exact search to copy instead ("Copy Gmail search").
 
-Every link says what it is (`gmail.kind`): `"search"` (the Message-ID search above, or a group's label/search) or `"message"`. The
-page labels a search link "Search in Gmail" (a group's "Open search in Gmail") and says in its title that it does not open the
-message directly; only a `"message"` link with `verified: true` is labelled "Open in Gmail".
+Every link says what it is (`gmail.kind`): `"search"` (the Message-ID search above, or a group's label/search) or `"message"`. Every
+Gmail navigation link is labelled "Open in Gmail" (a message's and a group's alike). A search link's supporting text (its title,
+which is also its accessible description) says it opens Gmail's search and does not open the message directly; only a `"message"`
+link with `verified: true` says it opens that message. The label never changes which URL is used: that is the server's choice
+above. "Copy Gmail search" is unchanged.
 
 **Direct links to one message (not enabled).** A direct link would need a Gmail-native, account-bound locator from the connected
 provider, Gmail's IMAP `X-GM-MSGID` (Google, "Gmail IMAP Extensions"), and a Gmail web route for it that was validated in an

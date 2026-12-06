@@ -27,7 +27,7 @@
 // category labels later leaves it as a historical marker; the owner may remove it like any other own label.
 import { createHash } from "node:crypto";
 import type { ChatTool, Proposal, Proposals } from "./agent.ts";
-import { decodeMailboxName, encodeMailboxName, LabelRefusal, maskAddress } from "./email.ts";
+import { accountKeyOf, decodeMailboxName, encodeMailboxName, LabelRefusal, maskAddress } from "./email.ts";
 import type { EmailService, LabelChange, LabelChangeResult, LabelCreate, LabelOp, LabelOutcome } from "./email.ts";
 import { validLabelNamespace } from "./persona.ts";
 
@@ -367,9 +367,15 @@ export function emailLabeler(d: { mail: EmailService; proposals: Proposals; now?
       const retry = bad && r.created ? " Asking again is safe: labels that now exist are reused, never duplicated, and nothing was deleted." : "";
       const message = parts.join(" ") + retry;
       const firstProblem = parts.findIndex((x) => /NOT created|refused|NOT verified|may or may not|not attempted|no longer exist/.test(x));
+      // For the reply's short summary (docs/email-results.md, "Labels added"): the labels Gmail shows on at least one of the messages
+      // (read back as changed, or already there), by name, and the account they are in (its opaque key, never the address). The
+      // assistant's automatic marker is not one of them unless it was asked for as a label. Only for an "add" to messages.
+      const onSome = r.results.some((x) => x.outcome === "changed" || x.outcome === "already");
+      const applied = held.op === "add" && held.uids.length ? { applied: onSome ? [...new Set(held.labels.map(decodeMailboxName))] : [], account: accountKeyOf(held.address) } : {};
       return {
         code: 200,
         body: {
+          ...applied,
           labels: c,
           message,
           results: r.results,
