@@ -1032,6 +1032,12 @@
   .mfootbody { margin: 2px 0 0 4px; padding-left: 10px; border-left: 2px solid var(--line); overflow-wrap: anywhere; }
   .mfootbody > :first-child { margin-top: 0; }
   @media (pointer: coarse) { .mfoot > summary { min-height: 32px; } }
+  /* A task post's action-needed cue: its cards are inside Details; this line says a decision waits and opens Details at it. */
+  .taskcue { display: flex; flex-wrap: wrap; align-items: center; gap: 6px var(--space-2); margin-top: 6px; padding: 4px 8px; border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: var(--radius-sm); font-size: var(--text-sm); overflow-wrap: anywhere; }
+  .taskcuetext { font-weight: 600; }
+  .taskcuebtn { width: auto; margin: 0; min-height: 32px; }
+  .mfootbody > [data-card] { margin-top: 6px; font-size: var(--text-ui); color: var(--fg); white-space: normal; }
+  .taskcuebtn:focus-visible, .mfootbody [data-card]:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
   #astatus { padding: 0 var(--col-r) 0 var(--col-l); font-size: var(--text-sm); color: var(--muted); }
   #astatus:empty { display: none; }
   #astatus.bad { color: var(--danger); font-weight: 600; }
@@ -2138,7 +2144,7 @@
     // Photos waiting in the tray belong to the thread they were uploaded into: switching threads drops them (unsent uploads expire).
     if (switched && chatTray && chatTray.count()) chatTray.clear();
     const byId = new Map(view.cards.map((c) => [c.id, c]));
-    const cardSpec = (id) => { const c = byId.get(id); return c ? { sig: JSON.stringify(c), build: () => renderCard(c, view.id) } : null; };
+    const cardSpec = (id) => { const c = byId.get(id); return c ? { sig: JSON.stringify(c), open: c.state === "open", build: () => renderCard(c, view.id) } : null; };
     const specs = [];
     if (pendingNotice) { const n = pendingNotice; specs.push({ key: "notice", sig: JSON.stringify(n), build: () => noticeBanner(n) }); }
     if (view.task) { const t = view.task; specs.push({ key: "task", sig: JSON.stringify(t), build: () => taskBanner(t, view.id) }); }
@@ -5014,7 +5020,8 @@
     });
   }
   // Diagnostic metadata parts (`meta: true`: the provenance/model/memory tag, tool calls) go into the message's Details
-  // footer (detailsFooter); the body, photos, galleries, warnings, errors and cards never do.
+  // footer (detailsFooter); the body, photos, galleries, warnings, errors and email results never do, nor the cards of a post that
+  // is not a task post (a task post's cards do, with a cue: rawMessageParts).
   function messageParts(m, mk, cardSpec, photoUrl, galleryBase, conv) {
     return detailsFooter(rawMessageParts(m, mk, cardSpec, photoUrl, galleryBase, conv), m, mk);
   }
@@ -5057,8 +5064,40 @@
       const rows = m.calls.map((c) => `${c.ok ? "✓" : c.outcomeUnknown ? "?" : "✗"} ${c.name}(${String(c.arguments).slice(0, 120)}) [${callState(c)}] ${String(c.summary).slice(0, 160)}`);
       parts.push({ key: "calls", meta: true, sig: JSON.stringify(rows), build: () => mk("span", { className: "calls" }, `Tool calls (${rows.length}):`, ...rows.map((r) => mk("div", { textContent: r }))) });
     }
-    for (const id of m.cards || []) { const c = cardSpec && cardSpec(id); if (c) parts.push({ key: `card:${id}`, sig: c.sig, build: c.build }); }
+    // A task post's cards (`m.task`, explicit provenance from the server: a task's session or a supervisor-wake turn) are task
+    // execution, status and proposal cards: they go inside the post's Details (closed), never inline. A card that waits for a
+    // decision gets a compact cue in the normal flow that opens Details at that card, so the approver can still act on it. Every
+    // other post keeps its cards in the normal flow.
+    const taskPost = m.task === "session" || m.task === "wake";
+    const waiting = [];
+    for (const id of m.cards || []) {
+      const c = cardSpec && cardSpec(id);
+      if (!c) continue;
+      if (!taskPost) { parts.push({ key: `card:${id}`, sig: c.sig, build: c.build }); continue; }
+      if (c.open) waiting.push(id);
+      parts.push({ key: `card:${id}`, meta: true, sig: c.sig, build: () => { const n = c.build(); n.dataset.card = id; return n; } });
+    }
+    if (waiting.length) parts.push(taskCue(waiting, mk));
     return parts;
+  }
+  // The action-needed cue of a task post: one line and one button, no card content. The button opens the post's Details and moves
+  // focus to the first waiting card (the cue sits in the same message element as the Details footer).
+  function taskCue(ids, mk) {
+    const n = ids.length;
+    const label = n === 1 ? "A task decision is waiting for you." : `${n} task decisions are waiting for you.`;
+    return { key: "taskcue", sig: JSON.stringify(ids), build: () => {
+      const btn = mk("button", { type: "button", className: "taskcuebtn", textContent: n === 1 ? "Review in Details" : "Review them in Details" });
+      btn.setAttribute("aria-label", `${label} Open Details to review and decide.`);
+      btn.addEventListener("click", () => {
+        const msg = btn.closest(".msg") || btn.parentElement?.parentElement;
+        const foot = msg && Array.from(msg.children).find((c) => c.tagName === "DETAILS" && c.classList.contains("mfoot"));
+        if (!foot) return;
+        foot.open = true;
+        const target = Array.from(foot.querySelectorAll("[data-card]")).find((c) => ids.includes(c.dataset.card));
+        if (target) { if (!target.hasAttribute("tabindex")) target.tabIndex = -1; target.focus({ preventScroll: true }); target.scrollIntoView?.({ block: "nearest" }); }
+      });
+      return mk("div", { className: "taskcue", role: "note" }, mk("span", { className: "taskcuetext", textContent: label }), btn);
+    } };
   }
   // The Details footer: one <details> per message that has metadata, closed when it is first drawn, holding that message's
   // metadata parts in their usual order. It is a keyed part with an `update`, so a poll or a reply in progress reconciles
@@ -5392,7 +5431,7 @@
       const cardSpec = (id) => {
         const card = byId.get(id);
         if (!card) return null;
-        return { sig: JSON.stringify(card), build: () => {
+        return { sig: JSON.stringify(card), open: card.state === "open", build: () => {
           if (card.state !== "open") return renderCard(card, null);
           const holder = el("div", { className: "cardwrap" });
           // A waiting card in the Assistant (and so on Home) is drawn from its description too, like a session's.
