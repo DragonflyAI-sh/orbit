@@ -98,6 +98,8 @@ Each integration shows:
     such as "1TH", ...) show only the first occurrence, with a note.
   - **Port:** `calendar` on /status. `mock` when not connected (no alerts); `degraded` when some calendars cannot be read. It is
     used on demand, so it is never marked stale.
+- **Calendar results and scheduling.** Typed agenda, search, open-time and plan-first results with Google Calendar links:
+  docs/calendar-results.md. Still read-only: a plan is a preview and a "Review in Google Calendar" handoff, never a write.
 - **Calendar tools.** `calendar_upcoming` (from a day, 1-60 days) and `calendar_search` (words, 30 days back to 120 ahead by
   default), each with an optional `calendar` (a label, or "default"). Both are read-only and offered to the owner, wake turns
   included. Times are in the owner's zone, and the event text is marked untrusted.

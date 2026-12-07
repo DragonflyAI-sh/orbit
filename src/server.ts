@@ -112,6 +112,8 @@ import { supervisorWake, WAKE_MAX_ROUNDS, wakeFile } from "./task-wake.ts";
 import type { SupervisorWake, WakeBackend, WakeTurn } from "./task-wake.ts";
 import type { TaskScheduler } from "./task-scheduler.ts";
 import { taskVaultSync } from "./task-vault.ts";
+import { calendarResultsOf } from "./calendar-results.ts";
+import type { CalendarEnv } from "./calendar-results.ts";
 import { emailResultsOf, EmailActionRefusal, gmailSearchLink, labelsAddedOf, messageSearch, pinAction } from "./email-results.ts";
 import type { EmailEnv } from "./email-results.ts";
 import { diagnosticsAllowed, placeSettledCards, privilegedCard, settledDetailCard, taskProvenanceOf, withoutCards, withoutDiagnostics, withoutPrivilegedCards } from "./post-details.ts";
@@ -138,6 +140,8 @@ const a2uiJs = readFileSync(new URL("./web/a2ui.js", import.meta.url), "utf8");
 const galleryJs = personaText(readFileSync(new URL("./web/gallery.js", import.meta.url), "utf8"));
 // The page's typed email results and their actions (src/web/email.js, docs/email-results.md). No persona text in it.
 const emailJs = readFileSync(new URL("./web/email.js", import.meta.url), "utf8");
+// The page's typed calendar results (src/web/calendar.js, docs/calendar-results.md). Read-only; no persona text in it.
+const calendarJs = readFileSync(new URL("./web/calendar.js", import.meta.url), "utf8");
 const appearanceJs = personaText(readFileSync(new URL("./web/appearance.js", import.meta.url), "utf8"));
 // The page's component library: ORBIT's scoped build of Pico CSS, vendored (src/web/vendor/pico/README.md). Served from
 // here, never from a CDN, so the page makes no third-party request.
@@ -476,7 +480,9 @@ export function buildServer({
   const viewDiagnostics = diagnosticsAllowed(true, role);
   // Typed email results (src/email-results.ts): what the provider offers now, read at view time.
   const emailEnv = (): EmailEnv => ({ address: integrations?.email.accountAddress(), read: Boolean(integrations), draft: Boolean(integrations), markRead: Boolean(integrations?.markRead) });
-  const viewOpts = { diagnostics: viewDiagnostics, email: integrations ? emailEnv : undefined };
+  // Typed calendar results are bound to the calendars connected now (src/calendar-results.ts), never to an address.
+  const calendarEnv = (): CalendarEnv => ({ calendars: integrations?.calendar.identities?.() ?? [], now: now ?? (() => new Date()) });
+  const viewOpts = { diagnostics: viewDiagnostics, email: integrations ? emailEnv : undefined, calendar: integrations ? calendarEnv : undefined };
   const svc = threadService({ threads, model, proposals, jobs, admin: adminOps, sys: sysOps, workspace, workspaceAdmin, recent, emailSend: integrations?.send, now, toolDeadlineMs, abortGraceMs, origin: chatSessionId, photos: (tid, aid) => attachments.read(aid, chatScope(tid)), galleries: (tid, g) => display.galleries(chatSessionId(tid), g), ...viewOpts });
 
   // The Assistant (docs/assistant.md): one server-owned rolling conversation in its own chunk store, run by the same turn code as
@@ -722,7 +728,8 @@ export function buildServer({
       const email = env ? emailResultsOf(calls, env) : [];
       // Labels added by this reply's confirmed label cards (src/email-results.ts labelsAddedOf): for everyone who sees the reply.
       const labelsAdded = env && m.cards?.length ? labelsAddedOf(c.cards.filter((x) => m.cards!.includes(x.id)), env.address) : undefined;
-      const v = { ...m, ...(calls ? { calls: calls.map(({ output, ...x }) => ({ ...x, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}), ...(email.length ? { email } : {}), ...(labelsAdded ? { labelsAdded } : {}), ...(task ? { task } : {}) };
+      const calendar = integrations && m.role === "assistant" ? calendarResultsOf(calls, calendarEnv) : [];
+      const v = { ...m, ...(calls ? { calls: calls.map(({ output, ...x }) => ({ ...x, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}), ...(email.length ? { email } : {}), ...(labelsAdded ? { labelsAdded } : {}), ...(calendar.length ? { calendar } : {}), ...(task ? { task } : {}) };
       return viewDiagnostics ? v : withoutDiagnostics(v);
     });
     // Each card carries its A2UI surface, as a session's cards do (src/thread-service.ts `view`), so a client that draws cards from
@@ -1527,6 +1534,10 @@ export function buildServer({
     if (req.method === "GET" && url.pathname === "/email.js") {
       res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" });
       return res.end(emailJs);
+    }
+    if (req.method === "GET" && url.pathname === "/calendar.js") {
+      res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" });
+      return res.end(calendarJs);
     }
     if (req.method === "GET" && url.pathname === "/files.js") {
       res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" });
