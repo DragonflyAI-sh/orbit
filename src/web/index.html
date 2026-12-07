@@ -920,6 +920,37 @@
   .emailres .emkey { color: var(--fg); font-weight: 600; }
   .emailres .emstatus:not(:empty) { margin-top: 6px; font-size: var(--text-sm); }
   .emailres .emstatus.bad { color: var(--danger); }
+  /* Typed calendar results (src/web/calendar.js, docs/calendar-results.md): grouped by day, read-only, never inside Details. */
+  .calres { display: block; margin-top: 8px; border: 1px solid var(--line); border-radius: var(--radius-md); padding: 8px 10px; background: var(--card, transparent); white-space: normal; max-width: 100%; box-sizing: border-box; }
+  .calres.partial { border-left: 3px solid var(--attention); }
+  .calres .calhead, .calres .caldayhead { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; justify-content: space-between; }
+  .calres .calheading { margin: 0; font-size: var(--text-sm); font-weight: 600; overflow-wrap: anywhere; }
+  .calres .caldaytitle { margin: 0; font-size: var(--text-xs); font-weight: 600; color: var(--muted); text-transform: none; }
+  .calres .calday { margin-top: 8px; }
+  .calres .callist { list-style: none; margin: 4px 0 0; padding: 0; }
+  .calres .calrow { border-top: 1px solid var(--line); padding: 6px 0; }
+  .calres .calmeta { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; font-size: var(--text-sm); }
+  .calres .caltime { font-weight: 600; }
+  .calres .calcal { color: var(--muted); font-size: var(--text-xs); }
+  .calres .caltitle { overflow-wrap: anywhere; }
+  .calres .calbadge { font-size: var(--text-xs); color: var(--muted); border: 1px solid var(--line); border-radius: var(--radius-pill); padding: 0 6px; }
+  .calres .calbadge.warnish, .calres .calnote.warnish { color: var(--fg); }
+  .calres .calnote.warnish::before { content: "⚠ "; }
+  .calres .calactions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; align-items: center; }
+  .calres .calbtn { min-height: 36px; padding: 4px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: transparent; color: var(--fg); font: inherit; font-size: var(--text-sm); cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; }
+  .calres .calbtn.quiet { min-height: 32px; font-size: var(--text-xs); }
+  .calres .calbtn.primary { background: var(--accent); color: var(--onAccent, #fff); border-color: var(--accent); }
+  .calres .calbtn:focus-visible, .calres .caltext:focus-visible, .calres input:focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
+  .calres .calpanel { margin-top: 6px; }
+  .calres .calform { display: grid; gap: 6px; }
+  .calres .calfield { display: grid; gap: 2px; font-size: var(--text-xs); color: var(--muted); }
+  .calres .calfield input { font: inherit; font-size: var(--text-sm); min-height: 36px; box-sizing: border-box; max-width: 100%; }
+  .calres .caltext { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; font-size: var(--text-sm); }
+  .calres .calnote, .calres .calhdr, .calres .calempty { font-size: var(--text-xs); color: var(--muted); overflow-wrap: anywhere; display: block; margin-top: 4px; }
+  .calres .calempty { font-size: var(--text-sm); }
+  .calres .calkey { color: var(--fg); font-weight: 600; }
+  .calres .calstatus:not(:empty) { margin-top: 6px; font-size: var(--text-sm); }
+  .calres .calstatus.bad { color: var(--danger); }
   .msg .taskexec { color: var(--muted); font-style: italic; }
   .msg .taskprompt pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   .calls { display: block; margin-top: 6px; font-size: var(--text-xs); color: var(--muted); }
@@ -1395,6 +1426,7 @@
 <script src="/files.js"></script>
 <script src="/a2ui.js"></script>
 <script src="/email.js"></script>
+<script src="/calendar.js"></script>
 <script src="/gallery.js"></script>
 <script>
   // ---- The app shell's height (docs/web-shell.md). CSS sizes the shell to 100dvh (100vh where dvh is unknown). That is
@@ -5054,6 +5086,9 @@
     // Typed email results (src/web/email.js): data from the reply's email tool calls, with their actions. Never inside Details.
     const emailUi = typeof globalThis !== "undefined" ? globalThis.orbitEmail : undefined;
     if (emailUi && conv && ((Array.isArray(m.email) && m.email.length) || m.labelsAdded)) parts.push(...emailUi.parts(m, mk, conv));
+    // Typed calendar results (src/web/calendar.js): agenda, search, open times and proposed events. Read-only; never inside Details.
+    const calendarUi = typeof globalThis !== "undefined" ? globalThis.orbitCalendar : undefined;
+    if (calendarUi && Array.isArray(m.calendar) && m.calendar.length) parts.push(...calendarUi.parts(m, mk));
     const mem = m.memory && m.memory.length ? ` · memory: ${m.memory.join(", ")}` : "";
     const failed = m.status === "error" || m.status === "interrupted";
     const tag = failed ? `${m.status}: ${m.error || ""}` : m.role === "assistant" && m.provenance ? `${m.provenance} · ${m.source}${mem}` : "";
