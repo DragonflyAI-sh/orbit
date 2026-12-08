@@ -140,6 +140,7 @@ test("labels added: covered messages are distinct across batches; 15 keep the pl
   assert.equal(sixteen.grouped, true);
   assert.deepEqual(sixteen.labels.map((l) => [l.name, l.count]), [["Receipts", 16], ["Clients", 11]], "deduplicated within a label; a message counts under each of its labels");
   assert.equal(new URL(sixteen.labels[0]!.gmail!.url!).hash, "#label/Receipts", "label links are kept");
+  assert.deepEqual(sixteen.labels.map((l) => l.markRead), ["https://mail.google.com/mail/u/0/#search/label%3AReceipts", "https://mail.google.com/mail/u/0/#search/label%3AClients"], "a Mark as Read search per label group");
   // A label explicitly asked for that is the marker is still not a group once grouped.
   const marker = labelsAddedOf([added("a", ["ORBIT", "Receipts"], range(101, 116))], USER, { marker: "ORBIT" })!;
   assert.deepEqual(marker.labels.map((l) => l.name), ["Receipts"]);
@@ -273,7 +274,8 @@ test("page: a grouped result and a grouped summary draw label rows with counts, 
     assert.equal(await page.locator(".emgrouped button", { hasText: "Mark 10 unread as read" }).count(), 1);
     const link = page.locator(".emgrouped .emlabelgroup a").first();
     assert.equal(new URL((await link.getAttribute("href"))!).hash, "#label/Receipts");
-    assert.deepEqual(await page.locator(".emlabels .emlabel").allTextContents(), ["Receipts · 14 emails — Open in Gmail", "Clients · 4 emails — Open in Gmail"]);
+    assert.deepEqual(await page.locator(".emlabels .emlabel").allTextContents(), ["Receipts · 14 emails — Open in Gmail · Mark as Read", "Clients · 4 emails — Open in Gmail · Mark as Read"]);
+    assert.deepEqual(await page.locator(".emlabels .emlabel a.emmarkread").evaluateAll((as: HTMLAnchorElement[]) => as.map((a) => a.href)), ["https://mail.google.com/mail/u/0/#search/label%3AReceipts", "https://mail.google.com/mail/u/0/#search/label%3AClients"], "one Mark as Read search per label group");
     assert.equal(await page.textContent(".emlabels .emtitle"), "Added 2 labels to 18 emails.");
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, "no sideways scroll on a phone");
 
@@ -287,7 +289,7 @@ test("page: a grouped result and a grouped summary draw label rows with counts, 
     await draw({ id: "m3", ...small });
     assert.equal(await page.locator(".emgrouped").count(), 0);
     assert.equal(await page.locator(".emailres:not(.emlabels) .emrow").count(), 15);
-    assert.deepEqual(await page.locator(".emlabels .emlabel").allTextContents(), ["Receipts — Open in Gmail"]);
+    assert.deepEqual(await page.locator(".emlabels .emlabel").allTextContents(), ["Receipts — Open in Gmail · Mark as Read"]);
     assert.equal(await page.textContent(".emlabels .emtitle"), 'Added the label "Receipts" to 15 emails.');
   } finally {
     await browser.close();
