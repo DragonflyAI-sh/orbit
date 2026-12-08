@@ -454,7 +454,7 @@ export function openrouterClient(cfg: Extract<OpenRouterConfig, { state: "ready"
         throw fail(bodyProblem, "failed", note);
       }
     }
-    let json: { error?: { message?: string; code?: unknown; metadata?: unknown }; choices?: { finish_reason?: string; message?: { content?: unknown; tool_calls?: { id?: string; function?: { name?: string; arguments?: string } }[] } }[]; usage?: { cost?: unknown } } | undefined;
+    let json: { provider?: unknown; error?: { message?: string; code?: unknown; metadata?: unknown }; choices?: { finish_reason?: string; message?: { content?: unknown; tool_calls?: { id?: string; function?: { name?: string; arguments?: string } }[] } }[]; usage?: { cost?: unknown } } | undefined;
     try {
       json = JSON.parse(text);
     } catch {
@@ -529,7 +529,10 @@ export function openrouterClient(cfg: Extract<OpenRouterConfig, { state: "ready"
     else if (!NORMAL_FINISH.has(finish)) incomplete.push(`The provider gave an unrecognised finish reason (${sanitize(finish, cfg.key, 40)}), not a normal stop; the reply may be incomplete.`);
     if (full.length > content.length) incomplete.push(`ORBIT shortened the reply to ${MAX_REPLY_CHARS} characters.`);
     if (rawCalls.length > calls.length) incomplete.push(`${rawCalls.length - calls.length} tool call(s) from the model had no id or name and were dropped; nothing was run for them.`);
-    return { text: content, calls, costUsd: cost, model: cfg.model, reservedMicro: bound, ...(settleNote.length ? { accounting: settleNote } : {}), ...(incomplete.length ? { incomplete } : {}) };
+    // `cut`: every note above means the response did not arrive whole and normally ended; runChat never recovers calls from such text.
+    // `provider`: which upstream provider OpenRouter says answered, as a short plain name only (it goes into a log line).
+    const provider = typeof json?.provider === "string" && /^[A-Za-z0-9][A-Za-z0-9 ._\/-]{0,39}$/.test(json.provider) ? json.provider : undefined;
+    return { text: content, calls, costUsd: cost, model: cfg.model, reservedMicro: bound, cut: incomplete.length > 0, ...(provider ? { provider } : {}), ...(settleNote.length ? { accounting: settleNote } : {}), ...(incomplete.length ? { incomplete } : {}) };
   };
 
   return {

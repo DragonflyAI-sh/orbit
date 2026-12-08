@@ -6,8 +6,8 @@ import type { FallbackInfo, ImageSupport, Item, Message, ModelPort, ToolDef } fr
 import type { MutatingAction } from "./ops/admin-protocol.ts";
 import type { SysMutatingAction } from "./ops/sys-protocol.ts";
 import type { Result } from "./ports.ts";
-import { detectProtocolText, digestOf, PROTOCOL_RECOVERED_NOTE, PROTOCOL_REFUSED, PROTOCOL_RETRY_NOTE, recoverDsmlCalls } from "./tool-protocol.ts";
-import type { ProtocolDiagnostic } from "./tool-protocol.ts";
+import { detectProtocolText, digestOf, PROTOCOL_RECOVERED_NOTE, PROTOCOL_REFUSED, PROTOCOL_RETRY_NOTE, PROTOCOL_WITHHELD_NOTE, PROTOCOL_WITHHELD_TEXT, readDsmlCalls } from "./tool-protocol.ts";
+import type { DsmlRefusal, ProtocolDiagnostic } from "./tool-protocol.ts";
 import { callItemBytes, fitOutput, NOT_RUN_ERROR, notRunOutput, outputItemBytes, REPLY_TOOL_RESULT_BUDGET_BYTES, RESULT_BUDGET_NOTE, TOOL_RESULT_MIN_BYTES, utf8Bytes } from "./tool-result-budget.ts";
 
 // Tool use inside a chat reply. The model may call ChatTools; every call is checked by `allow` (ORBIT's policy)
@@ -387,6 +387,11 @@ export async function runChat(options: {
   // Responses rejected as tool-call markup written as text, and how many times this reply asked again (at most PROTOCOL_RETRIES_MAX).
   const protocol: ProtocolDiagnostic[] = [];
   let protocolRetries = 0;
+  // Set when markup came again, after the one retry was used, on a step that was offered tools: ORBIT ran nothing, and the same step is
+  // asked once more WITHOUT tools, for a plain answer (the final step of the reply). At most once per reply, so a reply makes at most
+  // two model requests more than its steps because of markup: the retry and this one.
+  let protocolStop = false;
+  let protocolCut = false;
   const tell = (d: ProtocolDiagnostic) => {
     protocol.push(d);
     try {
@@ -400,16 +405,17 @@ export async function runChat(options: {
     const capped = round >= maxRounds;
     // At the round cap, once the no-progress guard stopped the loop, or once the tool-result budget is spent, the model gets no tools,
     // so it has to answer with what it has.
-    const stop = capped || stalled || spent;
+    let stop = capped || stalled || spent;
     let step: Awaited<ReturnType<NonNullable<ModelPort["step"]>>>;
     // One step, asked again at most PROTOCOL_RETRIES_MAX times per reply when its response is tool-call markup written as text. The
-    // rejected response added nothing to `input` and ran nothing, so the repeat is the same request plus one instruction line.
+    // rejected response added nothing to `input` and ran nothing, so the repeat is the same request plus one instruction line. When
+    // that is used up and markup comes again on a step with tools, the step is asked one last time without tools (`protocolStop`).
     for (let attempt = 0; ; attempt++) {
       try {
         if (options.signal?.aborted) throw new TurnInterrupted("cancelled", undefined, 0, "The turn was cancelled before the next model request. Nothing further was run.");
         // `rounds` lets the instructions say how many tool steps are left and, at the cap, that the tools are withheld, not missing.
         const resultStop = spent ? { stop: { reason: "tool-results" as const, budgetBytes: budget, usedBytes: used, notRun: [...notRunNames] } } : {};
-        const rounds = { round, max: maxRounds, offered: tools.map((t) => t.name), ...(stalled && !capped ? { stalled: true } : {}), ...resultStop, ...(attempt ? { protocolRetry: true } : {}) };
+        const rounds = { round, max: maxRounds, offered: tools.map((t) => t.name), ...(stalled && !capped ? { stalled: true } : {}), ...resultStop, ...(attempt ? { protocolRetry: true, ...(protocolCut ? { protocolCut: true } : {}) } : {}), ...(protocolStop ? { protocolStop: true } : {}) };
         step = await model.step(input, limits, notes, stop ? [] : tools.map(def), { fallback: options.fallback === true, ...(options.signal ? { signal: options.signal } : {}), rounds });
       } catch (err) {
         // Diagnostics from earlier rounds are not lost because a later round failed.
@@ -423,23 +429,51 @@ export async function runChat(options: {
       // Tool-call markup in the text is never parsed or run, whatever it names, except a strictly well-formed DSML block on a step that
       // was offered tools (below). Otherwise only the step's structured calls can run, and only when tools were offered. When they run, the text is not used anyway (it is not shown and does not reach the model), so it is only
       // recorded. When the text IS the answer (no structured calls, or a final step without tools), it is rejected: asked again once,
-      // then the reply ends with an honest error instead of showing markup as if it were an answer.
+      // then (on a step with tools) once more without tools for a plain answer, and only then does the reply end with an honest error
+      // instead of showing markup as if it were an answer.
       const hit = detectProtocolText(step.text);
       if (!hit) {
         merge(incomplete, step.incomplete);
         break;
       }
       const answering = !step.calls.length || stop;
-      const facts = { family: hit.family, step: round, attempt, model: step.fallback ? step.fallback.model : "primary", toolsOffered: !stop, chars: step.text.length, sha256: digestOf(step.text), structuredCalls: step.calls.length };
-      // The one exception to "markup never runs" (src/tool-protocol.ts recoverDsmlCalls): a step that was offered tools, has no
-      // structured calls and ended normally (no completeness note, so not cut off), whose text is one complete DSML block naming only
-      // the tools offered on this step. Its calls continue below exactly like structured calls (same owner, policy, deadline, budget,
-      // repeat and confirmation checks); the text is not shown and is not sent on.
-      const recovered = hit.family === "dsml" && !stop && !step.calls.length && !step.incomplete?.length ? recoverDsmlCalls(step.text, tools) : undefined;
-      if (recovered) {
-        step = { ...step, text: "", calls: recovered.map((c, i) => ({ call_id: `call_dsml_${round}_${attempt}_${i}`, name: c.name, arguments: c.arguments })) };
-        tell({ ...facts, action: "recovered", recoveredCalls: recovered.length });
-        merge(incomplete, [PROTOCOL_RECOVERED_NOTE(recovered.length)]);
+      // Whether the response is known or suspected not to have ended normally. An adapter that knows says so (`cut`); otherwise any
+      // completeness note counts, as before. A note that is not about the ending (the fallback's "answered without seeing N photos")
+      // therefore no longer blocks recovery when the adapter reported a normal end.
+      const cut = step.cut ?? Boolean(step.incomplete?.length);
+      // The one exception to "markup never runs" (src/tool-protocol.ts readDsmlCalls): a step that was offered tools, has no
+      // structured calls and ended normally (not cut off), whose text is one complete DSML block naming only the tools offered on this
+      // step. Its calls continue below exactly like structured calls (same owner, policy, deadline, budget, repeat and confirmation
+      // checks); the text is not shown and is not sent on. `why` records the first rule that refused it, for the diagnostic line.
+      let recovered: ReturnType<typeof readDsmlCalls> | undefined;
+      let why: DsmlRefusal | undefined;
+      if (hit.family === "dsml") {
+        if (stop) why = "no-tools";
+        else if (step.calls.length) why = "structured";
+        else if (cut) why = "cut";
+        else {
+          recovered = readDsmlCalls(step.text, tools);
+          if ("refused" in recovered) why = recovered.refused;
+        }
+      }
+      const facts = {
+        family: hit.family,
+        step: round,
+        attempt,
+        model: step.fallback ? step.fallback.model : "primary",
+        toolsOffered: !stop,
+        chars: step.text.length,
+        sha256: digestOf(step.text),
+        structuredCalls: step.calls.length,
+        cut,
+        ...(step.provider ? { provider: step.provider } : {}),
+        ...(why ? { notRecovered: why } : {}),
+      };
+      if (recovered && "calls" in recovered) {
+        const got = recovered.calls;
+        step = { ...step, text: "", calls: got.map((c, i) => ({ call_id: `call_dsml_${round}_${attempt}_${i}`, name: c.name, arguments: c.arguments })) };
+        tell({ ...facts, action: "recovered", recoveredCalls: got.length });
+        merge(incomplete, [PROTOCOL_RECOVERED_NOTE(got.length)]);
         break;
       }
       if (!answering) {
@@ -449,13 +483,26 @@ export async function runChat(options: {
       }
       if (protocolRetries < PROTOCOL_RETRIES_MAX) {
         protocolRetries++;
+        protocolCut = cut;
         tell({ ...facts, action: "retried" });
         merge(incomplete, [PROTOCOL_RETRY_NOTE(hit.family)]);
         continue;
       }
+      // The retry is used and this step was offered tools: asking the same thing a third time would repeat the conditions that
+      // produced the markup. Nothing ran from it. The tools are withdrawn and the step is asked once more for a plain answer, so the
+      // reply can still say what the earlier tool results show instead of ending in an error. A step that already had no tools has
+      // nothing left to withdraw and is refused below, as is markup in answer to this last request.
+      if (!stop && !protocolStop) {
+        protocolStop = true;
+        protocolCut = cut;
+        stop = true;
+        tell({ ...facts, action: "withheld" });
+        merge(incomplete, [PROTOCOL_WITHHELD_NOTE(hit.family)]);
+        continue;
+      }
       tell({ ...facts, action: "refused" });
       merge(incomplete, step.incomplete);
-      throw new ModelProtocolError(`${PROTOCOL_REFUSED(hit.family, protocolRetries > 0)}${step.fallback ? ` It came from the OpenRouter fallback (${step.fallback.model}).` : ""}`, [...protocol], [...accounting], [...incomplete]);
+      throw new ModelProtocolError(`${PROTOCOL_REFUSED(hit.family, protocolRetries > 0, protocolStop)}${step.fallback ? ` It came from the OpenRouter fallback (${step.fallback.model}).` : ""}`, [...protocol], [...accounting], [...incomplete]);
     }
     // Calls a step asks for when it was offered no tools are never run.
     if (!step.calls.length || stop) {
@@ -467,7 +514,9 @@ export async function runChat(options: {
             ? `I stopped calling tools after ${round} rounds because the same calls kept failing with the same result. Calls made are listed below; anything not listed as completed was not done.`
             : spent
               ? `I stopped because this reply's tool results reached ORBIT's per-reply budget (${budget} bytes) before I reached an answer. Calls made are listed below; anything not listed as completed was not done.`
-              : "");
+              : protocolStop
+                ? PROTOCOL_WITHHELD_TEXT
+                : "");
       // A round-capped, guard-stopped or result-budget-stopped reply says so to Rai beside the text (never inside it), whatever the final
       // step answered. The result-budget note is independent of the other two: both appear when both apply.
       if (capped) merge(incomplete, [BUDGET_NOTE(maxRounds)]);

@@ -269,7 +269,9 @@ export function fallbackModel(o: FallbackOptions): FallbackModel {
       ...(paid.costUsd !== undefined ? { costUsd: paid.costUsd } : {}),
     };
     const incomplete = [...(paid.incomplete ?? []), ...(photos.removed ? [`The OpenRouter fallback answered without seeing ${photos.removed} earlier photo(s): it is not given photos in this build.`] : [])];
-    return { text: paid.text, calls: paid.calls, fallback: info, ...(paid.accounting?.length ? { accounting: paid.accounting } : {}), ...(incomplete.length ? { incomplete } : {}) };
+    // `cut` is the client's own verdict on how the response ended. The photo note above is about what the model was shown, not about
+    // the response being cut off, so it does not count (it used to switch DSML recovery off for every conversation with a photo).
+    return { text: paid.text, calls: paid.calls, fallback: info, ...(paid.cut !== undefined ? { cut: paid.cut } : {}), ...(paid.provider ? { provider: paid.provider } : {}), ...(paid.accounting?.length ? { accounting: paid.accounting } : {}), ...(incomplete.length ? { incomplete } : {}) };
   };
 
   // One model turn: the primary unless its limit is still in force.
