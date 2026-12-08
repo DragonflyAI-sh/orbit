@@ -23,8 +23,10 @@ export type ProtocolFamily = "dsml" | "deepseek-tokens" | "hermes" | "kimi" | "m
 
 const PATTERNS: { family: ProtocolFamily; re: RegExp }[] = [
   // DeepSeek DSML (V3.2 and later): <｜DSML｜tool_calls>, <｜DSML｜function_calls>, <｜DSML｜invoke ...>, closing tags too. The bar is
-  // U+FF5C (fullwidth) in the real format; an ASCII bar is accepted as well, and so is a sentinel cut off right after its name.
-  { family: "dsml", re: /<\s*\/?\s*[｜|]\s*DSML\s*[｜|]/i },
+  // U+FF5C (fullwidth) in the real format; an ASCII bar is accepted as well, and so is a sentinel cut off right after its name. Public
+  // reports also show the bars doubled (<｜｜DSML｜｜tool_calls>): that form is recognised too (and, like every form recoverDsmlCalls
+  // does not read exactly, never run).
+  { family: "dsml", re: /<\s*\/?\s*[｜|]{1,2}\s*DSML\s*[｜|]{1,2}/i },
   // Kimi K2: <|tool_calls_section_begin|>, <|tool_call_begin|>.
   { family: "kimi", re: /<\|tool_calls?_(?:section_)?begin\|>/ },
   // DeepSeek V3/R1 special tokens: <｜tool▁calls▁begin｜>, <｜tool▁call▁begin｜>, <｜tool▁sep｜> (▁ is U+2581; "_" accepted).
@@ -88,11 +90,24 @@ export type ProtocolDiagnostic = {
   structuredCalls: number;
   // What ORBIT did: asked the model again, ended the reply with an error, (the response also had structured calls, which ran) dropped
   // the text, which is never shown or sent on, or recovered the DSML calls in the text (recoverDsmlCalls), which then ran like
-  // structured calls while the text itself was not shown or sent on.
-  action: "retried" | "refused" | "dropped" | "recovered";
+  // structured calls while the text itself was not shown or sent on. "withheld": the markup came again on a step that was offered tools
+  // after the one retry was used, so ORBIT ran nothing, withdrew the tools and asked for a plain-prose answer instead (one more request).
+  action: "retried" | "refused" | "dropped" | "recovered" | "withheld";
   // For "recovered": how many calls were recovered.
   recoveredCalls?: number;
+  // For DSML that was NOT recovered: the first rule that refused it (DsmlRefusal). A fixed word, never model text.
+  notRecovered?: DsmlRefusal;
+  // Whether the response was marked as not having ended normally (cut off at the output limit, no or an unknown finish reason, shortened).
+  cut?: boolean;
+  // The upstream provider OpenRouter says served the response (its `provider` field), when it gave one. For telling apart a provider
+  // that does not parse this model's tool calls from the rest (docs/tool-protocol-leaks.md).
+  provider?: string;
 };
+
+// Why DSML in a response was not turned into calls. Step-level reasons (decided in runChat): "no-tools" (the step was offered none),
+// "structured" (the response also had structured calls; those ran), "cut" (the response did not end normally). The rest are the
+// rules of readDsmlCalls below, in the order they are checked.
+export type DsmlRefusal = "no-tools" | "structured" | "cut" | "wrapper" | "blocks" | "code" | "stray" | "syntax" | "tool" | "value" | "schema" | "count";
 
 export const digestOf = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16);
 
@@ -105,17 +120,29 @@ export const PROTOCOL_RECOVERED_NOTE = (n: number) =>
   `ORBIT recovered ${n} tool call${n === 1 ? "" : "s"} that the model wrote as DeepSeek DSML text instead of through the tool-calling interface (the provider did not parse ${n === 1 ? "it" : "them"}). ${n === 1 ? "It ran" : "They ran"} through the same checks as any tool call and ${n === 1 ? "is" : "are"} listed with this reply.`;
 
 // The reply's error when the bounded recovery did not help.
-export const PROTOCOL_REFUSED = (family: ProtocolFamily, retried: boolean) =>
-  `The model answered with raw tool-call markup (${family}) instead of a reply or a valid tool call${retried ? ", again after ORBIT asked once more" : ""}. ORBIT did not show it and ran nothing from it; only the tool calls listed with this reply ran. Ask again to retry.`;
+export const PROTOCOL_REFUSED = (family: ProtocolFamily, retried: boolean, withheld = false) =>
+  `The model answered with raw tool-call markup (${family}) instead of a reply or a valid tool call${retried ? ", again after ORBIT asked once more" : ""}${withheld ? `, and ${retried ? "then " : ""}again when ORBIT withdrew the tools and asked for a plain answer` : ""}. ORBIT did not show it and ran nothing from it; only the tool calls listed with this reply ran. Ask again to retry.`;
+
+// The owner-visible note on a reply that ended with a plain answer because the model's tool calls kept arriving as text.
+export const PROTOCOL_WITHHELD_NOTE = (family: ProtocolFamily) =>
+  `The model kept writing its tool call as raw markup (${family}) instead of using the tool-calling interface. ORBIT ran nothing from that text, withdrew the tools for the rest of this reply and asked the model for a plain answer. Only the tool calls listed with this reply ran; anything else that was asked for was not done. Ask again to retry.`;
+
+// The reply's text when that plain answer came back empty.
+export const PROTOCOL_WITHHELD_TEXT =
+  "I could not finish this: my tool calls kept arriving as text, which ORBIT does not run, so it stopped offering tools in this reply. Calls made are listed below; anything not listed was not done. Ask again to retry.";
 
 // The text that replaces a stored assistant reply made of protocol markup when the conversation is replayed to a model, so an old leak
 // (stored before this check existed) cannot teach the model to write tool calls as text. The stored message itself is not changed.
 export const REPLAY_PLACEHOLDER = "[ORBIT: this earlier reply was raw tool-call markup written as text, not an answer and not a tool call. Nothing in it was run. It is omitted here.]";
 
 // The line the model is given on the step after a rejected response (src/model.ts roundGuidance).
-export const PROTOCOL_RETRY_GUIDANCE = (toolsOffered: boolean) =>
+// `cut`: that response was also cut off before it ended (the output limit), which is itself a reason a provider leaves a call unparsed:
+// the same long call would be cut again, so the model is told to make it shorter.
+export const PROTOCOL_RETRY_GUIDANCE = (toolsOffered: boolean, cut = false) =>
   `ORBIT REJECTED YOUR PREVIOUS RESPONSE: it was tool-call markup written as plain text, which is neither an answer nor a tool call, so nothing in it ran and Rai did not see it. ${
     toolsOffered ? "Call tools only through the tool-calling interface of this request, or answer in plain prose." : "No tools are offered in this step: answer in plain prose with what the tool results above show, and do not write any tool call."
+  }${
+    cut ? ` That response was also cut off at the output limit before it was complete. ${toolsOffered ? "Keep this response short: one tool call with short arguments (split long text over several calls in later steps), or a brief answer." : "Keep this answer brief."}` : ""
   } To show tool-call markup on purpose, put it in a Markdown code block.`;
 
 // ---- DSML recovery (the one exception to "markup never runs") -------------------------------------------------------------------
@@ -144,7 +171,9 @@ export const RECOVERED_CALLS_MAX = 8;
 const BAR_RE = "[｜|]";
 const OPEN = (name: string) => `<\\s*${BAR_RE}\\s*DSML\\s*${BAR_RE}\\s*${name}`;
 const CLOSE = (name: string) => `<\\s*\\/\\s*${BAR_RE}\\s*DSML\\s*${BAR_RE}\\s*${name}\\s*>`;
-const SENTINEL = new RegExp(`<\\s*\\/?\\s*${BAR_RE}\\s*DSML\\s*${BAR_RE}`, "i");
+// Any DSML sentinel, the doubled-bar form included (the same set detectProtocolText recognises): none may appear outside the one
+// wrapper or inside a value. The tags that are READ (OPEN/CLOSE) take single bars only.
+const SENTINEL = new RegExp(`<\\s*\\/?\\s*${BAR_RE}{1,2}\\s*DSML\\s*${BAR_RE}{1,2}`, "i");
 const WRAPPER = new RegExp(`${OPEN("(tool_calls|function_calls)")}\\s*>([\\s\\S]*?)${CLOSE("(tool_calls|function_calls)")}`, "g");
 const INVOKE = new RegExp(`^\\s*${OPEN("invoke")}\\s+name\\s*=\\s*"([^"]+)"\\s*>([\\s\\S]*?)${CLOSE("invoke")}`);
 const PARAM = new RegExp(`^\\s*${OPEN("parameter")}\\s+name\\s*=\\s*"([^"]+)"\\s+string\\s*=\\s*"(true|false)"\\s*>([\\s\\S]*?)${CLOSE("parameter")}`);
@@ -152,49 +181,58 @@ const NAME = /^[A-Za-z_][\w.-]{0,63}$/;
 // A line that cannot occur in model text, used to ask withoutCode whether a position is in prose.
 const PROBE = "\u0000orbit-dsml-probe\u0000";
 
-export function recoverDsmlCalls(text: string, offered: readonly RecoverableTool[]): RecoveredCall[] | undefined {
-  if (!text || !SENTINEL.test(text)) return undefined;
+// Reads the DSML calls in a model step's own text, or says which rule refused them (the first that applies, in this order).
+export function readDsmlCalls(text: string, offered: readonly RecoverableTool[]): { calls: RecoveredCall[] } | { refused: DsmlRefusal } {
+  const no = (refused: DsmlRefusal) => ({ refused });
+  if (!text || !SENTINEL.test(text)) return no("wrapper");
   const blocks = [...text.matchAll(WRAPPER)];
-  if (blocks.length !== 1) return undefined;
+  // No complete tool_calls/function_calls block (cut off, an unknown or misspelled wrapper, doubled bars, no wrapper at all).
+  if (!blocks.length) return no("wrapper");
+  if (blocks.length !== 1) return no("blocks");
   const block = blocks[0];
-  if (block[1].toLowerCase() !== block[3].toLowerCase()) return undefined;
+  if (block[1].toLowerCase() !== block[3].toLowerCase()) return no("wrapper");
   const start = block.index!;
   // The wrapper must start in prose, not inside a fenced block (a quotation or example is never run).
-  if (!withoutCode(text.slice(0, start) + PROBE).includes(PROBE)) return undefined;
+  if (!withoutCode(text.slice(0, start) + PROBE).includes(PROBE)) return no("code");
   // No DSML outside the wrapper (a second, unclosed or stray call is not guessed at).
   const outside = text.slice(0, start) + text.slice(start + block[0].length);
-  if (SENTINEL.test(outside)) return undefined;
+  if (SENTINEL.test(outside)) return no("stray");
   const byName = new Map(offered.map((t) => [t.name, t]));
   const calls: RecoveredCall[] = [];
   let rest = block[2];
   while (rest.trim()) {
     const inv = INVOKE.exec(rest);
-    if (!inv) return undefined;
+    if (!inv) return no("syntax");
     rest = rest.slice(inv[0].length);
     const tool = byName.get(inv[1]);
-    if (!tool) return undefined;
+    if (!tool) return no("tool");
     const args: Record<string, unknown> = {};
     let body = inv[2];
     while (body.trim()) {
       const p = PARAM.exec(body);
-      if (!p) return undefined;
+      if (!p) return no("syntax");
       body = body.slice(p[0].length);
       const [, pname, isString, raw] = p;
-      if (!NAME.test(pname) || Object.hasOwn(args, pname) || SENTINEL.test(raw)) return undefined;
+      if (!NAME.test(pname) || Object.hasOwn(args, pname) || SENTINEL.test(raw)) return no("value");
       if (isString === "true") args[pname] = raw;
       else {
         try {
           args[pname] = JSON.parse(raw);
         } catch {
-          return undefined;
+          return no("value");
         }
       }
     }
-    if (!fitsSchema(args, tool.parameters)) return undefined;
+    if (!fitsSchema(args, tool.parameters)) return no("schema");
     calls.push({ name: tool.name, arguments: JSON.stringify(args) });
-    if (calls.length > RECOVERED_CALLS_MAX) return undefined;
+    if (calls.length > RECOVERED_CALLS_MAX) return no("count");
   }
-  return calls.length ? calls : undefined;
+  return calls.length ? { calls } : no("count");
+}
+
+export function recoverDsmlCalls(text: string, offered: readonly RecoverableTool[]): RecoveredCall[] | undefined {
+  const read = readDsmlCalls(text, offered);
+  return "calls" in read ? read.calls : undefined;
 }
 
 // Only what the schema states outright: no parameter it forbids, every parameter it requires. Each tool still checks its own arguments.

@@ -64,6 +64,8 @@ Which model answers does not change what ORBIT may do. The PR that made this cha
 - **Spend.** Every paid call is admitted by the spend ledger and its daily, monthly and lifetime caps; background callers (thread compaction, the rolling note, scheduled runs) never spend the fallback. Unchanged.
 - **Attribution.** The fallback is told which model it is and why it answers; every reply it produces carries the FALLBACK source and the structured `fallback` object.
 
+**Tool calls written as text.** When the fallback writes its tool call as DSML text instead of a structured call, `runChat` recovers it only when it is exact and the response ended normally; otherwise it asks once more, then once more without tools for a plain answer, and only then ends the reply with an error (`docs/tool-protocol-leaks.md`). That is at most two paid requests beyond the reply's steps, each with its own reservation under the same caps.
+
 Tests: `test/fallback-parity.test.ts` (same tools as the primary through the real server, confirmation and owner gates on both models, photo tools in the canonical form, model-port states), and the tool tests in `test/openrouter-fallback.test.ts` and `test/capability-claims.test.ts`.
 
 ## Privacy

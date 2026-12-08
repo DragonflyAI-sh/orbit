@@ -48,7 +48,11 @@ export type FallbackInfo = {
 // `incomplete`: owner-visible notes that the reply is cut off or partly dropped (output limit, early finish, malformed tool calls not run).
 // Kept apart from `text`, tool arguments and `accounting`, so it never changes what a tool runs, never reaches a later model turn and
 // never hides or is hidden by a billing warning.
-export type Step = { text: string; calls: ToolCall[]; fallback?: FallbackInfo; accounting?: string[]; incomplete?: string[] };
+// `cut`: set by an adapter that knows how the response ended (src/openrouter.ts): true when it did not end normally (output limit, early
+// finish, no or an unknown finish reason, text shortened, a malformed call dropped), false when it did. Absent: not known; any
+// `incomplete` note is then read as "may be cut off". Only runChat's DSML recovery reads it, and a cut response is never recovered.
+// `provider`: the upstream provider the fallback's gateway says served this response, for diagnostics only.
+export type Step = { text: string; calls: ToolCall[]; fallback?: FallbackInfo; accounting?: string[]; incomplete?: string[]; cut?: boolean; provider?: string };
 export type Reply = Result<string> & { fallback?: FallbackInfo; accounting?: string[]; incomplete?: string[] };
 
 // Options for a plain reply. `fallback: false` is for background callers (thread compaction, the rolling note, scheduled runs): while
@@ -65,7 +69,9 @@ export type Reply = Result<string> & { fallback?: FallbackInfo; accounting?: str
 // `stop`: set when the reply's tool-result budget (src/tool-result-budget.ts) is spent: this step is then final and sent with no tools
 // even though `round` < `max`. `notRun`: names of the calls the model asked for that were never started (in request order).
 // `protocolRetry`: this request repeats the step because ORBIT rejected the previous response as tool-call markup written as text
-// (src/tool-protocol.ts); the instructions say so. Set at most once per reply.
+// (src/tool-protocol.ts); the instructions say so. Set at most once per reply. `protocolCut`: that response was also cut off.
+// `protocolStop`: the model's tool calls kept arriving as text on a step that offered tools, so runChat withheld the tools: this step is
+// the final one, sent with no tools, and asks for a plain answer.
 export type ToolRounds = {
   round: number;
   max: number;
@@ -73,6 +79,8 @@ export type ToolRounds = {
   stalled?: boolean;
   stop?: { reason: "tool-results"; budgetBytes: number; usedBytes: number; notRun: string[] };
   protocolRetry?: boolean;
+  protocolCut?: boolean;
+  protocolStop?: boolean;
 };
 
 // No-progress guard (runChat, src/agent.ts): an identical call (same tool, same arguments) that has failed with an identical result this
@@ -87,9 +95,10 @@ export const REPEAT_FAILURES_MAX = 2;
 export const REPEAT_RECOVERIES_MAX = 2;
 
 // Whether this step is the final one, sent without tools, and why: the round budget ran out, the no-progress guard stopped the loop, or
-// the reply's tool-result budget is spent. When several apply, the first in that order is the one reported as the reason.
-export const toolsWithheld = (rounds: ToolRounds | undefined): "budget" | "stalled" | "results" | undefined =>
-  !rounds ? undefined : rounds.round >= rounds.max ? "budget" : rounds.stalled ? "stalled" : rounds.stop ? "results" : undefined;
+// the reply's tool-result budget is spent, or the model's tool calls kept arriving as text (`protocolStop`, which only happens on a step
+// that none of the others had already made final). When several apply, the first in that order is the one reported as the reason.
+export const toolsWithheld = (rounds: ToolRounds | undefined): "budget" | "stalled" | "results" | "protocol" | undefined =>
+  !rounds ? undefined : rounds.round >= rounds.max ? "budget" : rounds.stalled ? "stalled" : rounds.stop ? "results" : rounds.protocolStop ? "protocol" : undefined;
 // Whether this step is the forced final one (no tools), for any of those reasons.
 export const finalStep = (rounds: ToolRounds | undefined): boolean => toolsWithheld(rounds) !== undefined;
 export type ReplyOptions = { fallback?: boolean; signal?: AbortSignal; rounds?: ToolRounds };
@@ -150,7 +159,7 @@ export function recordCheckInstruction(tooling: string[], rounds?: ToolRounds): 
   const available = RECORD_TOOLS.filter((n) => offers(tooling, n));
   const why = toolsWithheld(rounds);
   const withheld = rounds && why ? RECORD_TOOLS.filter((n) => rounds.offered.includes(n)) : [];
-  const because = why === "budget" ? "the tool-round budget ran out" : why === "stalled" ? "ORBIT stopped the tool calls for lack of progress" : "this reply's tool-result budget is spent";
+  const because = why === "budget" ? "the tool-round budget ran out" : why === "stalled" ? "ORBIT stopped the tool calls for lack of progress" : why === "protocol" ? "your tool calls kept arriving as text instead of through the tool-calling interface" : "this reply's tool-result budget is spent";
   if (!available.length && withheld.length)
     return `The record tools (${withheld.join(", ")}) are withheld in this final step because ${because}; they are not missing. Claim a job or action outcome only where a tool result above shows it; otherwise say it is unverified.`;
   return available.length
@@ -191,7 +200,7 @@ export function photoGuidance(tooling: string[]): string[] {
 export function roundGuidance(rounds: ToolRounds | undefined, offeredNow: boolean): string[] {
   if (!rounds) return [];
   // Placed first, so it is the line the model reads right after the tool list, whatever else this step says.
-  const retry = rounds.protocolRetry ? ["", PROTOCOL_RETRY_GUIDANCE(offeredNow)] : [];
+  const retry = rounds.protocolRetry ? ["", PROTOCOL_RETRY_GUIDANCE(offeredNow, rounds.protocolCut === true)] : [];
   return [...retry, ...roundLines(rounds, offeredNow)];
 }
 
@@ -223,6 +232,12 @@ function roundLines(rounds: ToolRounds, offeredNow: boolean): string[] {
     return [
       "",
       `TOOL-RESULT BUDGET REACHED: the tool calls and results of this reply have used ${rounds.stop.usedBytes} of the ${rounds.stop.budgetBytes} bytes ORBIT allows one reply, so ORBIT offers no tools in this final step. This is a size bound, not the tool-round budget and not a missing tool.${still}${notRunLine} A tool output marked as cut to fit this budget is incomplete. Say that this reply's tool-result budget was reached. ${honest} Say which reads are incomplete, and do not present a partial result as complete. Rai can ask again (for example "continue") for a new reply with a fresh budget.`,
+    ];
+  }
+  if (why === "protocol") {
+    return [
+      "",
+      `TOOL CALLS STOPPED: your last responses in this reply were tool calls written as text, which ORBIT never runs, so ORBIT offers no tools in this final step. This is not the tool-round budget (${rounds.round} of ${rounds.max} steps were used) and not a missing tool.${still} Say plainly that you could not call the tools in this reply, so anything Rai asked for that no tool result above shows is not done. ${honest} Rai can ask again for a new reply.`,
     ];
   }
   if (!offeredNow) return [];
