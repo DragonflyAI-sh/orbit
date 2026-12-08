@@ -103,10 +103,22 @@ export function gmailLabelLink(address: string | undefined, name: string): Gmail
   return { kind: "label", url: u.toString(), search, verified: false };
 }
 
+// The "Mark as Read" link of one label in the "Labels added" summary (docs/email-results.md, "Labels added"): Gmail's search for
+// exactly that label, `https://mail.google.com/mail/u/0/#search/label%3A<name>` with the name URL-encoded (a nested label's "/" is
+// "%2F"), so the owner can review those emails and mark them read in Gmail. Display only: it opens a search and marks nothing; no
+// Gmail call is made. A name with a space is quoted (`label:"Big Clients"`), as Gmail's own label search needs it to be one term;
+// quotes and backslashes are dropped from the name. No name, no link.
+export function gmailMarkReadLink(name: string): string | undefined {
+  const n = name.replace(/["\\]/g, "").trim();
+  if (!n) return undefined;
+  const search = /\s/.test(n) ? `label:"${n}"` : `label:${n}`;
+  return `${GMAIL_ORIGIN}/mail/u/0/#search/${encodeURIComponent(search)}`;
+}
+
 // ---- Labels added (docs/email-results.md, "Labels added") -------------------------------------------------------------------
 //
 // The short summary under a reply after Gmail labels were added (by a click or automatically): one entry per distinct label Gmail
-// shows on at least one of the messages, each with its "Open in Gmail" link, and a plain note when some of it did not happen. Built
+// shows on at least one of the messages, each with its "Open in Gmail" link and its "Mark as Read" link (gmailMarkReadLink), and a plain note when some of it did not happen. Built
 // at view time from the reply's confirmed label cards' recorded outcome only, for everyone who sees the reply (it is not the card,
 // which stays in the admin's Details). A label is linked only in the account it was added in, when that is the one connected now.
 //
@@ -114,13 +126,13 @@ export function gmailLabelLink(address: string | undefined, name: string): Gmail
 // batch's count: an organization that labels the same email in two batches counts it once. A card stored before message ids were
 // recorded adds its own count (nothing to deduplicate against). At EMAIL_GROUP_AT or more, `grouped` is set and each label carries
 // `count`, its distinct messages (a message with two labels counts under each); the assistant marker is then never a group.
-export type LabelsAdded = { labels: { name: string; gmail?: GmailLink; count?: number }[]; messages: number; grouped?: true; note?: string };
+export type LabelsAdded = { labels: { name: string; gmail?: GmailLink; markRead?: string; count?: number }[]; messages: number; grouped?: true; note?: string };
 type LabelCardLike = { kind: string; state: string; action?: string; outcome?: { labels?: Record<string, number>; applied?: string[]; account?: string; messageIds?: string[] } };
 export function labelsAddedOf(cards: readonly LabelCardLike[], address: string | undefined, o: { marker?: string } = {}): LabelsAdded | undefined {
   const current = address ? accountKeyOf(address) : undefined;
   const adds = cards.filter((c) => c.kind === "email_labels" && c.state === "confirmed" && c.action === "add" && Array.isArray(c.outcome?.applied));
   if (!adds.length) return undefined;
-  const seen = new Map<string, { name: string; gmail?: GmailLink }>();
+  const seen = new Map<string, { name: string; gmail?: GmailLink; markRead?: string }>();
   // Per label: the distinct ids it is on, plus the counts of older cards that recorded no ids.
   const on = new Map<string, { ids: Set<string>; legacy: number }>();
   const covered = new Set<string>();
@@ -137,7 +149,10 @@ export function labelsAddedOf(cards: readonly LabelCardLike[], address: string |
     if (!applied.length) none++;
     const same = current !== undefined && c.outcome!.account === current;
     for (const name of applied) {
-      if (!seen.has(name)) seen.set(name, same ? { name, gmail: gmailLabelLink(address, name) } : { name });
+      if (!seen.has(name)) {
+        const markRead = same ? gmailMarkReadLink(name) : undefined;
+        seen.set(name, same ? { name, gmail: gmailLabelLink(address, name), ...(markRead ? { markRead } : {}) } : { name });
+      }
       const g = on.get(name) ?? { ids: new Set<string>(), legacy: 0 };
       on.set(name, g);
       if (ids) for (const id of ids) g.ids.add(id);

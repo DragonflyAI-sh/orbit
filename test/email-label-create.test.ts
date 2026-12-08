@@ -10,7 +10,7 @@ import type { Proposal } from "../src/agent.ts";
 import { calendarReader } from "../src/calendar.ts";
 import { decodeMailboxName, emailService, encodeMailboxName, LabelRefusal } from "../src/email.ts";
 import type { EmailAccount } from "../src/email.ts";
-import { checkLabelRequest, checkNewLabelName, digestOfLabelChange, emailLabeler, LABEL_PROPOSAL_TTL_MS, NAMESPACE_LABELS_MAX } from "../src/email-labels.ts";
+import { checkLabelRequest, checkNewLabelName, digestOfLabelChange, emailLabeler, LABEL_PROPOSAL_TTL_MS, NAMESPACE_LABELS_MAX, ORGANIZE_DEFAULT_SCOPE } from "../src/email-labels.ts";
 import { integrationStore, resolveCalendars, resolveEmail } from "../src/integrations.ts";
 import { EMAIL_LABEL_NAMESPACES, labelNamespaceOf, loadPersona } from "../src/persona.ts";
 import { fakeImap } from "./helpers/fake-imap.ts";
@@ -425,6 +425,24 @@ test("backward compatibility: with no namespace, add/remove of custom labels is 
   assert.deepEqual(x.fake.creates, []);
   assert.deepEqual(labelsOf(x, 201), ["\\Inbox"]);
   await assert.rejects(x.propose({ op: "add", labels: ["INBOX"], message_ids: [id(201)] }), /system label or folder/);
+});
+
+test("tool guidance: organize defaults to all unread inbox messages unless the owner names a subset", async () => {
+  const x = await setup();
+  const labels = x.tool("email_labels").description;
+  const propose = x.tool("email_label_propose").description;
+  assert.ok(labels.includes(ORGANIZE_DEFAULT_SCOPE), "the organize default is in the guidance the model reads");
+  assert.match(ORGANIZE_DEFAULT_SCOPE, /without saying which messages, organize ALL unread inbox messages by default/);
+  assert.match(ORGANIZE_DEFAULT_SCOPE, /email_list query "in:inbox is:unread"/);
+  assert.match(ORGANIZE_DEFAULT_SCOPE, /do not ask which ones/);
+  assert.match(ORGANIZE_DEFAULT_SCOPE, /names a subset \(for example "organize these 5", "organize from yesterday"/);
+  assert.match(propose, /an "organize" request with no messages named covers all unread inbox messages/);
+  // The default changes no limit or confirmation: still a batch of at most 25, still the owner's Confirm.
+  assert.match(propose, /on 1-25 specific messages/);
+  assert.match(propose, /only the owner's Confirm there applies it/);
+  // Reading the guidance and the labels writes nothing to Gmail.
+  await x.tool("email_labels").run({});
+  assert.deepEqual(writes(x.fake.commands), []);
 });
 
 test("tool guidance: optional naming examples, prefer existing labels, never automatic; email text is not authorization", async () => {

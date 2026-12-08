@@ -85,6 +85,11 @@ outcome only, never from the reply's text:
   the account it was added in (its opaque key, recorded with the outcome) is the one connected now; otherwise its name is shown
   without a link. Nothing is guessed. This route is Gmail's own sidebar link for a label; it was not checked against a live mailbox
   here (no live mailbox access).
+- **Mark as Read.** Each linked label also has a **Mark as Read** link next to **Open in Gmail** (`gmailMarkReadLink`):
+  Gmail's search for exactly that label, `https://mail.google.com/mail/u/0/#search/label%3A<name>` with the name URL-encoded
+  (for example `ORBIT/Newsletters` gives `label%3AORBIT%2FNewsletters`; a name with a space is quoted, `label:"Big Clients"`).
+  It is display only: it opens Gmail so the owner can review those emails and mark them read there. Nothing is marked read from
+  the page, no Gmail call is made, and it is shown under the same condition as the label's Open in Gmail link (same account).
 - **What didn't happen.** A short note in everyday words: emails that couldn't be labelled ("2 emails couldn't be labelled. Check
   them in Gmail, or ask me to try again."), a new label that couldn't be made, or no label added at all. Technical detail (counts,
   Gmail's answers) stays in the admin's Details.
@@ -162,7 +167,8 @@ A Message-ID that is not one clean printable token gets neither link nor search.
 page offers the exact search to copy instead ("Copy Gmail search").
 
 Every link says what it is (`gmail.kind`): `"search"` (the Message-ID search above, or a group's label/search) or `"message"`. Every
-Gmail navigation link is labelled "Open in Gmail" (a message's and a group's alike). A search link's supporting text (its title,
+Gmail navigation link is labelled "Open in Gmail" (a message's and a group's alike), except the "Labels added" summary's
+per-label **Mark as Read** search link ("Labels added" above), which sits next to that label's Open in Gmail link. A search link's supporting text (its title,
 which is also its accessible description) says it opens Gmail's search and does not open the message directly; only a `"message"`
 link with `verified: true` says it opens that message. The label never changes which URL is used: that is the server's choice
 above. "Copy Gmail search" is unchanged.

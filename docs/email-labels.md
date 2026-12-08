@@ -21,6 +21,15 @@ checks everything against Gmail read-only and stores a proposal; it is not read-
 (nothing labels mail automatically or on a schedule). It also takes an optional `create_labels: [1-3]` (see "Creating labels"
 below); then `labels` and `message_ids` may be empty.
 
+### Organizing: which messages (default: all unread)
+
+When the owner asks to "organize" the inbox or their mail without naming which messages, the default is **all unread inbox
+messages**: the model lists them with `email_list` query `in:inbox is:unread` (in batches of up to 25 when there are more) and does
+not ask "which ones?". When the owner names a subset ("organize these 5", "organize from yesterday", a sender or a label), exactly
+that subset is used instead. This is guidance in the `email_labels` and `email_label_propose` tool descriptions
+(`ORGANIZE_DEFAULT_SCOPE`, `src/email-labels.ts`); it changes no authorization, batch cap or confirmation: every label change is
+still a card the owner confirms. Tests: `test/email-label-create.test.ts` ("tool guidance: organize defaults to all unread").
+
 ## Out of scope, by construction
 
 There is no code path here for: archiving, moving, deleting or trashing mail; marking read or unread (marking read is the

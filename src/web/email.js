@@ -46,6 +46,8 @@
   // account it was added in), and a plain note when some of it did not happen. Label names are the owner's own: textContent only.
   // `s.grouped` (16 or more distinct emails): each label also says how many of the emails it is on (an email with two labels counts
   // under each), and the title counts each email once.
+  // `s.labels[].markRead`: each label also has a "Mark as Read" link (Gmail's search for that label, in Gmail; display only).
+  const MARK_READ_LABEL = "Mark as Read";
   const emails = (n) => `${n} email${n === 1 ? "" : "s"}`;
   function labelsNode(s, mk) {
     const n = s.labels.length;
@@ -63,6 +65,15 @@
           row.append(mk("span", { className: "emsep", textContent: " — ", ariaHidden: "true" }));
           const a = mk("a", { className: "embtn emlink", href: url, target: "_blank", rel: "noopener noreferrer", textContent: GMAIL_LABEL, title: `Opens Gmail showing the emails labelled "${l.name}"` });
           a.setAttribute("aria-label", `${l.name} — ${GMAIL_LABEL}`);
+          row.append(a);
+        }
+        // "Mark as Read": Gmail's search for exactly this label (server-built, gmailMarkReadLink), to review these emails and mark
+        // them read in Gmail. It only opens Gmail; nothing is marked read from here.
+        const review = safeUrl(l.markRead);
+        if (review) {
+          row.append(mk("span", { className: "emsep", textContent: " · ", ariaHidden: "true" }));
+          const a = mk("a", { className: "embtn emlink emmarkread", href: review, target: "_blank", rel: "noopener noreferrer", textContent: MARK_READ_LABEL, title: `Opens Gmail's search for the emails labelled "${l.name}", to review them and mark them read in Gmail. Nothing is marked read from here.` });
+          a.setAttribute("aria-label", `${l.name} — ${MARK_READ_LABEL}`);
           row.append(a);
         }
         list.append(row);

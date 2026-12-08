@@ -12,7 +12,7 @@ import { calendarReader } from "../src/calendar.ts";
 import { SETTLED_LABEL_CHANNEL_TEXT, settledChannelCard } from "../src/channel-cards.ts";
 import { confirmPolicy, parseAutoConfirm } from "../src/confirm-policy.ts";
 import { accountKeyOf, emailService } from "../src/email.ts";
-import { gmailLabelLink, gmailSearchLink, GMAIL_ORIGIN, labelsAddedOf } from "../src/email-results.ts";
+import { gmailLabelLink, gmailMarkReadLink, gmailSearchLink, GMAIL_ORIGIN, labelsAddedOf } from "../src/email-results.ts";
 import { integrationStore, resolveCalendars, resolveEmail } from "../src/integrations.ts";
 import { placeSettledCards, settledDetailCard } from "../src/post-details.ts";
 import { jsonStore } from "../src/store.ts";
@@ -233,12 +233,38 @@ test("units: label links are exact and account-bound; another account gets names
   assert.deepEqual(many.labels.map((l) => l.name), ["Clients", "Big Clients", "Work/Projects"], "one per distinct label");
   assert.equal(many.messages, 4);
   const elsewhere = labelsAddedOf([done("a", ["Clients"])], "someone@example.com")!;
-  assert.deepEqual(elsewhere.labels, [{ name: "Clients" }], "a different connected account: the name, no link");
+  assert.deepEqual(elsewhere.labels, [{ name: "Clients" }], "a different connected account: the name, no link (no Mark as Read either)");
+  assert.deepEqual(many.labels.map((l) => l.markRead), [
+    `${GMAIL_ORIGIN}/mail/u/0/#search/label%3AClients`,
+    `${GMAIL_ORIGIN}/mail/u/0/#search/label%3A%22Big%20Clients%22`,
+    `${GMAIL_ORIGIN}/mail/u/0/#search/label%3AWork%2FProjects`,
+  ], "every linked label has its Mark as Read search; Open in Gmail is kept");
+  assert.ok(many.labels.every((l) => l.gmail?.kind === "label"));
   assert.equal(labelsAddedOf([labelCard("o", "open")], USER), undefined);
   assert.equal(labelsAddedOf([{ ...done("r", ["Clients"]), action: "remove" }], USER), undefined, "removals show no summary");
   assert.equal(labelsAddedOf([labelCard("old", "confirmed", { outcome: { httpStatus: 200, labels: { changed: 1 } } })], USER), undefined, "a card stored before this existed");
   const notMade = labelsAddedOf([done("c", [], { labels: { changed: 0, notCreated: 1, notAttempted: 1 } })], USER)!;
   assert.match(notMade.note!, /^A new label couldn't be made, so it wasn't added\. 1 email couldn't be labelled\./);
+});
+
+test("units: the Mark as Read link is Gmail's search for exactly that label, URL-encoded", () => {
+  const at = (name: string) => gmailMarkReadLink(name);
+  // Plain names and the brief's example.
+  assert.equal(at("Clients"), "https://mail.google.com/mail/u/0/#search/label%3AClients");
+  assert.equal(at("ORBIT/Newsletters"), "https://mail.google.com/mail/u/0/#search/label%3AORBIT%2FNewsletters");
+  // Special characters are encoded; a space makes the name one quoted term.
+  assert.equal(at("Work/Sub Team"), "https://mail.google.com/mail/u/0/#search/label%3A%22Work%2FSub%20Team%22");
+  assert.equal(at("A+B&C"), "https://mail.google.com/mail/u/0/#search/label%3AA%2BB%26C");
+  assert.equal(at("Café #1?"), "https://mail.google.com/mail/u/0/#search/label%3A%22Caf%C3%A9%20%231%3F%22");
+  assert.equal(at('Say "hi"\\'), "https://mail.google.com/mail/u/0/#search/label%3A%22Say%20hi%22", "quotes and backslashes dropped");
+  assert.equal(at(""), undefined);
+  assert.equal(at(' "" '), undefined);
+  // Always on Gmail's own origin, with the label search in the hash and nothing else.
+  const u = new URL(at("ORBIT/Newsletters")!);
+  assert.equal(u.origin, GMAIL_ORIGIN);
+  assert.equal(u.pathname, "/mail/u/0/");
+  assert.equal(u.search, "");
+  assert.equal(decodeURIComponent(u.hash), "#search/label:ORBIT/Newsletters");
 });
 
 test("units: the Gmail search fallback URL is unchanged by the new label", () => {
@@ -267,8 +293,8 @@ const viewCard = (c: Card, details = false) => ({ ...c, a2ui: cardSurface(c), ..
 const settled = (cid: string, applied: string[]) => labelCard(cid, "confirmed", { decidedBy: "auto", autoWhy: "a label change in your own mailbox, which can be undone", decidedAt: "2026-12-06T06:00:02Z", outcome: { httpStatus: 200, labels: { changed: 1 }, applied, account: KEY } });
 const summary = {
   labels: [
-    { name: "Big Clients", gmail: gmailLabelLink(USER, "Big Clients") },
-    { name: "Work/Projects", gmail: gmailLabelLink(USER, "Work/Projects") },
+    { name: "Big Clients", gmail: gmailLabelLink(USER, "Big Clients"), markRead: gmailMarkReadLink("Big Clients") },
+    { name: "Work/Projects", gmail: gmailLabelLink(USER, "Work/Projects"), markRead: gmailMarkReadLink("Work/Projects") },
   ],
   messages: 3,
 };
@@ -396,8 +422,11 @@ for (const mode of ["a2ui", "classic"] as const) {
     const links = await box.locator("a").evaluateAll((as: HTMLAnchorElement[]) => as.map((a) => [a.textContent, a.getAttribute("aria-label"), a.href]));
     assert.deepEqual(links, [
       ["Open in Gmail", "Big Clients — Open in Gmail", `${GMAIL_ORIGIN}/mail/?authuser=casey%40example.com#label/Big+Clients`],
+      ["Mark as Read", "Big Clients — Mark as Read", `${GMAIL_ORIGIN}/mail/u/0/#search/label%3A%22Big%20Clients%22`],
       ["Open in Gmail", "Work/Projects — Open in Gmail", `${GMAIL_ORIGIN}/mail/?authuser=casey%40example.com#label/Work%2FProjects`],
+      ["Mark as Read", "Work/Projects — Mark as Read", `${GMAIL_ORIGIN}/mail/u/0/#search/label%3AWork%2FProjects`],
     ]);
+    assert.match((await box.locator("a.emmarkread").first().getAttribute("title"))!, /Nothing is marked read from here/);
     assert.deepEqual(await box.locator(".emlabelname").allTextContents(), ["Big Clients", "Work/Projects"]);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, "no sideways scroll on a phone");
     // Opening Details shows the cards there; the summary stays where it is. A poll keeps the reader's choice.
@@ -423,7 +452,7 @@ test("browser (non-admin): no settled label card, no reference and no Details fo
   assert.equal(await page.$$eval(`${sel} [data-card="L1"], ${sel} [data-card="L2"]`, (x: Element[]) => x.length), 0);
   const row = replyRow(sel, "I added the labels.");
   assert.equal(await row.locator("details.mfoot [data-card], details.mfoot .cardwrap").count(), 0, "nothing of the card in Details either");
-  assert.equal(await row.locator(".emlabels a").count(), 2);
+  assert.equal(await row.locator(".emlabels a").count(), 4, "Open in Gmail and Mark as Read per label");
   assert.doesNotMatch(await row.textContent(), /SYNTH-LABEL-SUMMARY|digest|Add Gmail labels/);
   // The waiting card stays actionable for the owner.
   assert.equal(await page.$$eval(`${sel} .cardwrap`, (ns: Element[]) => ns.filter((n) => !n.closest("details")).length), 1);
