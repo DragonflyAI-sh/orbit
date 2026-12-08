@@ -89,6 +89,28 @@ outcome only, never from the reply's text:
   them in Gmail, or ask me to try again."), a new label that couldn't be made, or no label added at all. Technical detail (counts,
   Gmail's answers) stays in the admin's Details.
 
+### Large results (16 or more emails): grouped by label
+
+One email result, or one reply's "Labels added" summary, that covers **16 or more distinct messages** (`EMAIL_GROUP_AT`,
+`src/email-results.ts`) is shown as label groups only. 15 or fewer keep the individual presentation unchanged.
+
+- **What is shown.** One row per Gmail label the owner has: its name, how many of the result's emails carry it, and its
+  **Open in Gmail** label link (`gmailLabelLink`, only in the account the result was read from). There are no per-message rows,
+  senders or subjects: the view's `items` is empty and `grouped` holds `{ messages, groups, untagged?, unknown? }`. Show and Draft
+  reply need a row, so they are off; the result's own Gmail search link and "Mark N unread as read" (pinned to the same ids as
+  before, through the same confirmation) stay. The server's action checks always use the full result.
+- **Counting.** The threshold is on distinct message ids, never on summed group counts. Within a group each message counts once; a
+  message with two labels counts under each. "Labels added" counts the messages its cards covered, deduplicated across batches
+  (each confirmed add now records the ids Gmail showed the labels on, `outcome.messageIds`; a card stored before that adds its own
+  count).
+- **Where the labels come from.** Only what the reply read or confirmed: an `email_labels` read (each message's current labels,
+  the owner's own) and confirmed label adds. Nothing is guessed. A message whose labels were read and carry none of the owner's
+  labels is **Untagged**; a message whose labels were not read is counted in a plain "Labels not checked" note, never as untagged.
+  The assistant marker (`ORBIT` / `Nova`) and anything shaped like a system label are never a group.
+- **The reply that goes with it.** `email_list` (and `email_labels`) output for 16 or more messages carries a `presentation` note
+  telling the model the page groups them, so its reply summarizes instead of listing every email. A single `email_read` (detail the
+  owner asked for) is never grouped. Gmail reads and writes, labeling and read/unread state are unchanged.
+
 ## 2. Typed email results
 
 A reply's successful `email_list` call becomes a **group** and its `email_read` call a **single message** result

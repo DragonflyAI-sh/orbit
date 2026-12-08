@@ -114,7 +114,7 @@ import type { TaskScheduler } from "./task-scheduler.ts";
 import { taskVaultSync } from "./task-vault.ts";
 import { calendarResultsOf } from "./calendar-results.ts";
 import type { CalendarEnv } from "./calendar-results.ts";
-import { emailResultsOf, EmailActionRefusal, gmailSearchLink, labelsAddedOf, messageSearch, pinAction } from "./email-results.ts";
+import { emailResultsOf, emailViewOf, EmailActionRefusal, gmailSearchLink, messageSearch, pinAction } from "./email-results.ts";
 import type { EmailEnv } from "./email-results.ts";
 import { diagnosticsAllowed, placeSettledCards, privilegedCard, settledDetailCard, taskProvenanceOf, withoutCards, withoutDiagnostics, withoutPrivilegedCards } from "./post-details.ts";
 import type { TaskVaultPort } from "./task-vault.ts";
@@ -479,7 +479,7 @@ export function buildServer({
   // the install's role; the legacy /chat answer, which anyone may call, decides per request.
   const viewDiagnostics = diagnosticsAllowed(true, role);
   // Typed email results (src/email-results.ts): what the provider offers now, read at view time.
-  const emailEnv = (): EmailEnv => ({ address: integrations?.email.accountAddress(), read: Boolean(integrations), draft: Boolean(integrations), markRead: Boolean(integrations?.markRead) });
+  const emailEnv = (): EmailEnv => ({ address: integrations?.email.accountAddress(), read: Boolean(integrations), draft: Boolean(integrations), markRead: Boolean(integrations?.markRead), ...(labelNamespace ? { marker: labelNamespace } : {}) });
   // Typed calendar results are bound to the calendars connected now (src/calendar-results.ts), never to an address.
   const calendarEnv = (): CalendarEnv => ({ calendars: integrations?.calendar.identities?.() ?? [], now: now ?? (() => new Date()) });
   const viewOpts = { diagnostics: viewDiagnostics, email: integrations ? emailEnv : undefined, calendar: integrations ? calendarEnv : undefined };
@@ -725,9 +725,9 @@ export function buildServer({
     const messages = c.messages.map(({ calls, gallery, ...m }) => {
       const galleries = gallery?.length ? display.galleries(assistantSessionId(), safeGalleries(gallery)) : undefined;
       const env = integrations && m.role === "assistant" ? emailEnv() : undefined;
-      const email = env ? emailResultsOf(calls, env) : [];
-      // Labels added by this reply's confirmed label cards (src/email-results.ts labelsAddedOf): for everyone who sees the reply.
-      const labelsAdded = env && m.cards?.length ? labelsAddedOf(c.cards.filter((x) => m.cards!.includes(x.id)), env.address) : undefined;
+      // Typed results (a large one grouped by label) and the labels added by this reply's confirmed label cards (src/email-results.ts
+      // emailViewOf): for everyone who sees the reply.
+      const { email, labelsAdded } = env ? emailViewOf(calls, m.cards?.length ? c.cards.filter((x) => m.cards!.includes(x.id)) : [], env) : { email: [], labelsAdded: undefined };
       const calendar = integrations && m.role === "assistant" ? calendarResultsOf(calls, calendarEnv) : [];
       const v = { ...m, ...(calls ? { calls: calls.map(({ output, ...x }) => ({ ...x, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}), ...(email.length ? { email } : {}), ...(labelsAdded ? { labelsAdded } : {}), ...(calendar.length ? { calendar } : {}), ...(task ? { task } : {}) };
       return viewDiagnostics ? v : withoutDiagnostics(v);

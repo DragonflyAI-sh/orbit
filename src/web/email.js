@@ -44,17 +44,21 @@
   // "Labels added" (docs/email-results.md): after Gmail labels were added (by a click or automatically), a short summary in the
   // reply's normal flow, never inside Details: one line per label with its "Open in Gmail" link (Gmail opened at that label, in the
   // account it was added in), and a plain note when some of it did not happen. Label names are the owner's own: textContent only.
+  // `s.grouped` (16 or more distinct emails): each label also says how many of the emails it is on (an email with two labels counts
+  // under each), and the title counts each email once.
+  const emails = (n) => `${n} email${n === 1 ? "" : "s"}`;
   function labelsNode(s, mk) {
     const n = s.labels.length;
     const box = mk("section", { className: "emailres emlabels", ariaLabel: "Labels added in Gmail" });
     if (n) {
       const head = n === 1 ? `Added the label "${s.labels[0].name}"` : `Added ${n} labels`;
-      const count = s.messages > 0 ? ` to ${s.messages} email${s.messages === 1 ? "" : "s"}.` : ".";
+      const count = s.messages > 0 ? ` to ${emails(s.messages)}.` : ".";
       box.append(mk("div", { className: "emhead" }, mk("span", { className: "emtitle", textContent: `${head}${count}` })));
       const list = mk("ul", { className: "emlist" });
       for (const l of s.labels) {
         const url = l.gmail ? safeUrl(l.gmail.url) : null;
         const row = mk("li", { className: "emrow emlabel" }, mk("span", { className: "emlabelname", textContent: l.name }));
+        if (s.grouped && typeof l.count === "number") row.append(mk("span", { className: "emcount", textContent: ` · ${emails(l.count)}` }));
         if (url) {
           row.append(mk("span", { className: "emsep", textContent: " — ", ariaHidden: "true" }));
           const a = mk("a", { className: "embtn emlink", href: url, target: "_blank", rel: "noopener noreferrer", textContent: GMAIL_LABEL, title: `Opens Gmail showing the emails labelled "${l.name}"` });
@@ -66,6 +70,42 @@
       box.append(list);
     }
     if (s.note) box.append(mk("div", { className: "emnote", role: "note", textContent: s.note }));
+    return box;
+  }
+
+  // A large result (docs/email-results.md, "Large results"): the server sent label groups instead of messages. One row per Gmail
+  // label with how many of the emails carry it and its "Open in Gmail" label link, then "Untagged" (labels read, none of the owner's)
+  // and a plain note for emails whose labels were not checked. No email rows, senders or subjects.
+  function groupedNode(r, mk, ref, status, markIds) {
+    const g = r.grouped;
+    const box = mk("section", { className: "emailres emgrouped", ariaLabel: "Email search results, grouped by label" });
+    const head = mk("div", { className: "emhead" }, mk("span", { className: "emtitle", textContent: `${r.query ? `"${r.query}"` : "Email"}: ${emails(g.messages)}, grouped by label${r.unreadIds && r.unreadIds.length ? ` · ${r.unreadIds.length} unread` : ""}` }));
+    const search = gmailControl(mk, r.search, status);
+    if (search) head.append(search);
+    box.append(head);
+    if (r.stale === "account") box.append(mk("div", { className: "emnote", textContent: "Read from a different Gmail account than the one connected now: its actions and links are off. Ask again to list this account's mail." }));
+    const list = mk("ul", { className: "emlist emgroups" });
+    for (const x of g.groups || []) {
+      const row = mk("li", { className: "emrow emlabelgroup" }, mk("span", { className: "emlabelname", textContent: x.name }), mk("span", { className: "emcount", textContent: ` · ${emails(x.count)}` }));
+      const url = x.gmail ? safeUrl(x.gmail.url) : null;
+      if (url) {
+        row.append(mk("span", { className: "emsep", textContent: " — ", ariaHidden: "true" }));
+        const a = mk("a", { className: "embtn emlink", href: url, target: "_blank", rel: "noopener noreferrer", textContent: GMAIL_LABEL, title: `Opens Gmail showing the emails labelled "${x.name}"` });
+        a.setAttribute("aria-label", `${x.name} — ${GMAIL_LABEL}`);
+        row.append(a);
+      }
+      list.append(row);
+    }
+    if (g.untagged) list.append(mk("li", { className: "emrow emlabelgroup emuntagged" }, mk("span", { className: "emlabelname", textContent: "Untagged" }), mk("span", { className: "emcount", textContent: ` · ${emails(g.untagged)}` })));
+    if (list.childElementCount) box.append(list);
+    if (g.unknown) box.append(mk("div", { className: "emnote", textContent: `${g.groups && g.groups.length || g.untagged ? "Labels not checked for" : "Labels were not checked for these"} ${emails(g.unknown)}. Ask me to sort them by label to see where they go.` }));
+    const caps = r.capabilities || {};
+    if (caps.markRead && r.unreadIds && r.unreadIds.length) {
+      const n = r.unreadIds.length;
+      const btn = mk("button", { type: "button", className: "embtn", textContent: `Mark ${n} unread as read` });
+      btn.onclick = async () => { btn.disabled = true; await markIds(r.unreadIds.slice(), "unread", `Marking the ${n} unread message${n === 1 ? "" : "s"} in this result as read`); btn.disabled = false; };
+      box.append(mk("div", { className: "emactions emgroup" }, btn, mk("span", { className: "emnote", textContent: "Only the unread emails in this result; nothing else in the mailbox." })));
+    }
     return box;
   }
 
@@ -109,6 +149,12 @@
       row.badge.className = "embadge";
       if (row.mark) row.mark.remove();
     };
+
+    if (r.kind === "group" && r.grouped) {
+      const box = groupedNode(r, mk, ref, status, markIds);
+      box.append(live);
+      return box;
+    }
 
     const list = mk("ul", { className: "emlist" });
     for (const it of r.items) {

@@ -22,7 +22,7 @@ import type { StoredGallery } from "./photo-ref.ts";
 import type { Card, CardState, StoredCall, Thread, ThreadMessage, Threads } from "./threads.ts";
 import { calendarResultsOf } from "./calendar-results.ts";
 import type { CalendarEnv, CalendarResult } from "./calendar-results.ts";
-import { emailResultsOf, labelsAddedOf } from "./email-results.ts";
+import { emailViewOf } from "./email-results.ts";
 import type { EmailEnv, EmailResult, LabelsAdded } from "./email-results.ts";
 import { placeSettledCards, taskProvenanceOf, withoutDiagnostics, withoutPrivilegedCards, type TaskProvenance } from "./post-details.ts";
 
@@ -191,9 +191,9 @@ export function threadService(d: {
       const { calls, gallery, ...m } = stored;
       const galleries = gallery?.length ? d.galleries?.(id, safeGalleries(gallery)) : undefined;
       const env = d.email && m.role === "assistant" ? d.email() : undefined;
-      const email = env ? emailResultsOf(calls, env) : [];
-      // Labels added by this reply's confirmed label cards: a short summary with links, for everyone who sees the reply (src/email-results.ts).
-      const labelsAdded = env && m.cards?.length ? labelsAddedOf(t.cards.filter((c) => m.cards!.includes(c.id)), env.address) : undefined;
+      // Typed results (a large one grouped by label) and the labels added by this reply's confirmed label cards: a short summary with
+      // links, for everyone who sees the reply (src/email-results.ts emailViewOf).
+      const { email, labelsAdded } = env ? emailViewOf(calls, m.cards?.length ? t.cards.filter((c) => m.cards!.includes(c.id)) : [], env) : { email: [], labelsAdded: undefined };
       const calendar = d.calendar && m.role === "assistant" ? calendarResultsOf(calls, d.calendar) : [];
       const v: MessageView = { ...m, ...(calls ? { calls: calls.map(({ output, ...c }) => ({ ...c, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}), ...(email.length ? { email } : {}), ...(labelsAdded ? { labelsAdded } : {}), ...(calendar.length ? { calendar } : {}), ...(task ? { task } : {}) };
       return d.diagnostics === false ? withoutDiagnostics(v) : v;
@@ -495,7 +495,7 @@ export function threadService(d: {
     // What a confirmation returned, recorded on the card: ids into the authoritative records, or a refusal.
     settle(proposalId: string, result: { code: number; body: unknown }): void {
       if (!threads.threadOfCard(proposalId)) return;
-      const b = (result.body ?? {}) as { id?: unknown; opId?: unknown; commit?: unknown; steer?: { n?: unknown }; error?: unknown; job?: { id?: unknown }; labels?: unknown; applied?: unknown; account?: unknown };
+      const b = (result.body ?? {}) as { id?: unknown; opId?: unknown; commit?: unknown; steer?: { n?: unknown }; error?: unknown; job?: { id?: unknown }; labels?: unknown; applied?: unknown; account?: unknown; results?: unknown };
       const jobId = typeof b.id === "string" ? b.id : typeof b.job?.id === "string" ? b.job.id : undefined;
       const opId = typeof b.opId === "string" ? b.opId : undefined;
       const steerN = typeof b.steer?.n === "number" ? b.steer.n : undefined;
@@ -512,7 +512,12 @@ export function threadService(d: {
       // The labels a Gmail "add" put on its messages, by name, and the account's opaque key (src/email-labels.ts confirm).
       const applied = Array.isArray(b.applied) ? b.applied.filter((n): n is string => typeof n === "string" && n.length > 0 && n.length <= 200 && maskText(n) === n).slice(0, 10) : undefined;
       const account = typeof b.account === "string" && /^[0-9a-f]{16}$/.test(b.account) ? b.account : undefined;
-      threads.recordOutcome(proposalId, { ...(jobId ? { jobId } : {}), ...(opId ? { opId } : {}), ...(commit ? { commit } : {}), ...(steerN ? { steerN } : {}), ...(labels ? { labels } : {}), ...(applied ? { applied } : {}), ...(account ? { account } : {}), httpStatus: result.code, ...(error ? { error: error.slice(0, 300) } : {}) }, state);
+      // Which messages Gmail showed the labels on (read back as changed, or already there): their ids only, so a reply that labels in
+      // several batches counts each message once (src/email-results.ts labelsAddedOf). Never a subject or sender.
+      const messageIds = applied && Array.isArray(b.results)
+        ? [...new Set((b.results as unknown[]).flatMap((x) => (x && typeof x === "object" && typeof (x as { id?: unknown }).id === "string" && ["changed", "already"].includes(String((x as { outcome?: unknown }).outcome)) && /^\d{1,12}\.\d{1,12}$/.test((x as { id: string }).id) ? [(x as { id: string }).id] : [])))].slice(0, 25)
+        : undefined;
+      threads.recordOutcome(proposalId, { ...(jobId ? { jobId } : {}), ...(opId ? { opId } : {}), ...(commit ? { commit } : {}), ...(steerN ? { steerN } : {}), ...(labels ? { labels } : {}), ...(applied ? { applied } : {}), ...(account ? { account } : {}), ...(messageIds ? { messageIds } : {}), httpStatus: result.code, ...(error ? { error: error.slice(0, 300) } : {}) }, state);
     },
   };
 }

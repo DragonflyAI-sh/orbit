@@ -29,6 +29,8 @@ import { createHash } from "node:crypto";
 import type { ChatTool, Proposal, Proposals } from "./agent.ts";
 import { accountKeyOf, decodeMailboxName, encodeMailboxName, LabelRefusal, maskAddress } from "./email.ts";
 import type { EmailService, LabelChange, LabelChangeResult, LabelCreate, LabelOp, LabelOutcome } from "./email.ts";
+import { EMAIL_GROUP_AT } from "./email-results.ts";
+import { LARGE_RESULT_NOTE } from "./email-tools.ts";
 import { validLabelNamespace } from "./persona.ts";
 
 export const LABEL_BATCH_MAX = 25;
@@ -284,6 +286,7 @@ export function emailLabeler(d: { mail: EmailService; proposals: Proposals; now?
             messages: ctx.messages.map((m) => ({ id: m.id, from: m.from, subject: m.subject, date: m.date, labels: m.labels.map((l) => name.get(l) ?? l) })),
             ...(ctx.missing.length ? { missing: ctx.missing } : {}),
             ...(ctx.stale.length ? { outOfDate: ctx.stale } : {}),
+            ...(ctx.messages.length >= EMAIL_GROUP_AT ? { presentation: LARGE_RESULT_NOTE(ctx.messages.length) } : {}),
             note,
             untrusted: UNTRUSTED,
           },
