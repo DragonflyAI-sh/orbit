@@ -123,6 +123,10 @@ export const PROTOCOL_RECOVERED_NOTE = (n: number) =>
 export const PROTOCOL_REFUSED = (family: ProtocolFamily, retried: boolean, withheld = false) =>
   `The model answered with raw tool-call markup (${family}) instead of a reply or a valid tool call${retried ? ", again after ORBIT asked once more" : ""}${withheld ? `, and ${retried ? "then " : ""}again when ORBIT withdrew the tools and asked for a plain answer` : ""}. ORBIT did not show it and ran nothing from it; only the tool calls listed with this reply ran. Ask again to retry.`;
 
+// The owner-visible note on a reply whose last answer was still markup on a step with no tools: ORBIT wrote the reply's text itself.
+export const PROTOCOL_REPLACED_NOTE = (family: ProtocolFamily, retried: boolean) =>
+  `The model's final answer was raw tool-call markup (${family}) instead of prose${retried ? ", again after ORBIT asked once more" : ""}: with no tools offered in that step, it wrote another tool call as text. ORBIT did not show it and ran nothing from it, and wrote this reply's text itself. Only the tool calls listed with this reply ran. Ask again (for example "continue") for a new reply.`;
+
 // The owner-visible note on a reply that ended with a plain answer because the model's tool calls kept arriving as text.
 export const PROTOCOL_WITHHELD_NOTE = (family: ProtocolFamily) =>
   `The model kept writing its tool call as raw markup (${family}) instead of using the tool-calling interface. ORBIT ran nothing from that text, withdrew the tools for the rest of this reply and asked the model for a plain answer. Only the tool calls listed with this reply ran; anything else that was asked for was not done. Ask again to retry.`;
