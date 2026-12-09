@@ -12,6 +12,7 @@
 // only: the fixed Gmail origin, the connected address and the message's own Message-ID header.
 import { accountKeyOf, cleanMessageId } from "./email.ts";
 import { MARK_READ_MAX } from "./email-read-status.ts";
+import { collectedOf } from "./email-organize.ts";
 
 export const EMAIL_PROVIDER = "gmail-imap" as const;
 // The only host and scheme a Gmail link may have. The page checks it again before it draws a link.
@@ -126,7 +127,9 @@ export function gmailMarkReadLink(name: string): string | undefined {
 // batch's count: an organization that labels the same email in two batches counts it once. A card stored before message ids were
 // recorded adds its own count (nothing to deduplicate against). At EMAIL_GROUP_AT or more, `grouped` is set and each label carries
 // `count`, its distinct messages (a message with two labels counts under each); the assistant marker is then never a group.
-export type LabelsAdded = { labels: { name: string; gmail?: GmailLink; markRead?: string; count?: number }[]; messages: number; grouped?: true; note?: string };
+// `processed`: how many messages the reply's organization collected (every page, src/email-organize.ts), when it collected any: the
+// summary then reads "to N of M emails", so a large inbox shows its full total, never only the first page.
+export type LabelsAdded = { labels: { name: string; gmail?: GmailLink; markRead?: string; count?: number }[]; messages: number; processed?: number; grouped?: true; note?: string };
 type LabelCardLike = { kind: string; state: string; action?: string; outcome?: { labels?: Record<string, number>; applied?: string[]; account?: string; messageIds?: string[] } };
 export function labelsAddedOf(cards: readonly LabelCardLike[], address: string | undefined, o: { marker?: string } = {}): LabelsAdded | undefined {
   const current = address ? accountKeyOf(address) : undefined;
@@ -261,7 +264,9 @@ export function compactEmailResult(r: EmailResult, membership: LabelMembership, 
 export function emailViewOf(calls: readonly StoredCallLike[] | undefined, cards: readonly LabelCardLike[], env: EmailEnv): { email: EmailResult[]; labelsAdded?: LabelsAdded } {
   const results = emailResultsOf(calls, env);
   const email = results.map((r) => (r.kind === "group" ? compactEmailResult(r, labelMembershipOf(calls, cards, r.account), env) : r));
-  const labelsAdded = cards.length ? labelsAddedOf(cards, env.address, { marker: env.marker }) : undefined;
+  const added = cards.length ? labelsAddedOf(cards, env.address, { marker: env.marker }) : undefined;
+  const processed = added ? collectedOf(calls) : undefined;
+  const labelsAdded = added && processed !== undefined ? { ...added, processed: Math.max(processed, added.messages) } : added;
   return { email, ...(labelsAdded ? { labelsAdded } : {}) };
 }
 
