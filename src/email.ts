@@ -499,8 +499,10 @@ export function emailService(source: () => EmailAccount | undefined, o: { connec
         return { inbox: Number(m.match(/MESSAGES (\d+)/i)?.[1] ?? 0), unread: Number(m.match(/UNSEEN (\d+)/i)?.[1] ?? 0), drafts: b.drafts };
       });
     },
-    // Newest first: messages matching a Gmail search (in:inbox by default), at most `limit`.
-    async list(query: string, limit: number): Promise<{ query: string; total: number; messages: EmailSummary[]; account: string }> {
+    // Newest first: messages matching a Gmail search (in:inbox by default), at most `limit`. `before` (a UID, from an earlier page's
+    // `next`) continues with the matches older than that page: the organize flow's pagination (src/email-organize.ts). Left out, the
+    // result is exactly as before (the email_list tool never passes it). `next` is set only when older matches remain.
+    async list(query: string, limit: number, o: { before?: number } = {}): Promise<{ query: string; total: number; messages: EmailSummary[]; account: string; validity: number; next?: number }> {
       const a = account();
       return session(a, async (s) => {
         const b = await boxes(s);
@@ -509,7 +511,12 @@ export function emailService(source: () => EmailAccount | undefined, o: { connec
         const r = await s.run(`UID SEARCH CHARSET UTF-8 X-GM-RAW {${q.length}}`, [q]);
         if (r.status !== "OK") throw new ImapError(`search failed: ${r.text.slice(0, 160)}`, "protocol");
         const uids = r.untagged.filter((u) => str(u[0]).toUpperCase() === "SEARCH").flatMap((u) => u.slice(1).map((t) => Number(str(t)))).filter((n) => n > 0).sort((x, y) => x - y);
-        return { query, total: uids.length, messages: await summaries(s, validity, uids.slice(-limit)), account: accountKeyOf(a.address) };
+        const before = o.before;
+        if (before !== undefined && (!Number.isSafeInteger(before) || before < 1)) throw new Error("before must be a message UID from an earlier page.");
+        const older = before === undefined ? uids : uids.filter((u) => u < before);
+        const page = older.slice(-limit);
+        const next = older.length > page.length && page.length ? page[0] : undefined;
+        return { query, total: uids.length, messages: await summaries(s, validity, page), account: accountKeyOf(a.address), validity, ...(next !== undefined ? { next } : {}) };
       });
     },
     // One message: headers, readable text (at most `maxChars`), attachments listed but not opened.

@@ -24,11 +24,26 @@ below); then `labels` and `message_ids` may be empty.
 ### Organizing: which messages (default: all unread)
 
 When the owner asks to "organize" the inbox or their mail without naming which messages, the default is **all unread inbox
-messages**: the model lists them with `email_list` query `in:inbox is:unread` (in batches of up to 25 when there are more) and does
-not ask "which ones?". When the owner names a subset ("organize these 5", "organize from yesterday", a sender or a label), exactly
+messages**, however many there are, and the model does not ask "which ones?". When the owner names a subset ("organize these 5", "organize from yesterday", a sender or a label), exactly
 that subset is used instead. This is guidance in the `email_labels` and `email_label_propose` tool descriptions
 (`ORGANIZE_DEFAULT_SCOPE`, `src/email-labels.ts`); it changes no authorization, batch cap or confirmation: every label change is
 still a card the owner confirms. Tests: `test/email-label-create.test.ts` ("tool guidance: organize defaults to all unread").
+
+### Organizing: every unread message (pagination)
+
+`email_list` returns at most 25 messages per call (the newest), so on its own it would only ever reach the first page. The organize
+flow therefore starts with `email_organize_collect` (`src/email-organize.ts`, read-only, offered with the label tools): it pages
+through every message matching `in:inbox is:unread` (or a query the model gives), 25 at a time, with the mail service's UID cursor
+(`list(query, limit, { before })` returns `next`, the oldest UID of the page, while older matches remain; each page continues
+strictly below the previous one, so it always ends). A mailbox renumbered between pages (a new UIDVALIDITY) stops the collection
+rather than mixing two numberings. It returns every id split into batches of at most 25 (`email_label_propose`'s cap), and the
+model reads and proposes for **every** batch; each card is still confirmed by the owner. `email_list`, `email_labels` and
+`email_label_propose` are unchanged: the cursor is an optional argument `email_list` never passes.
+
+The display threshold (16 or more grouped by label, 15 or fewer one by one; `EMAIL_GROUP_AT`) is presentation only: it adds a
+`presentation` note and never changes how many messages are collected, batched or proposed. The "Labels added" summary counts every
+message labelled across all batches and, when the reply collected messages, carries `processed` (the collected total), shown as
+"to 25 of 40 emails" when fewer were labelled than collected. Tests: `test/email-organize.test.ts`.
 
 ## Out of scope, by construction
 

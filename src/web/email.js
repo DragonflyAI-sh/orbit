@@ -54,7 +54,9 @@
     const box = mk("section", { className: "emailres emlabels", ariaLabel: "Labels added in Gmail" });
     if (n) {
       const head = n === 1 ? `Added the label "${s.labels[0].name}"` : `Added ${n} labels`;
-      const count = s.messages > 0 ? ` to ${emails(s.messages)}.` : ".";
+      // "of M": every message the organization collected (all pages), when it is more than were labelled.
+      const of = typeof s.processed === "number" && s.processed > s.messages ? ` of ${s.processed}` : "";
+      const count = s.messages > 0 ? (of ? ` to ${s.messages}${of} emails.` : ` to ${emails(s.messages)}.`) : ".";
       box.append(mk("div", { className: "emhead" }, mk("span", { className: "emtitle", textContent: `${head}${count}` })));
       const list = mk("ul", { className: "emlist" });
       for (const l of s.labels) {

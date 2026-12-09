@@ -36,7 +36,7 @@ import { validLabelNamespace } from "./persona.ts";
 // The organize flow's default scope (docs/email-labels.md, "Organizing: which messages"): when the owner asks to "organize" without
 // naming which messages, it means all unread inbox messages; the model does not ask "which ones?". A subset the owner names wins.
 // Guidance only: it changes no authorization, batch cap or confirmation (every change is still a card the owner confirms).
-export const ORGANIZE_DEFAULT_SCOPE = 'Organizing: when the owner asks to "organize" the inbox or their mail without saying which messages, organize ALL unread inbox messages by default: list them with email_list query "in:inbox is:unread" (in batches of up to 25 when there are more) and do not ask which ones. Only when the owner names a subset (for example "organize these 5", "organize from yesterday", a sender or a label) use exactly that subset instead.';
+export const ORGANIZE_DEFAULT_SCOPE = 'Organizing: when the owner asks to "organize" the inbox or their mail without saying which messages, organize ALL unread inbox messages by default, however many there are: collect every one with email_organize_collect (it pages through all of them; email_list query "in:inbox is:unread" alone shows only the newest 25), then read and propose labels for every batch of up to 25, and do not ask which ones. How many messages are shown one by one or grouped in the reply never limits how many are organized. Only when the owner names a subset (for example "organize these 5", "organize from yesterday", a sender or a label) use exactly that subset instead.';
 
 export const LABEL_BATCH_MAX = 25;
 export const LABELS_PER_CHANGE_MAX = 3;
