@@ -124,20 +124,14 @@ test("literal DSML leak naming a tool not offered: never run, never shown; ORBIT
   assert.match(diags[0].sha256, /^[0-9a-f]{16}$/);
 });
 
-test("repeated leak: bounded to one retry and one request without tools, then an honest error; no markup in the message and no tool run", async () => {
+test("repeated leak: bounded to one retry and one request without tools, then ORBIT's own text with a note; no markup anywhere and no tool run", async () => {
   const { tool, runs } = counter();
   const model = scripted([say(LEAK)]);
-  await assert.rejects(
-    runChat({ model, messages: user, limits: [], tools: [tool] }),
-    (err: unknown) => {
-      assert.ok(err instanceof ModelProtocolError);
-      assert.match(err.message, /raw tool-call markup \(dsml\) instead of a reply or a valid tool call, again after ORBIT asked once more, and then again when ORBIT withdrew the tools and asked for a plain answer/);
-      assert.match(err.message, /ran nothing from it/);
-      assert.equal(err.message.includes(BAR), false);
-      assert.deepEqual(err.diagnostics.map((d) => [d.action, d.toolsOffered]), [["retried", true], ["withheld", true], ["refused", false]]);
-      return true;
-    },
-  );
+  const out = await runChat({ model, messages: user, limits: [], tools: [tool] });
+  assert.match(out.text, /^I could not finish this: my tool calls kept arriving as text, which ORBIT does not run/);
+  assert.match(out.incomplete!.join(" "), /final answer was raw tool-call markup \(dsml\) instead of prose, again after ORBIT asked once more[\s\S]*ran nothing from it, and wrote this reply's text itself/);
+  assert.equal(JSON.stringify(out).includes(BAR), false);
+  assert.deepEqual(out.protocol!.map((d) => [d.action, d.toolsOffered]), [["retried", true], ["withheld", true], ["refused", false]]);
   assert.equal(model.seen.length, 1 + PROTOCOL_RETRIES_MAX + 1, "the step, its one retry, and one request without tools: never more");
   assert.deepEqual(model.seen.map((x) => x.tools.length), [1, 1, 0]);
   assert.equal(runs.length, 0);
@@ -184,20 +178,27 @@ test("tool-loop limit: the forced final step's markup is retried once without to
   assert.equal(out.text, "The tool-round budget ran out; here is what I found.");
 });
 
-test("tool-loop limit: markup again on the final step ends the reply with an error, and no further tool runs", async () => {
+test("tool-loop limit: markup again on the final step ends the reply with ORBIT's budget text and a note, and no further tool runs", async () => {
   const { tool, runs } = counter();
   let k = 0;
   const model = scripted((s) => (s.tools.length ? { text: "", calls: [call("memory_search", { query: `q${k++}` }, `c${k}`)] } : say(DSML)));
-  await assert.rejects(runChat({ model, messages: user, limits: [], tools: [tool] }), ModelProtocolError);
+  const out = await runChat({ model, messages: user, limits: [], tools: [tool] });
+  assert.match(out.text, /^I stopped after 20 rounds of tool calls without reaching an answer/);
+  assert.equal(out.capped, true);
+  assert.match(out.incomplete!.join(" "), /final answer was raw tool-call markup \(dsml\)/);
+  assert.equal(out.calls.length, MAX_ROUNDS, "every call that ran is on record");
   assert.equal(runs.length, MAX_ROUNDS);
-  assert.equal(model.seen.length, MAX_ROUNDS + 2);
+  assert.equal(model.seen.length, MAX_ROUNDS + 2, "the final step and its one retry: no third request");
 });
 
 test("a structured call on the final (no-tools) step is never run, and markup there is still rejected", async () => {
   const { tool, runs } = counter();
   const model = scripted((s) => (s.tools.length ? { text: "", calls: [call("memory_search", { query: String(Math.random()) })] } : { text: DSML, calls: [call("memory_search", {})] }));
-  await assert.rejects(runChat({ model, messages: user, limits: [], tools: [tool], maxRounds: 1 }), ModelProtocolError);
+  const out = await runChat({ model, messages: user, limits: [], tools: [tool], maxRounds: 1 });
+  assert.match(out.text, /^I stopped after 1 rounds of tool calls/);
+  assert.equal(JSON.stringify(out).includes(BAR), false);
   assert.equal(runs.length, 1);
+  assert.equal(out.calls.length, 1, "the structured call sent with the final step's markup is neither run nor recorded");
 });
 
 test("tool output and user messages that contain markup are data: nothing runs from them and they are not rejected", async () => {
@@ -285,16 +286,14 @@ test("fallback path: OpenRouter DSML content for a tool not offered (finish stop
   assert.equal(diags[0].model, "vendor/dsml-model");
 });
 
-test("fallback path: truncated DSML (finish length) every time ends in an error that names the fallback model, after three paid requests", async () => {
+test("fallback path: truncated DSML (finish length) every time ends with ORBIT's own text and a note naming the fallback model, after three paid requests", async () => {
   const { model, requests } = fallbackWorld([{ content: DSML.slice(0, 60), finish: "length" }]);
   const { tool, runs } = counter();
-  await assert.rejects(runChat({ model, messages: user, limits: [], tools: [tool], fallback: true }), (err: unknown) => {
-    assert.ok(err instanceof ModelProtocolError);
-    assert.match(err.message, /OpenRouter fallback \(vendor\/dsml-model\)/);
-    assert.match(err.incomplete.join(" "), /cut off at the output limit/);
-    assert.deepEqual(err.diagnostics.map((d) => [d.action, d.notRecovered, d.cut]), [["retried", "cut", true], ["withheld", "cut", true], ["refused", "no-tools", true]]);
-    return true;
-  });
+  const out = await runChat({ model, messages: user, limits: [], tools: [tool], fallback: true });
+  assert.match(out.text, /^I could not finish this/);
+  assert.match(out.incomplete!.join(" "), /OpenRouter fallback \(vendor\/dsml-model\)/);
+  assert.doesNotMatch(out.incomplete!.join(" "), /cut off at the output limit/, "ORBIT's own text was not cut off; the rejected responses' notes are not attached to it");
+  assert.deepEqual(out.protocol!.map((d) => [d.action, d.notRecovered, d.cut]), [["retried", "cut", true], ["withheld", "cut", true], ["refused", "no-tools", true]]);
   assert.equal(requests.length, 3, "the step, one retry, one request without tools");
   assert.equal(requests[1].tools.length, 1);
   assert.equal(requests[2].tools, undefined);
@@ -305,7 +304,7 @@ test("fallback path: truncated DSML (finish length) every time ends in an error 
 
 const prep = (tools: ChatTool[]): TurnPrep => ({ memory: [], limits: [], tools, isOwner: true });
 
-test("persisted thread: a refused reply is stored as an error without markup, survives reload, and the user's quote is kept verbatim", async () => {
+test("persisted thread: a reply whose answers were all markup is stored as ORBIT's own text without markup, survives reload, and the user's quote is kept verbatim", async () => {
   const dir = join(mkdtempSync(join(tmpdir(), "orbit-protocol-")), "threads");
   const threads = threadStore(dir);
   const logs: unknown[] = [];
@@ -315,26 +314,27 @@ test("persisted thread: a refused reply is stored as an error without markup, su
   const t = threads.create("Leak");
   const quote = `What is this? ${LEAK}`;
   const first = await svc.turn(t.id, quote, prep([tool]));
-  assert.match(first.error!, /raw tool-call markup \(dsml\)/);
+  assert.equal(first.error, undefined);
   const stored = threads.get(t.id)!;
   const [u, a] = stored.messages;
   assert.equal(u.text, quote, "the user's quotation is stored exactly");
-  assert.equal(a.status, "error");
-  assert.equal(a.text.includes(BAR) || a.error!.includes(BAR), false);
+  assert.notEqual(a.status, "error");
+  assert.match(a.text, /^I could not finish this: my tool calls kept arriving as text/);
+  assert.equal(JSON.stringify(a).includes(BAR), false);
   assert.equal(JSON.stringify(svc.view(t.id)).split(BAR).length - 1, quote.split(BAR).length - 1, "the only markup on the page is the user's own quote");
   // Reloaded from disk by a fresh store, as after a restart.
   const reloaded = threadStore(dir).get(t.id)!;
   assert.equal(reloaded.messages[0].text, quote);
-  assert.equal(reloaded.messages[1].status, "error");
+  assert.equal(reloaded.messages[1].text, a.text);
   assert.equal(JSON.stringify(reloaded.messages[1]).includes(BAR), false);
   assert.equal(runs.length, 0);
   assert.equal(logs.length, 3);
   assert.equal(JSON.stringify(logs).includes(BAR), false);
-  // Next turn: the error reply is not replayed, the user's quote is.
+  // Next turn: ORBIT's own text is what is replayed for that reply (never the markup), and the user's quote is.
   const second = await svc.turn(t.id, "try again", prep([tool]));
   assert.equal(second.error, undefined);
   const input = model.seen.at(-1)!.input;
-  assert.deepEqual(input.filter((i) => "role" in i && i.role === "assistant"), []);
+  assert.deepEqual(input.filter((i) => "role" in i && i.role === "assistant").map((i) => (i as { content: string }).content), [a.text]);
   assert.equal((input[0] as { content: string }).content, quote);
 });
 
@@ -473,7 +473,8 @@ test("recovery: after a retry a well-formed DSML response is recovered; a leak o
   assert.equal(out.protocol?.map((d) => d.action).join(), "retried,recovered");
   const { tool: t2, runs: r2 } = counter();
   const capped = scripted((s) => (s.tools.length ? { text: "", calls: [call("memory_search", { query: String(Math.random()) })] } : say(DSML)));
-  await assert.rejects(runChat({ model: capped, messages: user, limits: [], tools: [t2], maxRounds: 1 }), ModelProtocolError);
+  const out2 = await runChat({ model: capped, messages: user, limits: [], tools: [t2], maxRounds: 1 });
+  assert.match(out2.text, /^I stopped after 1 rounds/);
   assert.equal(r2.length, 1, "only the structured call of round 0 ran");
 });
 
@@ -549,11 +550,10 @@ const writer = () => {
   return { tool, runs };
 };
 const CUT_WRITE = "I'll add that to the project note.\n\n" + tag("tool_calls") + "\n" + tag("invoke", ' name="vault_append_section"') + "\n" + tag("parameter", ' name="path" string="true"') + "Projects/agent-platform.md" + tag("parameter", "", true) + "\n" + tag("parameter", ' name="text" string="true"') + "## Session log\n" + "- a long line of notes\n".repeat(40);
-const REPORTED = /raw tool-call markup \(dsml\) instead of a reply or a valid tool call, again after ORBIT asked once more\. ORBIT did not show it and ran nothing from it; only the tool calls listed with this reply ran\. Ask again to retry\. It came from the OpenRouter fallback \(deepseek\/deepseek-v4-flash\)\./;
 
 test("reported failure: the fallback's tool call is cut off and leaks as DSML twice; the reply now ends with a plain answer, not an error", async () => {
-  // Before this change the second leak threw ModelProtocolError with exactly the text Rai reported (REPORTED, asserted for the
-  // no-tools case below, where it is still the outcome). Now the third request, without tools, answers.
+  // Before 2026-12-08 the second leak threw ModelProtocolError with exactly the text Rai reported. Now the third request, without
+  // tools, answers.
   const { model, requests } = orWorld([orBody(CUT_WRITE, { finish: "length" }), orBody(CUT_WRITE, { finish: "length" }), orBody("I could not write the note: my tool call did not go through. Nothing was changed in the vault.")]);
   const { tool, runs } = writer();
   const diags: ProtocolDiagnostic[] = [];
@@ -583,36 +583,56 @@ test("reported failure: the fallback's tool call is cut off and leaks as DSML tw
   assert.equal(JSON.stringify(diags).includes("Session log"), false);
 });
 
-test("reported failure: when the request without tools is markup too, the reply still ends with the honest error, after exactly three paid requests", async () => {
+test("reported failure: when the request without tools is markup too, the reply ends with ORBIT's own text after exactly three paid requests", async () => {
   const { model, requests } = orWorld([orBody(CUT_WRITE, { finish: "length" })]);
   const { tool, runs } = writer();
-  await assert.rejects(runChat({ model, messages: user, limits: [], tools: [tool], fallback: true }), (err: unknown) => {
-    assert.ok(err instanceof ModelProtocolError);
-    assert.match(err.message, /again after ORBIT asked once more, and then again when ORBIT withdrew the tools and asked for a plain answer\. ORBIT did not show it and ran nothing from it/);
-    assert.match(err.message, /It came from the OpenRouter fallback \(deepseek\/deepseek-v4-flash\)\./);
-    assert.equal(err.message.includes(BAR), false);
-    assert.deepEqual(err.diagnostics.map((d) => d.action), ["retried", "withheld", "refused"]);
-    return true;
-  });
+  const out = await runChat({ model, messages: user, limits: [], tools: [tool], fallback: true });
+  assert.match(out.text, /^I could not finish this: my tool calls kept arriving as text/);
+  assert.match(out.incomplete!.join(" "), /It came from the OpenRouter fallback \(deepseek\/deepseek-v4-flash\)\./);
+  assert.equal(JSON.stringify(out).includes(BAR), false);
+  assert.deepEqual(out.protocol!.map((d) => d.action), ["retried", "withheld", "refused"]);
   assert.equal(requests.length, 3);
   assert.equal(runs.length, 0);
 });
 
-test("reported failure on the final step (no tools to withdraw): unchanged, the exact reported error after two requests", async () => {
-  // Round 0 runs a real structured call; with maxRounds 1 the next step is the forced final one, sent without tools, where a model
-  // that still wants a tool can only write the call as text.
+// ---- the final-step leak (2026-12-09, from the host's model_protocol_text lines) ------------------------------------------------
+//
+// What the log showed, three times: step 12, toolsOffered false, notRecovered "no-tools", cut false, provider Relace, and the retry
+// returning the same text (same digest). The reply had stopped offering tools before the round cap, and the model, still wanting a
+// tool, wrote the next call as DSML on the forced final step.
+
+test("final-step leak, as logged: tools withheld mid-task, the same DSML twice; the reply ends with ORBIT's stop text and a note, not an error", async () => {
+  // Round 0 runs a real structured call; with maxRounds 1 the next step is the forced final one, sent without tools.
   const structured = [{ id: "call_1", type: "function", function: { name: "vault_append_section", arguments: JSON.stringify({ path: "Inbox/a.md", text: "x" }) } }];
   const leak = wrap(invoke("vault_append_section", [["path", "Inbox/b.md"], ["text", "y"]]));
-  const { model, requests } = orWorld([orBody("", { finish: "tool_calls", tool_calls: structured }), orBody(leak)]);
+  const { model, requests } = orWorld([orBody("", { finish: "tool_calls", tool_calls: structured, provider: "Relace" }), orBody(leak, { provider: "Relace" })]);
   const { tool, runs } = writer();
-  await assert.rejects(runChat({ model, messages: user, limits: [], tools: [tool], fallback: true, maxRounds: 1 }), (err: unknown) => {
-    assert.ok(err instanceof ModelProtocolError);
-    assert.match(err.message, REPORTED);
-    assert.deepEqual(err.diagnostics.map((d) => [d.action, d.notRecovered]), [["retried", "no-tools"], ["refused", "no-tools"]]);
-    return true;
-  });
-  assert.equal(requests.length, 3, "the tool step, the final step, its one retry");
+  const diags: ProtocolDiagnostic[] = [];
+  const out = await runChat({ model, messages: user, limits: [], tools: [tool], fallback: true, maxRounds: 1, onProtocol: (d) => diags.push(d) });
+  assert.match(out.text, /^I stopped after 1 rounds of tool calls without reaching an answer[\s\S]*Calls made are listed below; anything not listed was not done\.$/);
+  assert.equal(out.capped, true);
+  assert.match(out.incomplete!.join(" "), /final answer was raw tool-call markup \(dsml\) instead of prose, again after ORBIT asked once more: with no tools offered in that step, it wrote another tool call as text\. ORBIT did not show it and ran nothing from it, and wrote this reply's text itself\. Only the tool calls listed with this reply ran\.[\s\S]*It came from the OpenRouter fallback \(deepseek\/deepseek-v4-flash\)\./);
+  assert.equal(JSON.stringify(out).includes(BAR), false);
+  assert.deepEqual(diags.map((d) => [d.action, d.step, d.attempt, d.toolsOffered, d.notRecovered, d.cut, d.provider, d.sha256 === diags[0].sha256]), [
+    ["retried", 1, 0, false, "no-tools", false, "Relace", true],
+    ["refused", 1, 1, false, "no-tools", false, "Relace", true],
+  ]);
+  assert.equal(requests.length, 3, "the tool step, the final step, its one retry: no further paid request");
   assert.deepEqual(runs, [{ path: "Inbox/a.md", text: "x" }], "only the structured call ran; the well-formed DSML on the no-tools step never did");
+  assert.equal(out.calls.length, 1);
+});
+
+test("final-step leak when the tool-result budget stopped the loop: the reply says the budget was reached", async () => {
+  const big: ChatTool = { name: "email_list", description: "d", parameters: { type: "object", properties: {} }, run: async () => ({ value: { rows: "r".repeat(6000) }, provenance: "live", source: "test/email" }) };
+  let k = 0;
+  const model = scripted((seen) => (seen.tools.length ? { text: "", calls: [call("email_list", { page: k++ }, `c${k}`)] } : say(wrap(invoke("email_list", [["page", "9", true]])))));
+  const out = await runChat({ model, messages: user, limits: [], tools: [big], resultBudgetBytes: 20_000 });
+  assert.equal(out.resultBudget?.stopped, true);
+  assert.equal(out.capped, false);
+  assert.match(out.text, /^I stopped because this reply's tool results reached ORBIT's per-reply budget \(20000 bytes\)/);
+  assert.match(out.incomplete!.join(" "), /final answer was raw tool-call markup \(dsml\)/);
+  assert.equal(model.seen.filter((x) => !x.tools.length).length, 2, "the final step and one retry");
+  assert.equal(JSON.stringify(out).includes(BAR), false);
 });
 
 test("leak after real tool rounds: the calls that ran stay on record, are not run again, and the plain answer reports them", async () => {
@@ -638,7 +658,8 @@ test("the request without tools runs nothing: a structured call or recoverable D
   assert.equal(a.runs.length, 0);
   const b = counter();
   const withDsml = scripted((_s, n) => (n < 2 ? say(LEAK) : say(DSML)));
-  await assert.rejects(runChat({ model: withDsml, messages: user, limits: [], tools: [b.tool] }), ModelProtocolError);
+  const refused = await runChat({ model: withDsml, messages: user, limits: [], tools: [b.tool] });
+  assert.match(refused.text, /^I could not finish this/);
   assert.equal(b.runs.length, 0, "DSML that would be recoverable on a step with tools is not recovered once the tools are withdrawn");
   assert.equal(withDsml.seen.length, 3);
 });

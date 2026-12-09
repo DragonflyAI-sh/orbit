@@ -6,7 +6,7 @@ import type { FallbackInfo, ImageSupport, Item, Message, ModelPort, ToolDef } fr
 import type { MutatingAction } from "./ops/admin-protocol.ts";
 import type { SysMutatingAction } from "./ops/sys-protocol.ts";
 import type { Result } from "./ports.ts";
-import { detectProtocolText, digestOf, PROTOCOL_RECOVERED_NOTE, PROTOCOL_REFUSED, PROTOCOL_RETRY_NOTE, PROTOCOL_WITHHELD_NOTE, PROTOCOL_WITHHELD_TEXT, readDsmlCalls } from "./tool-protocol.ts";
+import { detectProtocolText, digestOf, PROTOCOL_RECOVERED_NOTE, PROTOCOL_REFUSED, PROTOCOL_REPLACED_NOTE, PROTOCOL_RETRY_NOTE, PROTOCOL_WITHHELD_NOTE, PROTOCOL_WITHHELD_TEXT, readDsmlCalls } from "./tool-protocol.ts";
 import type { DsmlRefusal, ProtocolDiagnostic } from "./tool-protocol.ts";
 import { callItemBytes, fitOutput, NOT_RUN_ERROR, notRunOutput, outputItemBytes, REPLY_TOOL_RESULT_BUDGET_BYTES, RESULT_BUDGET_NOTE, TOOL_RESULT_MIN_BYTES, utf8Bytes } from "./tool-result-budget.ts";
 
@@ -29,8 +29,9 @@ export const MAX_OUTPUT_CHARS = 8000;
 // fallback) from spending more than one extra request per reply.
 export const PROTOCOL_RETRIES_MAX = 1;
 
-// A reply ended because the model answered with tool-call markup written as text, and the bounded retry did not produce an answer or
-// a valid tool call. Nothing in the markup ran. Calls that ran in earlier rounds are already on record through onCall.
+// A PLAIN reply (screenReply: no tools, no retry) was tool-call markup written as text. Nothing in the markup ran. runChat no longer
+// throws this: a tool-using reply whose last answer is still markup ends with ORBIT's own stop text and a note instead
+// (docs/tool-protocol-leaks.md, "The final-step leak").
 // `diagnostics` is privacy-safe evidence (no model text); `accounting`/`incomplete` carry the notes of the rounds before it.
 export class ModelProtocolError extends Error {
   readonly diagnostics: ProtocolDiagnostic[];
@@ -500,9 +501,14 @@ export async function runChat(options: {
         merge(incomplete, [PROTOCOL_WITHHELD_NOTE(hit.family)]);
         continue;
       }
+      // Markup again on a step with no tools (the forced final step after its retry, or the request made after the tools were
+      // withdrawn). There is nothing left to ask for: the text is refused, nothing in it runs, and the reply ends with ORBIT's own
+      // statement of why it stopped (the same text an empty final answer gets, below) plus an owner-visible note, instead of an error.
+      // The calls that ran are on record either way. The rejected response's completeness notes are not attached: its text is not used.
       tell({ ...facts, action: "refused" });
-      merge(incomplete, step.incomplete);
-      throw new ModelProtocolError(`${PROTOCOL_REFUSED(hit.family, protocolRetries > 0, protocolStop)}${step.fallback ? ` It came from the OpenRouter fallback (${step.fallback.model}).` : ""}`, [...protocol], [...accounting], [...incomplete]);
+      merge(incomplete, [`${PROTOCOL_REPLACED_NOTE(hit.family, protocolRetries > 0)}${step.fallback ? ` It came from the OpenRouter fallback (${step.fallback.model}).` : ""}`]);
+      step = { ...step, text: "", calls: [] };
+      break;
     }
     // Calls a step asks for when it was offered no tools are never run.
     if (!step.calls.length || stop) {
