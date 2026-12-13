@@ -1,7 +1,9 @@
 // Discord as a chat channel (docs/discord.md). One bot, one channel, one human: messages the owner writes in the instance's channel
 // are turns in the Assistant conversation, and the reply is posted back to the channel as an ordinary chat message. While a turn
 // runs the channel shows "typing", and once it uses tools, one small status message that is edited in place (never a message per
-// step). Turns typed in the web app are not shown here unless the instance asks for that (discord.mirrorWeb).
+// step). A turn typed in the web app or the mobile app is shown here too, as it happens: the owner's message (under the owner's own
+// name and picture, through a webhook the bot keeps in the channel), then typing, the status message and the reply. It is one
+// conversation on every surface; nothing shown says where a message was typed (discord.mirrorWeb: false turns this off).
 //
 // Configuration (all three, or the channel stays off):
 //   token    the bot token, systemd credential <persona id>.discord-bot (/etc/credstore/<id>.discord-bot, root 0600)
@@ -69,7 +71,8 @@ export function discordSettings(env: NodeJS.ProcessEnv, persona: { discord?: { n
   return {
     ...(mode === "urgent" || mode === "all" || mode === "off" ? { notifications: mode } : {}),
     ...(channel && SNOWFLAKE.test(channel) ? { notificationsChannelId: channel } : {}),
-    mirrorWeb: mirror ? mirror === "on" || mirror === "true" || mirror === "1" : persona.discord?.mirrorWeb === true,
+    // On unless the instance says no: every surface shows the same conversation.
+    mirrorWeb: mirror ? !(mirror === "off" || mirror === "false" || mirror === "0") : persona.discord?.mirrorWeb !== false,
     problems,
   };
 }
@@ -114,7 +117,7 @@ export function discordChannel(
   turn: ChannelTurn,
   // `notifications`: what /notifications lists (absent: the command is not registered). `progressMs`: the shortest time between two
   // edits of the status message. `busyWaitMs` x `busyTries`: how long a message waits for a reply already running elsewhere.
-  o: { webUrl?: string; name?: string; decide?: ChannelDecide; notifications?: () => ChannelNotice[]; progressMs?: number; busyWaitMs?: number; busyTries?: number } & Deps = {},
+  o: { webUrl?: string; name?: string; decide?: ChannelDecide; notifications?: () => ChannelNotice[]; progressMs?: number; busyWaitMs?: number; busyTries?: number; mirrorMaxMs?: number } & Deps = {},
 ) {
   const http = o.fetch ?? fetch;
   const Socket = o.WebSocket ?? (globalThis.WebSocket as unknown as new (url: string) => WS);
@@ -173,10 +176,10 @@ export function discordChannel(
   // `replyTo`: the first part names the owner's message (used only when other messages came in between). `components`: a row for
   // the last part (a link button). Mentions in the text never ping anyone. A part that fails is logged and the rest are not sent
   // (so the channel never shows a reply with a hole).
-  async function post(text: string, opts: { replyTo?: string; components?: unknown[]; fallback?: string } = {}): Promise<boolean> {
+  async function post(text: string, opts: { replyTo?: string; components?: unknown[]; fallback?: string; silent?: boolean } = {}): Promise<boolean> {
     const parts = splitDiscord(discordMarkdown(text.trim() || "(empty reply)"), MAX_CONTENT);
     for (const [i, content] of parts.entries()) {
-      const base = { content, allowed_mentions: { parse: [] }, ...(i === 0 && opts.replyTo ? { message_reference: { message_id: opts.replyTo, fail_if_not_exists: false } } : {}) };
+      const base = { content, allowed_mentions: { parse: [] }, ...(opts.silent ? { flags: SILENT } : {}), ...(i === 0 && opts.replyTo ? { message_reference: { message_id: opts.replyTo, fail_if_not_exists: false } } : {}) };
       const withRow = i === parts.length - 1 && opts.components?.length;
       let res = await rest("POST", `/channels/${config.channelId}/messages`, withRow ? { ...base, components: opts.components } : base).catch((e) => e as Error);
       // A row Discord refuses (a link it does not accept) never costs the reply: the part is sent again without it, the link as text.
@@ -498,21 +501,13 @@ export function discordChannel(
     return `-# 🔧 ${count}: ${all.slice(0, 8).join(" · ")}${all.length > 8 ? ` · +${all.length - 8} more` : ""}`;
   }
 
-  async function handle(message: { id: string; content: string; attachments?: unknown[] }) {
-    // The first thing this turn posts names the owner's message only if something else arrived after it.
+  // Shows one turn in the channel while it runs and when it ends: typing, the status message, then the reply and its cards. `run`
+  // is the turn itself (a Discord message's, or one typed on another surface that the server reports here). `messageId`: the
+  // owner's Discord message, named by the first thing posted only if something else arrived after it. `silent`: the reply does not
+  // push (the owner is reading it where it was typed).
+  async function present(run: (onStep: (step: ChannelStep) => void) => Promise<ChannelTurnResult>, p: { messageId?: string; notes?: () => string[]; silent?: boolean } = {}) {
     let statusId: string | undefined;
-    const replyTo = () => (latestId && latestId !== message.id && latestId !== statusId ? message.id : undefined);
-    let text = message.content.trim();
-    const files = message.attachments?.length ? await readAttachments(message.attachments) : { photos: [], text: "", notes: [] as string[] };
-    text = (text + files.text).trim();
-    if (text.length > MAX_TURN_CHARS) {
-      text = text.slice(0, MAX_TURN_CHARS);
-      files.notes.push(`The message with its attached text was longer than ${MAX_TURN_CHARS} characters, so the end was cut.`);
-    }
-    if (!text && !files.photos.length) {
-      await post(files.notes.length ? files.notes.join("\n") : "That message had no text, so there was nothing to answer.", { replyTo: replyTo() });
-      return;
-    }
+    const replyTo = () => (p.messageId && latestId && latestId !== p.messageId && latestId !== statusId ? p.messageId : undefined);
     typing();
     const keepTyping = every(typing, 8000);
     // Status: nothing until the first tool call finishes; then one message, edited at most once per `progressMs`.
@@ -553,27 +548,115 @@ export function discordChannel(
     };
     let out: ChannelTurnResult;
     try {
-      const extra = { ...(files.photos.length ? { photos: files.photos } : {}), onStep };
-      out = await turn(text, extra);
-      // A reply already running (typed in the web app, or a task turn): wait for it instead of sending the owner away at once.
-      for (let i = 0; out.busy && i < busyTries && !stopped; i++) {
-        await new Promise((r) => later(r, busyWaitMs));
-        out = await turn(text, extra);
-      }
+      out = await run(onStep);
     } catch (e) {
       out = { error: e instanceof Error ? e.message : "the turn failed" };
     } finally {
       stopEvery(keepTyping);
     }
-    handled++;
     if (timer) cancel(timer);
     timer = undefined;
     // The status message ends as the turn's compact trace; the reply is a new message, so it notifies like any chat message.
     if (statusId || steps.length) await writeStatus(true);
     const lines = [formatResult(out)];
-    if (files.notes.length) lines.push(`\n\n📎 ${files.notes.join(" ")}`);
-    await post(lines.join(""), { replyTo: replyTo(), ...rowFor(out) });
+    const notes = p.notes?.() ?? [];
+    if (notes.length) lines.push(`\n\n📎 ${notes.join(" ")}`);
+    await post(lines.join(""), { replyTo: replyTo(), ...(p.silent ? { silent: true } : {}), ...rowFor(out) });
     for (const card of out.cards ?? []) await postCard(card);
+  }
+
+  async function handle(message: { id: string; content: string; attachments?: unknown[] }) {
+    let text = message.content.trim();
+    const files = message.attachments?.length ? await readAttachments(message.attachments) : { photos: [], text: "", notes: [] as string[] };
+    text = (text + files.text).trim();
+    if (text.length > MAX_TURN_CHARS) {
+      text = text.slice(0, MAX_TURN_CHARS);
+      files.notes.push(`The message with its attached text was longer than ${MAX_TURN_CHARS} characters, so the end was cut.`);
+    }
+    if (!text && !files.photos.length) {
+      await post(files.notes.length ? files.notes.join("\n") : "That message had no text, so there was nothing to answer.", { replyTo: latestId && latestId !== message.id ? message.id : undefined });
+      return;
+    }
+    await present(
+      async (onStep) => {
+        try {
+          const extra = { ...(files.photos.length ? { photos: files.photos } : {}), onStep };
+          let out = await turn(text, extra);
+          // A reply already running (typed in the web app, or a task turn): wait for it instead of sending the owner away at once.
+          for (let i = 0; out.busy && i < busyTries && !stopped; i++) {
+            await new Promise((r) => later(r, busyWaitMs));
+            out = await turn(text, extra);
+          }
+          return out;
+        } finally {
+          handled++;
+        }
+      },
+      { messageId: message.id, notes: () => files.notes },
+    );
+  }
+
+  // ---- The owner's message from another surface (docs/discord.md, "One conversation on every surface"). A bot cannot post as a
+  // person, so the message goes through a webhook the bot keeps in the channel, with the owner's Discord name and picture: it
+  // reads as the owner's own message (Discord marks it APP). The bot never runs a webhook's message as a turn (MESSAGE_CREATE
+  // below), so showing it here can never start one. Without the Manage Webhooks permission the bot posts the text itself, as a quote.
+  let hook: { id: string; token: string } | null | undefined; // undefined: not looked up yet; null: not permitted
+  let owner: { name: string; avatar?: string } | undefined;
+  const sawOwner = (d: any) => {
+    const name = [d?.member?.nick, d?.author?.global_name, d?.author?.username].find((x) => typeof x === "string" && x.trim());
+    if (name) owner = { name: String(name).trim().slice(0, 80), ...(typeof d.author.avatar === "string" && /^[a-z0-9_]{8,64}$/i.test(d.author.avatar) ? { avatar: d.author.avatar } : {}) };
+  };
+  async function ownerProfile() {
+    if (!owner) {
+      const res = await rest("GET", `/users/${config.ownerId}`).catch(() => undefined);
+      if (res?.ok) sawOwner({ author: await res.json().catch(() => ({})) });
+    }
+    // Discord refuses these words in webhook names; a display name that has one is shown as "You".
+    const name = owner && !/clyde|discord/i.test(owner.name) ? owner.name : "You";
+    return { username: name, ...(owner?.avatar ? { avatar_url: `https://cdn.discordapp.com/avatars/${config.ownerId}/${owner.avatar}.png` } : {}) };
+  }
+  async function ownerHook(): Promise<{ id: string; token: string } | null> {
+    if (hook !== undefined) return hook;
+    const refused = () => {
+      log("mirror_webhook_unavailable", { detail: "the bot may not manage webhooks in the channel (Manage Webhooks); messages typed elsewhere are shown as quotes" });
+      return (hook = null);
+    };
+    try {
+      const list = await rest("GET", `/channels/${config.channelId}/webhooks`);
+      if (list.status === 403) return refused();
+      if (!list.ok) return null;
+      const all = (await list.json().catch(() => [])) as any[];
+      const mine = (Array.isArray(all) ? all : []).find((w) => w?.type === 1 && typeof w.token === "string" && SNOWFLAKE.test(String(w.id)) && ((appId && w.application_id === appId) || (botId && w.user?.id === botId)));
+      if (mine) return (hook = { id: String(mine.id), token: mine.token });
+      const made = await rest("POST", `/channels/${config.channelId}/webhooks`, { name: `${(o.name ?? "Assistant").replace(/clyde|discord/gi, "").trim().slice(0, 40) || "Assistant"} conversation` });
+      if (made.status === 403) return refused();
+      const w = made.ok ? ((await made.json().catch(() => ({}))) as { id?: unknown; token?: unknown }) : {};
+      return typeof w.id === "string" && typeof w.token === "string" && SNOWFLAKE.test(w.id) ? (hook = { id: w.id, token: w.token }) : null;
+    } catch {
+      return null;
+    }
+  }
+  async function postOwner(text: string, photos: number): Promise<void> {
+    const body = [text.trim(), photos ? `-# 📷 ${photos === 1 ? "1 photo" : `${photos} photos`}` : ""].filter(Boolean).join("\n") || "(empty message)";
+    const h = await ownerHook();
+    if (h) {
+      const who = await ownerProfile();
+      const parts = splitDiscord(body, MAX_CONTENT);
+      let sent = 0;
+      for (const content of parts) {
+        const res = await rest("POST", `/webhooks/${h.id}/${h.token}?wait=true`, { content, ...who, allowed_mentions: { parse: [] }, flags: SILENT }).catch((e) => e as Error);
+        if (res instanceof Error || !res.ok) {
+          // A webhook that is gone is looked up again next time; this message falls back to the bot's own post.
+          if (!(res instanceof Error) && res.status === 404) hook = undefined;
+          log("mirror_webhook_failed", { status: res instanceof Error ? res.message.slice(0, 120) : res.status });
+          break;
+        }
+        sent++;
+      }
+      if (sent === parts.length) return;
+      if (sent > 0) return void log("mirror_incomplete", { sent, of: parts.length });
+    }
+    await post(body.split("\n").map((l) => `> ${l}`).join("\n"), { silent: true });
   }
 
   function dispatch(t: string, d: any) {
@@ -592,11 +675,13 @@ export function discordChannel(
     } else if (t === "MESSAGE_CREATE") {
       if (d?.channel_id !== config.channelId) return;
       if (d?.id) latestId = String(d.id);
-      if (!d?.author || d.author.bot || d.author.id === botId) return;
+      // Never a turn: bots, this bot, and anything a webhook posted (the owner's own messages from other surfaces come back this way).
+      if (!d?.author || d.webhook_id || d.author.bot || d.author.id === botId) return;
       if (d.author.id !== config.ownerId) {
         log("ignored_non_owner", { author: String(d.author.id).slice(0, 20) });
         return;
       }
+      sawOwner(d);
       if (d.type !== 0 && d.type !== 19) return; // default messages and replies only
       if (!registered && typeof d.guild_id === "string") void register(d.guild_id);
       const message = { id: String(d.id), content: typeof d.content === "string" ? d.content : "", attachments: Array.isArray(d.attachments) ? d.attachments : [] };
@@ -738,18 +823,33 @@ export function discordChannel(
     status(): PortStatus {
       return { port: "discord", state, impl: "discord-gateway", detail, verifiedAt };
     },
-    // A turn sent from another interface (the web page, the app), shown in the channel too. Off by default (discord.mirrorWeb,
-    // docs/discord.md "Settings"): main.ts calls this only when the instance asks for it. The channel then shows the owner's
-    // message, quoted under "You", and the reply. Queued behind Discord turns; skipped while the bot is not connected.
-    mirror(turn: { text: string; photos: number; reply?: string; error?: string; proposals: number; cards?: ChannelCard[] }) {
-      if (state === "down") return;
-      const said = turn.text.trim() ? turn.text.trim().split("\n").map((l) => `> ${l}`).join("\n") : "> (photos only)";
-      const photos = turn.photos ? `\n> 📷 ${turn.photos === 1 ? "1 photo" : `${turn.photos} photos`}` : "";
+    // A turn typed on another surface (the web page, the mobile app), shown in the channel as it happens. The server calls this
+    // when the turn starts and gets back where to report its steps and its end. The channel shows the owner's message, then
+    // typing and the status message while the turn runs, then the reply, all sent silently (the owner is reading it elsewhere).
+    // Queued behind Discord turns, so the channel keeps the conversation's order; skipped while the bot is not connected. `done`
+    // must be called once; if it never is, the channel stops waiting after `mirrorMaxMs`.
+    mirror(start: { text: string; photos: number }): { onStep: (step: ChannelStep) => void; done: (result: ChannelTurnResult) => void } | undefined {
+      if (state === "down") return undefined;
+      const early: ChannelStep[] = [];
+      let forward: ((step: ChannelStep) => void) | undefined;
+      let finish!: (r: ChannelTurnResult) => void;
+      const result = new Promise<ChannelTurnResult>((r) => (finish = r));
       queue = queue
         .then(async () => {
-          if ((await post(`**You:**\n${said}${photos}`)) && (await post(formatResult(turn), rowFor(turn)))) for (const card of turn.cards ?? []) await postCard(card);
+          await postOwner(start.text, start.photos);
+          await present(
+            (onStep) => {
+              forward = onStep;
+              early.splice(0).forEach(onStep);
+              let giveUp: ReturnType<typeof setTimeout> | undefined;
+              const waited = new Promise<ChannelTurnResult>((r) => (giveUp = later(() => r({ error: "The reply did not arrive here. It is in the web app." }), o.mirrorMaxMs ?? 30 * 60_000)));
+              return Promise.race([result, waited]).finally(() => giveUp && cancel(giveUp));
+            },
+            { silent: true },
+          );
         })
         .catch((e) => log("mirror_failed", { detail: e instanceof Error ? e.message.slice(0, 200) : "error" }));
+      return { onStep: (step) => (forward ? forward(step) : void early.push(step)), done: (r) => finish(r) };
     },
     // Tests: wait for queued turns and replies.
     idle: () => queue,

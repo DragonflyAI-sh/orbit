@@ -274,9 +274,13 @@ export type Deps = {
     // `decide`: what a channel calls when its owner presses a card's button (src/channel-cards.ts).
     onTurn?: (turn: ChannelTurn, decide: ChannelDecide) => void;
     describe?: string;
-    // A turn sent from the web page's Assistant tab, so the channel can show it too (the channel is the same conversation).
-    // `proposals`: cards that wait on the web page only; `cards`: cards the channel may show with their buttons.
-    mirror?: (turn: { text: string; photos: number; reply?: string; error?: string; proposals: number; cards?: ChannelCard[] }) => void;
+    // A turn sent from the web page's Assistant tab (or the app), so the channel can show it too, as it happens: it is the same
+    // conversation on every surface.
+    // Called when the turn starts; what it returns is told each finished tool call and, once, how the turn ended. `proposals`: cards
+    // that wait on the web page only; `cards`: cards the channel may show with their buttons.
+    mirror?: (start: { text: string; photos: number }) =>
+      | { onStep?: (step: { name?: string; ok: boolean }) => void; done: (turn: { reply?: string; error?: string; proposals?: number; cards?: ChannelCard[] }) => void }
+      | undefined;
   };
   // The clock for thread cards and the recent-context note. Tests inject one; it must be the clock the proposals use.
   now?: () => Date;
@@ -1382,7 +1386,7 @@ export function buildServer({
     };
     let out: Awaited<ReturnType<typeof asvc.turn>>;
     try {
-      out = await asvc.turn(ASSISTANT_ID, message, { notes: [boundNotes(prep.notes), prep.digest].filter(Boolean).join("\n\n") || undefined, memory: prep.used, limits: prep.current, tools: prep.offered, allow: allowAgent(true, "assistant"), isOwner: true, ...(refs.length ? { attachments: refs } : {}),
+      out = await asvc.turn(ASSISTANT_ID, message, { notes: [boundNotes(prep.notes), prep.digest].filter(Boolean).join("\n\n") || undefined, memory: prep.used, limits: prep.current, tools: prep.offered, allow: allowAgent(true, "assistant"), isOwner: true, origin: "discord", ...(refs.length ? { attachments: refs } : {}),
         // The channel's status message: a tool's name only for the role that sees tool details on the page (viewDiagnostics); otherwise a count.
         ...(extra?.onStep ? { onStep: (step: { name: string; ok: boolean }) => extra.onStep!(viewDiagnostics ? { name: step.name, ok: step.ok } : { ok: step.ok }) } : {}) });
     } catch (e) {
@@ -2250,9 +2254,27 @@ export function buildServer({
         // roll) runs while the turn holds it, so no other send can start a turn or take this id meanwhile.
         assistant.expectRequest(requestId);
         let out: Awaited<ReturnType<typeof asvc.turn>>;
+        // The other surfaces (a chat channel) show this turn as it happens. Showing it never changes the page's answer: every call
+        // into the channel is guarded, and the channel is always told the turn ended.
+        let shown: ReturnType<NonNullable<NonNullable<typeof channels>["mirror"]>>;
         try {
-          out = await asvc.turn(ASSISTANT_ID, text, { notes: [boundNotes(prep.notes), prep.digest].filter(Boolean).join("\n\n") || undefined, memory: prep.used, limits: prep.current, tools: prep.offered, allow: allowAgent(callerIsOwner, "assistant"), isOwner: callerIsOwner, ...(photos.refs.length ? { attachments: photos.refs } : {}) });
+          shown = channels?.mirror?.({ text, photos: photos.refs.length });
+        } catch {
+          shown = undefined;
+        }
+        const tell = (turn: Parameters<NonNullable<typeof shown>["done"]>[0]) => {
+          try {
+            shown?.done(turn);
+          } catch {
+            // Mirroring to a channel never changes the page's answer.
+          }
+        };
+        try {
+          out = await asvc.turn(ASSISTANT_ID, text, { notes: [boundNotes(prep.notes), prep.digest].filter(Boolean).join("\n\n") || undefined, memory: prep.used, limits: prep.current, tools: prep.offered, allow: allowAgent(callerIsOwner, "assistant"), isOwner: callerIsOwner, origin: "web", ...(photos.refs.length ? { attachments: photos.refs } : {}),
+            // Tool names go to the channel under the page's own rule for tool details (viewDiagnostics); otherwise a count.
+            ...(shown?.onStep ? { onStep: (step: { name: string; ok: boolean }) => shown!.onStep!(viewDiagnostics ? { name: step.name, ok: step.ok } : { ok: step.ok }) } : {}) });
         } catch (e) {
+          tell({ error: e instanceof ThreadError ? e.message : "The reply could not be completed." });
           supervisor.undelivered(prep.taskDelivery, e instanceof Error ? e.message : "the Assistant turn failed");
           throw e;
         }
@@ -2264,9 +2286,10 @@ export function buildServer({
         void summaries.roll().catch(() => undefined);
         try {
           const reply = [...(assistant.active().at(-1)?.messages ?? [])].reverse().find((m) => m.role === "assistant");
-          channels?.mirror?.({ text, photos: photos.refs.length, ...(reply?.text ? { reply: reply.text } : {}), ...(out.error ? { error: out.error } : {}), ...(() => { const w = channelWaiting(reply?.cards ?? []); return { proposals: w.webOnly, ...(w.cards.length ? { cards: w.cards } : {}) }; })() });
+          const w = channelWaiting(reply?.cards ?? []);
+          tell({ ...(reply?.text ? { reply: reply.text } : {}), ...(out.error ? { error: out.error } : {}), ...(w.webOnly ? { proposals: w.webOnly } : {}), ...(w.cards.length ? { cards: w.cards } : {}) });
         } catch {
-          // Mirroring to a channel never changes the page's answer.
+          tell({ error: "The reply could not be read back. It is in the web app." });
         }
         return send(res, out.error ? 502 : 200, { assistant: assistantView(), limits: prep.current, ...(out.error ? { error: out.error } : {}) });
       } catch (err) {

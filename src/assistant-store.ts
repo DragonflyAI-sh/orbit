@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { ASSISTANT_ACTIVE_BUDGET_CHARS, boundChunk, planContext } from "./assistant-context.ts";
 import type { ChunkForm, ContextPlan } from "./assistant-context.ts";
 import { jobCardsOf, maskCall, photoDiscussionOf, photoMessagesOf, maskContent, maskDeep, MAX_MESSAGE_CHARS, safeAttachments, safePatch, THREAD_SCHEMA, ThreadError, transcriptMessage, writeAtomic } from "./threads.ts";
-import type { Card, CardState, JobCardRef, MessagePatch, PhotoMessage, StoredCall, Thread, ThreadMessage, TranscriptMessage } from "./threads.ts";
+import type { Card, CardState, JobCardRef, MessageOrigin, MessagePatch, PhotoMessage, StoredCall, Thread, ThreadMessage, TranscriptMessage } from "./threads.ts";
 import type { AttachmentRef } from "./attachments.ts";
 
 // The Assistant: one durable rolling conversation, owned by the server (docs/assistant.md). It is stored as small chunk files,
@@ -379,12 +379,12 @@ export function assistantStore(dir: string | undefined, opts: { now?: () => Date
 
     // A new turn: a new chunk, written before anything else happens, with the next sequence number.
     // `author` (Repair 4): "orbit-wake" when the opt-in supervisor wake started this turn; stored and shown as ORBIT's, never Rai's.
-    appendUser(id: string, text: string, attachments?: AttachmentRef[], author?: "orbit-supervisor" | "orbit-wake"): ThreadMessage {
+    appendUser(id: string, text: string, attachments?: AttachmentRef[], author?: "orbit-supervisor" | "orbit-wake", origin?: MessageOrigin): ThreadMessage {
       checkId(id);
       if (openChunk()) throw new ThreadError(409, "A reply is already in progress in the Assistant.");
       const at = now().toISOString();
       const refs = safeAttachments(attachments);
-      const m: ThreadMessage = { id: randomUUID(), role: "user", at, text: maskContent(text).slice(0, MAX_MESSAGE_CHARS), ...(author ? { author } : {}), ...(refs ? { attachments: refs } : {}) };
+      const m: ThreadMessage = { id: randomUUID(), role: "user", at, text: maskContent(text).slice(0, MAX_MESSAGE_CHARS), ...(author ? { author } : {}), ...(origin === "web" || origin === "discord" ? { origin } : {}), ...(refs ? { attachments: refs } : {}) };
       const c: Chunk = { schema: CHUNK_SCHEMA, id: randomUUID(), seq: nextSeq, createdAt: at, updatedAt: at, rev: 1, state: "open", messages: [m], cards: [], ...(nextRequest ? { requestId: nextRequest } : {}) };
       persist(c, "active");
       nextSeq++;

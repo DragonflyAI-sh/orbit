@@ -52,6 +52,8 @@ export type TurnPrep = {
   maxRounds?: number;
   fallback?: boolean;
   author?: "orbit-supervisor" | "orbit-wake";
+  // Where the owner typed this message (stored on it as a record, never shown: src/threads.ts ThreadMessage.origin).
+  origin?: "web" | "discord";
   // Told after each tool call of this turn is stored (a chat channel's status message, src/discord.ts). Display only: it cannot
   // change the turn, and a throw from it is ignored.
   onStep?: (step: { name: string; ok: boolean }) => void;
@@ -304,7 +306,7 @@ export function threadService(d: {
       // Only a chat thread store compacts (the Assistant passes compact: false and never reaches this with its own store).
       if (d.compact !== false) await compactThread({ threads: threads as Threads, model, id, now, budget: d.budget }).catch(() => {});
       if (d.beforeTurn) await d.beforeTurn(id).catch(() => {});
-      userMessage = (prep.author ? threads.appendUser(id, text, prep.attachments, prep.author) : threads.appendUser(id, text, prep.attachments)).id;
+      userMessage = (prep.author ? threads.appendUser(id, text, prep.attachments, prep.author) : prep.origin ? threads.appendUser(id, text, prep.attachments, undefined, prep.origin) : threads.appendUser(id, text, prep.attachments)).id;
     } catch (err) {
       // The message was not stored: an admission made for it is undone, so nothing records a message that was never sent.
       try {
