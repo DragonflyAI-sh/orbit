@@ -17,13 +17,18 @@ An instance can take a Discord channel as a second front door to its **Assistant
 - **Photos and files.** Attached images become photos on the turn, the same as uploads on the page. They are fetched as JPEG at most 1,600 px on the long edge through Discord's media proxy, which converts PNG, WebP and HEIC. A photo still over 1 MB is refused, and at most 10 are sent per message. Small text files (up to 64 KB: .txt, .md, .csv, .json, .log, .yaml and similar) are added to the message as quoted text. Any other file is named in the reply as not read. Only Discord's own CDN hosts are fetched, and never with the bot token.
 - **What needs the web app.** A confirmation the channel may not answer is announced with one line ("1 proposal is waiting for your confirmation on the web page. Nothing has run yet.") and, when the instance's address is `https://` with a real host name, a link button "Open the web app" that opens the conversation there (the persona's `url` with `#assistant`). A link button carries no id and sends nothing to the bot. With another kind of address (for example `http://<HOST>:<port>/`), or if Discord refuses the button, the address is written in the line instead. Nothing else in the channel names the web app.
 
-## The conversation, and what starts a new one
+## One conversation on every surface
 
-- **One conversation per instance.** The channel and the web app's Assistant are the same conversation in the instance's store: what you say in Discord is context on the web and the other way round. This is deliberate: there is one owner and one assistant, and it should not forget in one place what you told it in the other.
+- **One conversation per instance.** The Discord channel, the web page and the mobile app show the same Assistant conversation from the instance's store. A message typed on one is a message on all of them, with nothing shown about where it was typed.
+- **Discord to web and app.** A turn from the channel is stored as an ordinary owner message and reply; the page and the app show it at their next refresh, like a message from another tab.
+- **Web and app to Discord, as it happens.** When a turn starts on the web page or in the app, the channel shows your message at once, then "typing…", the same status message as for a Discord turn, and the reply when it is done, with its cards and buttons. All of it is sent silently: you are reading it where you typed it.
+- **Your message under your name.** A bot cannot post as a person, so your message goes through a webhook the bot keeps in the channel (named "<instance> conversation"), with your Discord display name and picture. It reads as your own message; Discord marks it "APP". The name and picture come from your last message in the channel, or from Discord's user lookup. This needs the **Manage Webhooks** permission for the bot in that channel. Without it the bot posts your text itself, as a quote, and logs `mirror_webhook_unavailable` once.
+- **A mirrored message never runs a turn.** Anything a webhook posts (`webhook_id` on the message), like anything a bot posts, is ignored by the bot whatever its author field says, so showing your message in the channel cannot start a second turn.
+- **Photos** sent on the web or in the app are counted under your message ("📷 2 photos"), not re-uploaded to Discord.
+- **Where a message was typed** is kept on the stored message as `origin` (`web` for the page and the app, which use the same route; `discord` for the channel). It is a record only; no surface displays it. Messages from before this change have none.
 - **Nothing starts a fresh conversation.** The Assistant conversation has no "new thread": older turns are rolled into summaries (docs/assistant.md), so context is kept without you managing it. There is no reset command in Discord.
-- **Web turns are not shown in the channel.** By default a turn typed in the web app is not copied into Discord: the channel shows only what was said in the channel. (Until this change every web turn was posted here as a quoted "**You:**" message and the reply.) The assistant still knows about those turns. Set `discord.mirrorWeb` to `true` to get the old behaviour back.
-- **Chat threads and task sessions** of the web app are never shown in Discord and cannot be continued from it.
-- **Discord threads and DMs** are not used: a message in a Discord thread under the channel, or a DM to the bot, is ignored.
+- **What is not shared.** Chat threads and task sessions of the web app are separate conversations and are never shown in Discord. Turns ORBIT starts itself (a supervisor wake) are not shown in the channel. A Discord thread under the channel, or a DM to the bot, is ignored.
+- `discord.mirrorWeb: false` stops showing web and app turns in the channel. The conversation stays shared either way.
 
 ## Notifications
 
@@ -50,7 +55,7 @@ Optional, in `persona.json` under `discord`, or by environment variable (which w
 | --- | --- | --- |
 | `notifications` / `ORBIT_DISCORD_NOTIFICATIONS` | `urgent`, `all`, `off` | `urgent` in the chat channel, `all` in a channel of their own |
 | `notificationsChannelId` / `ORBIT_DISCORD_NOTIFICATIONS_CHANNEL` | a channel id (string) the bot can post in | none: the chat channel |
-| `mirrorWeb` / `ORBIT_DISCORD_MIRROR_WEB` | `true` / `false` (`on` / `off` in the environment) | `false` |
+| `mirrorWeb` / `ORBIT_DISCORD_MIRROR_WEB` | `true` / `false` (`on` / `off` in the environment) | `true` |
 
 A bad value in `persona.json` stops startup with the reason, like the other persona settings; a bad environment value is logged (`discord_settings`) and ignored. The notify port's status line says which mode is in force and where notifications are posted.
 
@@ -92,7 +97,7 @@ All three settings are needed:
    - Turn **Public Bot** off.
    - Turn **Message Content Intent** on.
    - **Reset Token** and copy the token.
-3. In the **OAuth2 URL Generator**, choose scope `bot` with the permissions View Channels, Send Messages, Read Message History, Add Reactions and Attach Files. Open the URL to add the bot to the server, and add it to the channel if the channel is private.
+3. In the **OAuth2 URL Generator**, choose scope `bot` with the permissions View Channels, Send Messages, Read Message History, Add Reactions, Attach Files and Manage Webhooks (for showing your web and app messages under your name; an existing bot can be given it on the channel's Permissions page). Open the URL to add the bot to the server, and add it to the channel if the channel is private.
 4. On the host, run `sudo sh -c 'umask 077; cat > /etc/credstore/<id>.discord-bot'`, paste the token, then press Ctrl-D. Restart the service.
 
 Only one process may use a bot token. Another program connected with the same token would also receive the owner's messages and answer them.
@@ -102,6 +107,8 @@ Implementation: `src/discord.ts`, `src/discord-format.ts`, and `src/notify.ts` (
 ## Checked against Discord's documentation, and not checked live
 
 Checked in Discord's developer documentation (December 2026): 2,000 characters per message; `SUPPRESS_NOTIFICATIONS` (`1 << 12`) may be set on Create Message and on Execute Webhook; Get Webhook with Token needs no other authentication and returns `channel_id`; the typing indicator lasts 10 seconds; a bot may edit the content and components of its own message; link buttons (style 5) take a `url`, no `custom_id`, and send no interaction; interaction answers of type 4 with flag 64 are ephemeral; guild commands are registered with a bulk PUT, update at once, and need `applications.commands`, which the `bot` scope includes; `INTERACTION_CREATE` is delivered whatever the intents.
+
+Also checked for mirroring: Create Webhook and Get Channel Webhooks need Manage Webhooks; a webhook name may not contain "clyde" or "discord"; Execute Webhook takes `username` and `avatar_url` overrides and `wait=true` returns the message; a message a webhook posted carries `webhook_id`, and its author is the webhook.
 
 Not stated there, and relied on: that an edit does not notify, which Markdown a chat message renders (headings, `-#` small text, code blocks), and that Get Channel returns `guild_id` (if it does not, the command is registered from the `guild_id` of the owner's next message instead).
 
@@ -115,5 +122,5 @@ None of this has been run against a live bot. The tests use fakes shaped like Di
 6. Ask for something that posts a card with buttons (an email send if switched on). Confirm works as before.
 7. Type `/notifications`. Expect the command to be offered, and a list only you can see. If the command is not offered, look for `commands_not_registered` in the service log.
 8. Send a non-urgent test notification from the web app (or wait for a job to finish done). Expect nothing in the chat channel, and the note in the web panel and `/notifications`. An urgent one (stop a part, or `POST /notifications` with `urgent: true`) should appear labelled **Needs attention**.
-9. Type something in the web app's Assistant. Expect nothing in Discord, and that a following Discord message still knows what was said.
+9. Give the bot Manage Webhooks on the channel, then type something in the web app's Assistant (and in the mobile app). Expect your message in Discord at once under your own name and picture (marked APP), typing, then the reply, none of it buzzing your phone. Without the permission, expect your text as a quote posted by the bot and `mirror_webhook_unavailable` in the log. Then write in Discord and check the web page and the app show it.
 10. `curl -s localhost:<port>/status` and read the `notify` line: it names the mode and whether the sink posts in the chat channel.

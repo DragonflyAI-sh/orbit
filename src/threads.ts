@@ -122,6 +122,7 @@ export type Card = {
 };
 
 export type MessageStatus = "pending" | "done" | "error" | "interrupted";
+export type MessageOrigin = "web" | "discord";
 export type ThreadMessage = {
   id: string;
   role: "user" | "assistant";
@@ -131,6 +132,9 @@ export type ThreadMessage = {
   // supervised task turn (src/task-supervisor.ts). Absent: Rai wrote it. The page labels it; it is never shown as Rai's.
   // "orbit-wake" (Repair 4): the opt-in supervisor wake (src/task-wake.ts) wrote it to start an Assistant turn; never Rai.
   author?: "orbit-supervisor" | "orbit-wake";
+  // Where the owner typed a user message ("web": the web page or the app; "discord": the Discord channel). A record only: every
+  // surface shows the same conversation and none of them displays this. Absent on older messages and on ORBIT-authored ones.
+  origin?: MessageOrigin;
   // Photos sent with a user message (docs/photos.md): ordered references into the private attachment store, never the bytes.
   attachments?: AttachmentRef[];
   // Galleries photos_show displayed under an assistant reply (docs/photo-recall.md): ordered photo refs only, resolved again under
@@ -488,10 +492,10 @@ export function threadStore(dir: string | undefined, now: () => Date = () => new
     holds: (id: string, token: symbol) => busy.get(id) === token,
     isBusy: (id: string) => busy.has(id),
 
-    appendUser(id: string, text: string, attachments?: AttachmentRef[], author?: "orbit-supervisor" | "orbit-wake"): ThreadMessage {
+    appendUser(id: string, text: string, attachments?: AttachmentRef[], author?: "orbit-supervisor" | "orbit-wake", origin?: MessageOrigin): ThreadMessage {
       return mutate(id, (t) => {
         const refs = safeAttachments(attachments);
-        const m: ThreadMessage = { id: randomUUID(), role: "user", at: now().toISOString(), text: maskContent(text).slice(0, MAX_MESSAGE_CHARS), ...(author ? { author } : {}), ...(refs ? { attachments: refs } : {}) };
+        const m: ThreadMessage = { id: randomUUID(), role: "user", at: now().toISOString(), text: maskContent(text).slice(0, MAX_MESSAGE_CHARS), ...(author ? { author } : {}), ...(origin === "web" || origin === "discord" ? { origin } : {}), ...(refs ? { attachments: refs } : {}) };
         t.messages.push(m);
         if (!t.titleSet && t.title === DEFAULT_TITLE) t.title = autoTitle(text);
         return m;

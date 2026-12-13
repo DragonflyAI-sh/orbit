@@ -34,7 +34,8 @@ test("selection: off when nothing is set, refused with the reason when partly se
 type Sent = { method: string; path: string; body: any };
 const GUILD = "1300000000000000001";
 const APP_ID = "1400000000000000002";
-function harness(turn: ChannelTurn, o: { gateway?: number; webUrl?: string; cdn?: (url: string) => Response; busyTries?: number; notifications?: () => ChannelNotice[]; refuseComponents?: boolean } = {}) {
+function harness(turn: ChannelTurn, o: { gateway?: number; webUrl?: string; cdn?: (url: string) => Response; busyTries?: number; notifications?: () => ChannelNotice[]; refuseComponents?: boolean; webhooks?: "allowed" | "forbidden"; mirrorMaxMs?: number } = {}) {
+  let hookMade = false;
   let posted = 0;
   const sent: Sent[] = [];
   const sockets: FakeSocket[] = [];
@@ -75,10 +76,18 @@ function harness(turn: ChannelTurn, o: { gateway?: number; webUrl?: string; cdn?
       if (o.refuseComponents && JSON.parse(init.body).components) return new Response(JSON.stringify({ code: 50035, message: "Invalid Form Body" }), { status: 400 });
       return new Response(JSON.stringify({ id: `p${++posted}`, channel_id: CHANNEL }), { status: 200 });
     }
+    // Shaped like Get Channel Webhooks, Create Webhook (an Incoming webhook made by this application) and Execute Webhook with wait.
+    const hookObject = { id: "1500000000000000004", type: 1, channel_id: CHANNEL, guild_id: GUILD, name: "Assistant conversation", avatar: null, token: "hook-token", application_id: APP_ID, user: { id: BOT_ID, username: "Nova", bot: true } };
+    if (path === `/channels/${CHANNEL}/webhooks`) {
+      if (o.webhooks === "forbidden") return new Response(JSON.stringify({ message: "Missing Permissions", code: 50013 }), { status: 403 });
+      if (o.webhooks === "allowed" && init.method === "POST") return (hookMade = true), new Response(JSON.stringify(hookObject), { status: 200 });
+      if (o.webhooks === "allowed") return new Response(JSON.stringify(hookMade ? [hookObject] : []), { status: 200 });
+    }
+    if (path.startsWith("/webhooks/1500000000000000004/hook-token")) return new Response(JSON.stringify({ id: `w${++posted}`, channel_id: CHANNEL, webhook_id: "1500000000000000004", author: { id: "1500000000000000004", username: JSON.parse(init.body).username, bot: true } }), { status: 200 });
     if ((init.method ?? "GET") === "GET" && path === `/channels/${CHANNEL}`) return new Response(JSON.stringify({ id: CHANNEL, type: 0, guild_id: GUILD }), { status: 200 });
     return new Response("{}", { status: 200 });
   }) as typeof fetch;
-  const ch = discordChannel({ token: "tok", channelId: CHANNEL, ownerId: OWNER_ID }, turn, { fetch: fakeFetch, WebSocket: FakeSocket as any, random: () => 0.5, log: () => undefined, webUrl: o.webUrl, progressMs: 20, busyWaitMs: 10, busyTries: o.busyTries ?? 0, notifications: o.notifications });
+  const ch = discordChannel({ token: "tok", channelId: CHANNEL, ownerId: OWNER_ID }, turn, { fetch: fakeFetch, WebSocket: FakeSocket as any, random: () => 0.5, log: () => undefined, webUrl: o.webUrl, progressMs: 20, busyWaitMs: 10, busyTries: o.busyTries ?? 0, notifications: o.notifications, mirrorMaxMs: o.mirrorMaxMs });
   const until = async (ok: () => boolean) => {
     for (let i = 0; i < 200 && !ok(); i++) await new Promise((r) => setTimeout(r, 5));
     assert.ok(ok(), "condition not reached");
@@ -258,18 +267,67 @@ test("attachments: photos are fetched as JPEG through Discord's proxy, text file
   h.ch.stop();
 });
 
-test("a turn sent from another interface is shown in the channel too, in order, never pinging, and without saying where it was typed", async () => {
-  const h = harness(async () => ({ reply: "from discord" }));
+const HOOK = "1500000000000000004";
+test("a turn typed on another surface is shown as it happens: the owner's message under the owner's name, the status, then the reply", async () => {
+  let turns = 0;
+  const h = harness(async () => (turns++, { reply: "from discord" }), { webhooks: "allowed" });
   const ws = await h.ready();
-  h.ch.mirror({ text: "hi from the browser\nsecond line", photos: 2, reply: "Hello!", proposals: 1 });
+  // The owner has written here before, so the bot knows the name and picture Discord shows for them.
+  h.message(ws, { content: "hi", author: { id: OWNER_ID, username: "rai", global_name: "Rai", avatar: "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6" } }, 2);
+  await h.until(() => h.ch.handled() === 1);
+  await h.ch.idle();
+  const before = h.sent.length;
+  const shown = h.ch.mirror({ text: "what's on today?\nand tomorrow", photos: 2 })!;
+  shown.onStep({ name: "calendar_events", ok: true });
+  await h.until(() => h.edits().length + h.posts().filter((p) => /Working/.test(p.body.content)).length > 0);
+  // Discord echoes the webhook's message back on the gateway. It is never run as a turn, whatever its author says.
+  h.message(ws, { id: "w1", webhook_id: HOOK, author: { id: OWNER_ID, username: "Rai" }, content: "what's on today?" }, 3);
+  h.message(ws, { id: "w2", webhook_id: HOOK, author: { id: HOOK, username: "Rai", bot: true }, content: "what's on today?" }, 4);
+  shown.done({ reply: "Two meetings.", proposals: 0 });
+  await h.ch.idle();
+  assert.equal(turns, 1, "a message the webhook posted never starts a turn");
+  const after = h.sent.slice(before);
+  assert.deepEqual(after.filter((x) => x.path.includes("webhooks")).map((x) => `${x.method} ${x.path}`), [`GET /channels/${CHANNEL}/webhooks`, `POST /channels/${CHANNEL}/webhooks`, `POST /webhooks/${HOOK}/hook-token?wait=true`]);
+  assert.deepEqual(after.find((x) => x.method === "POST" && x.path === `/channels/${CHANNEL}/webhooks`)!.body, { name: "Assistant conversation" });
+  const said = after.find((x) => x.path.startsWith(`/webhooks/${HOOK}/`))!.body;
+  assert.deepEqual(said, { content: "what's on today?\nand tomorrow\n-# 📷 2 photos", username: "Rai", avatar_url: `https://cdn.discordapp.com/avatars/${OWNER_ID}/a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6.png`, allowed_mentions: { parse: [] }, flags: 4096 }, "the owner's own words, name and picture; no label, no quote, no ping");
+  const mine = after.filter((x) => x.method === "POST" && x.path === `/channels/${CHANNEL}/messages`).map((x) => x.body);
+  assert.equal(mine[0]!.content, "-# ⏳ Working… · 1 step\n-# ✓ `calendar_events`");
+  assert.equal(mine.at(-1)!.content, "Two meetings.");
+  assert.equal(mine.at(-1)!.flags, 4096, "the reply is silent: the owner is reading it where it was typed");
+  assert.ok(after.some((x) => x.path === `/channels/${CHANNEL}/typing`), "typing shows while the turn runs elsewhere");
+  assert.ok(!after.some((x) => /You:|web|app\b/i.test(String(x.body?.content ?? ""))), "nothing says where it was typed");
+  // The webhook is found again, not created twice.
+  h.ch.mirror({ text: "thanks", photos: 0 })!.done({ reply: "Any time." });
+  await h.ch.idle();
+  assert.equal(h.sent.filter((x) => x.method === "POST" && x.path === `/channels/${CHANNEL}/webhooks`).length, 1);
+  assert.equal(h.sent.filter((x) => x.path.startsWith(`/webhooks/${HOOK}/`)).length, 2);
+  h.ch.stop();
+});
+
+test("without Manage Webhooks the owner's message is posted by the bot as a quote, asked once, and Discord turns keep their order", async () => {
+  const h = harness(async () => ({ reply: "from discord" }), { webhooks: "forbidden" });
+  const ws = await h.ready();
+  h.ch.mirror({ text: "hi from the browser\nsecond line", photos: 0 })!.done({ reply: "Hello!", proposals: 1 });
   h.message(ws, {}, 2);
+  h.ch.mirror({ text: "", photos: 1 })!.done({ error: "model is down" });
   await h.until(() => h.ch.handled() === 1);
   await h.ch.idle();
   const posts = h.posts().map((p) => p.body.content as string);
-  assert.deepEqual(posts.slice(0, 2), ["**You:**\n> hi from the browser\n> second line\n> 📷 2 photos", "Hello!\n\n🔒 1 proposal is waiting for your confirmation on the web page. Nothing has run yet."]);
-  assert.equal(posts[2], "from discord");
-  assert.ok(!posts.some((p) => /from the web|🌐/i.test(p)), "one conversation: no interface is named");
+  assert.deepEqual(posts, ["> hi from the browser\n> second line", "Hello!\n\n🔒 1 proposal is waiting for your confirmation on the web page. Nothing has run yet.", "from discord", "> -# 📷 1 photo", "⚠️ model is down"]);
+  assert.equal(h.sent.filter((x) => x.path === `/channels/${CHANNEL}/webhooks`).length, 1, "the permission is asked about once, not on every message");
   assert.ok(h.posts().every((p) => p.body.allowed_mentions.parse.length === 0));
+  h.ch.stop();
+});
+
+test("a turn on another surface that never reports its end stops holding the channel", async () => {
+  const h = harness(async () => ({ reply: "from discord" }), { mirrorMaxMs: 30 });
+  const ws = await h.ready();
+  h.ch.mirror({ text: "lost", photos: 0 });
+  h.message(ws, {}, 2);
+  await h.until(() => h.ch.handled() === 1);
+  await h.ch.idle();
+  assert.deepEqual(h.posts().map((p) => p.body.content), ["> lost", "⚠️ The reply did not arrive here. It is in the web app.", "from discord"]);
   h.ch.stop();
 });
 
@@ -278,7 +336,8 @@ test("server: photos from a channel turn are checked, stored and attached to the
   const d = mkdtempSync(join(tmpdir(), "discord-photo-"));
   let turn: ChannelTurn | undefined;
   const mirrored: object[] = [];
-  const x = rig({ dir: d, extra: () => ({ assistantDir: join(d, "assistant"), channels: { onTurn: (t: ChannelTurn) => (turn = t), mirror: (m: object) => mirrored.push(m) } }), model: scripted([say("Web reply.")]) });
+  const ended: object[] = [];
+  const x = rig({ dir: d, extra: () => ({ assistantDir: join(d, "assistant"), channels: { onTurn: (t: ChannelTurn) => (turn = t), mirror: (m: object) => (mirrored.push(m), { done: (r: object) => void ended.push(r) }) } }), model: scripted([say("Web reply.")]) });
   const out = await turn!("what is this?", { photos: [smallJpeg(2, 40, 30)] });
   assert.match(out.error ?? "", /1 photo.*the connected model does not take photos.*stored with the message/, "the same answer the page gets from a model without image input");
   x.caller.who = OWNER;
@@ -289,7 +348,11 @@ test("server: photos from a channel turn are checked, stored and attached to the
   assert.deepEqual(await turn!("bad", { photos: [Buffer.from("not a jpeg")] }).then((r) => Object.keys(r)), ["error"]);
   const web = await x.api("/assistant/messages", "POST", { text: "typed on the page" });
   assert.equal(web.status, 200);
-  assert.deepEqual(mirrored, [{ text: "typed on the page", photos: 0, reply: "Web reply.", proposals: 0 }], "a web turn is handed to the channel");
+  assert.deepEqual(mirrored, [{ text: "typed on the page", photos: 0 }], "a web turn is handed to the channel when it starts");
+  assert.deepEqual(ended, [{ reply: "Web reply." }], "and the channel is told how it ended");
+  // Where each message was typed is kept on the message as a record; it is the same conversation either way.
+  const stored = (await x.api("/assistant")).data.assistant.chunks.flatMap((c: any) => c.messages).filter((m: any) => m.role === "user");
+  assert.deepEqual(stored.map((m: any) => [m.text, m.origin]), [["what is this?", "discord"], ["typed on the page", "web"]]);
 });
 
 // ---- Native chat behaviour (docs/discord.md "How it behaves") ---------------------------------------------------------------
@@ -445,7 +508,8 @@ test("/notifications: registered for the channel's server, answered privately to
 
 test("settings: defaults, persona values, env overrides, and bad values reported and ignored", async () => {
   const { discordSettings } = await import("../src/discord.ts");
-  assert.deepEqual(discordSettings({}, {}), { mirrorWeb: false, problems: [] });
+  assert.deepEqual(discordSettings({}, {}), { mirrorWeb: true, problems: [] }, "every surface shows the same conversation unless the instance says no");
+  assert.equal(discordSettings({}, { discord: { mirrorWeb: false } }).mirrorWeb, false);
   assert.deepEqual(discordSettings({}, { discord: { notifications: "all", notificationsChannelId: "1600000000000000003", mirrorWeb: true } }), { notifications: "all", notificationsChannelId: "1600000000000000003", mirrorWeb: true, problems: [] });
   const env = discordSettings({ ORBIT_DISCORD_NOTIFICATIONS: "OFF", ORBIT_DISCORD_NOTIFICATIONS_CHANNEL: "general", ORBIT_DISCORD_MIRROR_WEB: "off" }, { discord: { notifications: "all", mirrorWeb: true } });
   assert.equal(env.notifications, "off");

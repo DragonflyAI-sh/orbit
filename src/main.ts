@@ -398,8 +398,8 @@ buildServer({
   integrations: { store: integrationsStore, calendar, email, markRead, ...(emailSend ? { send: emailSend } : {}) },
   channels: {
     describe: "config" in discordSel ? `Web chat at /, and Discord channel ${discordSel.config.channelId} for the owner (turns in the Assistant conversation).` : "off" in discordSel ? undefined : `Web chat at /. ${discordSel.invalid}`,
-    // Turns typed in the web app are shown in the Discord channel only when the instance asks for it (discord.mirrorWeb).
-    ...(discordPrefs.mirrorWeb ? { mirror: (turn: Parameters<DiscordChannel["mirror"]>[0]) => discord?.mirror(turn) } : {}),
+    // Turns typed in the web app or the mobile app are shown in the Discord channel too, unless the instance says no (discord.mirrorWeb).
+    ...(discordPrefs.mirrorWeb ? { mirror: (start: Parameters<DiscordChannel["mirror"]>[0]) => discord?.mirror(start) } : {}),
     onTurn: (turn, decide) => {
       if ("config" in discordSel) discord = discordChannel(discordSel.config, turn, { webUrl: discordUrl, name: PERSONA.name, decide, notifications: () => notify.current().map((n) => ({ text: personaModelText(n.text), urgent: n.urgent, createdAt: n.createdAt })) });
     },
