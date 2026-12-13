@@ -1382,7 +1382,9 @@ export function buildServer({
     };
     let out: Awaited<ReturnType<typeof asvc.turn>>;
     try {
-      out = await asvc.turn(ASSISTANT_ID, message, { notes: [boundNotes(prep.notes), prep.digest].filter(Boolean).join("\n\n") || undefined, memory: prep.used, limits: prep.current, tools: prep.offered, allow: allowAgent(true, "assistant"), isOwner: true, ...(refs.length ? { attachments: refs } : {}) });
+      out = await asvc.turn(ASSISTANT_ID, message, { notes: [boundNotes(prep.notes), prep.digest].filter(Boolean).join("\n\n") || undefined, memory: prep.used, limits: prep.current, tools: prep.offered, allow: allowAgent(true, "assistant"), isOwner: true, ...(refs.length ? { attachments: refs } : {}),
+        // The channel's status message: a tool's name only for the role that sees tool details on the page (viewDiagnostics); otherwise a count.
+        ...(extra?.onStep ? { onStep: (step: { name: string; ok: boolean }) => extra.onStep!(viewDiagnostics ? { name: step.name, ok: step.ok } : { ok: step.ok }) } : {}) });
     } catch (e) {
       releaseUnstored();
       supervisor.undelivered(prep.taskDelivery, e instanceof Error ? e.message : "the Assistant turn failed");

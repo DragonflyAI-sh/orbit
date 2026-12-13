@@ -65,6 +65,11 @@ test("id and discord settings are validated; Discord ids must be strings of 17-2
   assert.equal(p.id, "nova");
   assert.deepEqual(p.discord, { channelId: "1575982468467531787", ownerUserId: undefined });
   assert.equal(loadPersona(dir({})).discord, undefined);
+  const set = loadPersona(dir({ "persona.json": JSON.stringify({ discord: { channelId: "1575982468467531787", notifications: "all", notificationsChannelId: "1600000000000000003", mirrorWeb: true } }) })).discord;
+  assert.deepEqual(set, { channelId: "1575982468467531787", ownerUserId: undefined, notifications: "all", notificationsChannelId: "1600000000000000003", mirrorWeb: true });
+  assert.throws(() => loadPersona(dir({ "persona.json": JSON.stringify({ discord: { notifications: "loud" } }) })), /discord.notifications must be urgent, all or off/);
+  assert.throws(() => loadPersona(dir({ "persona.json": JSON.stringify({ discord: { mirrorWeb: "yes" } }) })), /discord.mirrorWeb/);
+  assert.throws(() => loadPersona(dir({ "persona.json": JSON.stringify({ discord: { notificationsChannelId: "alerts" } }) })), /discord.notificationsChannelId/);
   assert.throws(() => loadPersona(dir({ "persona.json": JSON.stringify({ discord: { channelId: 1575982468467531787 } }) })), /discord.channelId/, "a number loses precision");
   assert.throws(() => loadPersona(dir({ "persona.json": JSON.stringify({ id: "Nova!" }) })), /id is not valid/);
 });

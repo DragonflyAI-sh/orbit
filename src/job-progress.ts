@@ -183,6 +183,7 @@ export function alertDelivery(a: CallbackAlert | undefined, n: Notification | un
   const discord = !discordConnected && !n.discord ? "not connected (no Discord webhook credential): not pushed"
     : n.discord?.ok ? `Discord accepted it at ${n.discord.at}${n.discord.messageId ? ` (message ${n.discord.messageId})` : ""}`
     : n.discord ? `Discord send failed at ${n.discord.at}: ${n.discord.detail}`
+    : n.notPushed ? `not posted to Discord by the notification setting (decided at ${n.notPushed.at}); it is on the web page and in /notifications`
     : held ? `held for quiet hours until ${n.holdUntil}`
     : "waiting for the next delivery attempt";
   const shown = Boolean(n.shown), pushed = Boolean(n.discord?.ok);

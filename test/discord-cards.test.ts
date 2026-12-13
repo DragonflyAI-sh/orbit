@@ -93,6 +93,7 @@ async function stack(steps: Parameters<typeof scripted>[0], o: { admin?: boolean
   assert.ok(hooks.turn && hooks.decide, "the server handed the channel its turn and decide hooks");
   const sent: Sent[] = [];
   let n = 0;
+  let statuses = 0;
   const sockets: any[] = [];
   class FakeSocket {
     out: any[] = [];
@@ -119,6 +120,9 @@ async function stack(steps: Parameters<typeof scripted>[0], o: { admin?: boolean
     if (o.failPatch && init.method === "PATCH") return new Response(JSON.stringify({ message: "Unknown Message" }), { status: 500 });
     if (o.failCallback && /\/callback$/.test(path)) return new Response(JSON.stringify({ message: "Unknown interaction" }), { status: 404 });
     if (path === "/gateway/bot") return new Response(JSON.stringify({ url: "wss://gateway.discord.gg" }), { status: 200 });
+    // A turn's status message (small text, sent silently: src/discord.ts statusText) is numbered apart from the conversation's
+    // messages, so "posted-2" stays the card whether or not the turn showed one.
+    if (init.method === "POST" && /^-# /.test(JSON.parse(init.body ?? "{}").content ?? "") && JSON.parse(init.body).flags === 4096) return new Response(JSON.stringify({ id: `status-${++statuses}` }), { status: 200 });
     return new Response(JSON.stringify({ id: `posted-${++n}` }), { status: 200 });
   }) as typeof fetch;
   // The channel and its gateway connection. `restart` stops it and starts a new one on the same server, as an ORBIT restart does: the
@@ -160,9 +164,12 @@ async function stack(steps: Parameters<typeof scripted>[0], o: { admin?: boolean
     }
     return iid;
   };
-  const posts = () => sent.filter((s) => s.method === "POST" && s.path === `/channels/${CHANNEL}/messages`);
+  // The conversation's messages (replies and cards), and the turn status messages apart from them.
+  const isStatus = (s: Sent) => s.method === "POST" && s.path === `/channels/${CHANNEL}/messages` && s.body?.flags === 4096 && /^-# /.test(s.body?.content ?? "");
+  const posts = () => sent.filter((s) => s.method === "POST" && s.path === `/channels/${CHANNEL}/messages` && !isStatus(s));
+  const status = () => [...sent.filter(isStatus), ...sent.filter((s) => s.method === "PATCH" && /\/messages\/status-\d+$/.test(s.path))];
   const callbacks = () => sent.filter((s) => /^\/interactions\/.+\/callback$/.test(s.path));
-  const patches = () => sent.filter((s) => s.method === "PATCH");
+  const patches = () => sent.filter((s) => s.method === "PATCH" && !/\/messages\/status-\d+$/.test(s.path));
   return {
     x,
     get ch() {
@@ -173,6 +180,7 @@ async function stack(steps: Parameters<typeof scripted>[0], o: { admin?: boolean
     say: say_,
     press,
     posts,
+    status,
     callbacks,
     patches,
     smtp: box?.smtp,
@@ -186,6 +194,8 @@ test("a waiting launch is posted as a card with buttons; only the owner's press 
   await s.say("launch the exporter build");
   const posts = s.posts();
   assert.equal(posts.length, 2, "the reply, then the card");
+  // The admin install sees which tool ran, in one status message that ends as the turn's trace.
+  assert.equal(s.status().at(-1)!.body.content, "-# 🔧 1 step: `job_launch`");
   assert.doesNotMatch(posts[0]!.body.content, /waiting for your confirmation on/, "nothing is sent to the web page for this one");
   const cardPost = posts[1]!.body;
   // Job cards read as on the web page (src/a2ui.ts jobWordsOf): the question as the title, one sentence, "Start build" and "Cancel".
@@ -245,7 +255,9 @@ test("a server operation gets no buttons in the channel: it waits on the web pag
   await s.say("restart orbit");
   const posts = s.posts();
   assert.equal(posts.length, 1, "no card message");
-  assert.match(posts[0]!.body.content, /1 proposal is waiting for your confirmation on https:\/\/orbit\.example\.test\/#assistant\. Nothing has run yet\./, "a link straight to the conversation in the web app");
+  assert.match(posts[0]!.body.content, /1 proposal is waiting for your confirmation on the web page\. Nothing has run yet\.$/);
+  // A link button straight to the conversation in the web app. It has no custom_id: it cannot be pressed as a confirmation.
+  assert.deepEqual(posts[0]!.body.components, [{ type: 1, components: [{ type: 2, style: 5, label: "Open the web app", url: "https://orbit.example.test/#assistant" }] }]);
   const open = s.x.proposals.list();
   assert.equal(open.length, 1);
   await s.press(`orbit:confirm:${open[0]!.id}`);

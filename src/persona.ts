@@ -34,7 +34,8 @@ export type Persona = {
   url?: string;
   themeColor: { dark: string; light: string };
   // Discord as a chat channel (src/discord.ts): the channel and the only account whose messages are run.
-  discord?: { channelId?: string; ownerUserId?: string };
+  // `notifications`, `notificationsChannelId`, `mirrorWeb`: docs/discord.md "Settings".
+  discord?: { channelId?: string; ownerUserId?: string; notifications?: "urgent" | "all" | "off"; notificationsChannelId?: string; mirrorWeb?: boolean };
   // The instance's own vault repository (src/vault/clone.ts): written with the <id>.github-vault credential.
   vault?: { remote: string };
   // The one Gmail label namespace this instance may create labels in (docs/email-labels.md, "Creating labels"): the parent label and its
@@ -126,13 +127,23 @@ export function loadPersona(dir = personaDir()): Persona {
   }
   const dc = json.discord;
   if (dc !== undefined && (typeof dc !== "object" || dc === null || Array.isArray(dc))) fail(dir, "discord must be an object");
-  const snowflake = (k: "channelId" | "ownerUserId"): string | undefined => {
+  const snowflake = (k: "channelId" | "ownerUserId" | "notificationsChannelId"): string | undefined => {
     const v = (dc as Record<string, unknown> | undefined)?.[k];
     if (v === undefined || v === null || v === "") return undefined;
     if (typeof v !== "string" || !/^[0-9]{17,20}$/.test(v)) fail(dir, `discord.${k} must be a Discord id (17-20 digits, as a string)`);
     return v;
   };
-  const discord = { channelId: snowflake("channelId"), ownerUserId: snowflake("ownerUserId") };
+  const dcr = (dc ?? {}) as Record<string, unknown>;
+  if (dcr.notifications !== undefined && dcr.notifications !== "urgent" && dcr.notifications !== "all" && dcr.notifications !== "off") fail(dir, "discord.notifications must be urgent, all or off");
+  if (dcr.mirrorWeb !== undefined && typeof dcr.mirrorWeb !== "boolean") fail(dir, "discord.mirrorWeb must be true or false");
+  const noticeChannel = snowflake("notificationsChannelId");
+  const discord = {
+    channelId: snowflake("channelId"),
+    ownerUserId: snowflake("ownerUserId"),
+    ...(dcr.notifications !== undefined ? { notifications: dcr.notifications as "urgent" | "all" | "off" } : {}),
+    ...(noticeChannel ? { notificationsChannelId: noticeChannel } : {}),
+    ...(dcr.mirrorWeb !== undefined ? { mirrorWeb: dcr.mirrorWeb as boolean } : {}),
+  };
   const vj = json.vault;
   if (vj !== undefined && (typeof vj !== "object" || vj === null || Array.isArray(vj))) fail(dir, "vault must be an object");
   const vr = (vj as Record<string, unknown> | undefined)?.remote;

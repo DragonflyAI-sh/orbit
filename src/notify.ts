@@ -23,20 +23,67 @@ export type Notification = {
   // browsers and devices, and ORBIT restarts. It is not a delivery receipt: it never changes `shown` or `discord`.
   dismissed?: Receipt;
   discord?: Receipt & { ok: boolean; messageId?: string };
+  // Deliberately not posted to Discord (docs/discord.md, "Notifications"): the routing rule in force when it came due kept it out
+  // of the chat channel. Not a delivery receipt and not a failure. The note is still listed on the web page and by /notifications.
+  notPushed?: Receipt;
 };
 
-export type Sink = { name: string; send(text: string): Promise<string> };
+// `urgent` picks the label the message carries; `silent` sends it without a push or desktop notification (Discord's
+// SUPPRESS_NOTIFICATIONS message flag). `channel`: the Discord channel this sink posts in, when it can tell.
+export type SendOptions = { urgent?: boolean; silent?: boolean };
+export type Sink = { name: string; send(text: string, opts?: SendOptions): Promise<string>; channel?: () => Promise<string | undefined> };
+
+// A notification as a Discord message: one label line, so it never reads as part of the conversation, then the text.
+export const notificationContent = (text: string, opts?: SendOptions): string => `${opts?.urgent ? "⚠️ **Needs attention**" : "-# 🔔 Notification"}\n${text}`.slice(0, 2000);
+
+// Where a due notification goes. "post": sent normally. "silent": sent without a push. "skip": not sent to Discord, recorded as
+// `notPushed`. "later": not decided yet (the sink's channel is not known); asked again at the next pump.
+export type Route = "post" | "silent" | "skip" | "later";
+export type NotificationMode = "urgent" | "all" | "off";
+
+// The routing rule (docs/discord.md, "Notifications"). What matters is whether the sink posts into the chat channel, where the
+// owner talks to the assistant, or into a channel of its own:
+// - into the chat channel (default mode "urgent"): only urgent notifications are posted; the rest stay out of the conversation.
+// - into its own channel, or no chat channel exists (default mode "all"): everything is posted, non-urgent ones silently.
+// Mode "all" posts everything in either place (non-urgent silently); "off" posts nothing. While the sink's channel cannot be read
+// (a webhook lookup failed) it is treated as the chat channel, except that nothing is skipped for good: non-urgent notes wait.
+export function notificationRoute(o: { mode?: NotificationMode; chatChannel?: string; sinkChannel?: () => Promise<string | undefined> }) {
+  let known: string | undefined;
+  const describe = () => {
+    const separate = !o.chatChannel || (known !== undefined && known !== o.chatChannel);
+    const mode = o.mode ?? (separate ? "all" : "urgent");
+    const where = !o.chatChannel ? "its channel" : known === undefined ? "a channel not read yet (treated as the chat channel)" : separate ? "a channel of their own" : "the chat channel";
+    return `Discord notifications: mode ${mode}${o.mode ? "" : " (default)"}, posted in ${where}${mode === "urgent" ? "; non-urgent ones stay on the web page and in /notifications" : mode === "off" ? "; none are posted" : "; non-urgent ones are silent"}`;
+  };
+  const route = async (n: { urgent: boolean }): Promise<Route> => {
+    if (o.mode === "off") return "skip";
+    if (o.chatChannel && known === undefined) known = (await o.sinkChannel?.().catch(() => undefined)) || undefined;
+    if (o.chatChannel && known === undefined) return n.urgent ? "post" : o.mode === "all" ? "silent" : "later";
+    const separate = !o.chatChannel || known !== o.chatChannel;
+    const mode = o.mode ?? (separate ? "all" : "urgent");
+    if (n.urgent) return "post";
+    return mode === "all" ? "silent" : "skip";
+  };
+  return Object.assign(route, { describe });
+}
 
 type Fetch = typeof fetch;
 
 export function discordWebhook(url: string, fetcher: Fetch = fetch): Sink {
   return {
     name: "discord",
-    send: async (text) => {
+    // The channel the webhook posts in, from Discord (GET on the webhook's own URL needs no other authentication).
+    channel: async () => {
+      const res = await fetcher(url, { method: "GET" });
+      if (!res.ok) return undefined;
+      const id = ((await res.json()) as { channel_id?: unknown }).channel_id;
+      return typeof id === "string" && /^[0-9]{17,20}$/.test(id) ? id : undefined;
+    },
+    send: async (text, opts) => {
       const res = await fetcher(`${url}?wait=true`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ content: text.slice(0, 2000), allowed_mentions: { parse: [] } }),
+        body: JSON.stringify({ content: notificationContent(text, opts), allowed_mentions: { parse: [] }, ...(opts?.silent ? { flags: 1 << 12 } : {}) }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const id = ((await res.json()) as { id?: string }).id;
@@ -61,7 +108,8 @@ const PUSH_SPACING_MS = 1200;
 
 export type Notifier = ReturnType<typeof notifier>;
 
-export function notifier(store: Store<Notification[]>, discord?: Sink, now: () => Date = () => new Date()) {
+// `route`: where each due notification goes (notificationRoute). Absent: every due notification is posted, as before.
+export function notifier(store: Store<Notification[]>, discord?: Sink, now: () => Date = () => new Date(), opts: { route?: ((n: Notification) => Route | Promise<Route>) & { describe?: () => string } } = {}) {
   let lastPump: string | undefined;
   const list = () => store.read();
   const save = (items: Notification[]) => store.write(items.slice(-KEEP));
@@ -84,12 +132,24 @@ export function notifier(store: Store<Notification[]>, discord?: Sink, now: () =
       // outage, must not flood the channel with a stale backlog. Sends are paced so a burst stays under Discord's rate limit.
       const fresh = (x: Notification) => now().getTime() - new Date(x.createdAt).getTime() <= PUSH_MAX_AGE_MS;
       let sent = 0;
-      for (const n of list().filter((x) => due(x) && !x.discord?.ok && fresh(x))) {
+      for (const n of list().filter((x) => due(x) && !x.discord?.ok && !x.notPushed && fresh(x))) {
+        let where: Route = "post";
+        try {
+          where = opts.route ? await opts.route(n) : "post";
+        } catch {
+          where = "later";
+        }
+        if (where === "later") continue;
+        if (where === "skip") {
+          const notPushed: Receipt = { at: now().toISOString(), detail: "Not posted to Discord: the notification setting keeps it out of the channel. It is listed on the web page and by /notifications." };
+          save(list().map((x) => (x.id === n.id ? { ...x, notPushed } : x)));
+          continue;
+        }
         if (sent++ > 0) await new Promise((r) => setTimeout(r, PUSH_SPACING_MS));
         const at = now().toISOString();
         let receipt: Notification["discord"];
         try {
-          receipt = { at, ok: true, messageId: await discord.send(n.text), detail: "Discord accepted the message" };
+          receipt = { at, ok: true, messageId: await discord.send(n.text, { urgent: n.urgent, silent: where === "silent" }), detail: where === "silent" ? "Discord accepted the message (sent silently)" : "Discord accepted the message" };
         } catch (err) {
           receipt = { at, ok: false, detail: `Discord send failed: ${err instanceof Error ? err.message : err}` };
         }
@@ -149,7 +209,7 @@ export function notifier(store: Store<Notification[]>, discord?: Sink, now: () =
         port: "notify",
         state: !store.persisted || failed ? "degraded" : "live",
         impl: discord ? "web-inbox+discord" : "web-inbox",
-        detail: `${sinks.join("; ")}. Quiet hours 23:00-08:00 Pacific hold non-urgent messages.${persisted}`,
+        detail: `${sinks.join("; ")}.${discord && opts.route?.describe ? ` ${opts.route.describe()}.` : ""} Quiet hours 23:00-08:00 Pacific hold non-urgent messages.${persisted}`,
         verifiedAt: lastPump ?? now().toISOString(),
       };
     },

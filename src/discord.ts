@@ -1,5 +1,7 @@
 // Discord as a chat channel (docs/discord.md). One bot, one channel, one human: messages the owner writes in the instance's channel
-// are turns in the Assistant conversation (the same one the web page shows), and the reply is posted back to the channel.
+// are turns in the Assistant conversation, and the reply is posted back to the channel as an ordinary chat message. While a turn
+// runs the channel shows "typing", and once it uses tools, one small status message that is edited in place (never a message per
+// step). Turns typed in the web app are not shown here unless the instance asks for that (discord.mirrorWeb).
 //
 // Configuration (all three, or the channel stays off):
 //   token    the bot token, systemd credential <persona id>.discord-bot (/etc/credstore/<id>.discord-bot, root 0600)
@@ -13,11 +15,14 @@
 import type { ChannelCard, ChannelDecide, ChannelOutcome } from "./channel-cards.ts";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { splitText } from "./split-text.ts";
+import { discordMarkdown, splitDiscord } from "./discord-format.ts";
 import type { PortState, PortStatus } from "./ports.ts";
+import { notificationContent } from "./notify.ts";
 
 export const API = "https://discord.com/api/v10";
 export const MAX_CONTENT = 2000;
+// Message flag SUPPRESS_NOTIFICATIONS (1 << 12): the message is shown but triggers no push or desktop notification.
+export const SILENT = 1 << 12;
 // GUILDS (1) | GUILD_MESSAGES (1 << 9) | MESSAGE_CONTENT (1 << 15, privileged: enabled on the app's Bot page).
 export const INTENTS = 1 | (1 << 9) | (1 << 15);
 const SNOWFLAKE = /^[0-9]{17,20}$/;
@@ -41,10 +46,33 @@ const FATAL: Record<number, string> = {
 // `proposals`: cards that wait on the web page only. `cards`: cards the owner may answer here, shown with their buttons
 // (src/channel-cards.ts, docs/discord.md "Confirmations").
 export type ChannelTurnResult = { reply?: string; error?: string; busy?: boolean; proposals?: number; cards?: ChannelCard[] };
+// One finished tool call of the turn in progress. `name` is present only when the server lets this owner see tool details (the
+// admin role, as on the web page: src/post-details.ts); otherwise the channel shows a count and nothing else.
+export type ChannelStep = { name?: string; ok: boolean };
 // `photos`: JPEG bytes from the message's image attachments (the server checks and stores them like a page upload).
-export type ChannelTurn = (text: string, extra?: { photos?: Buffer[] }) => Promise<ChannelTurnResult>;
+// `onStep`: told as each tool call of the turn finishes, for the status message. It never changes the turn.
+export type ChannelTurn = (text: string, extra?: { photos?: Buffer[]; onStep?: (step: ChannelStep) => void }) => Promise<ChannelTurnResult>;
+// A notification as the /notifications command lists it (already worded for this persona).
+export type ChannelNotice = { text: string; urgent: boolean; createdAt: string };
 
 export type DiscordConfig = { token: string; channelId: string; ownerId: string };
+// Settings that are not needed to run the channel (docs/discord.md, "Settings"). Unset means the default.
+export type DiscordSettings = { notifications?: "urgent" | "all" | "off"; notificationsChannelId?: string; mirrorWeb: boolean; problems: string[] };
+
+export function discordSettings(env: NodeJS.ProcessEnv, persona: { discord?: { notifications?: string; notificationsChannelId?: string; mirrorWeb?: boolean } }): DiscordSettings {
+  const problems: string[] = [];
+  const mode = (env.ORBIT_DISCORD_NOTIFICATIONS || persona.discord?.notifications || "").trim().toLowerCase();
+  if (mode && mode !== "urgent" && mode !== "all" && mode !== "off") problems.push(`discord.notifications is "${mode.slice(0, 20)}", not urgent, all or off: the default is used.`);
+  const channel = (env.ORBIT_DISCORD_NOTIFICATIONS_CHANNEL || persona.discord?.notificationsChannelId || "").trim();
+  if (channel && !SNOWFLAKE.test(channel)) problems.push("discord.notificationsChannelId is not a Discord id: notifications stay with the chat channel's rules.");
+  const mirror = (env.ORBIT_DISCORD_MIRROR_WEB ?? "").trim().toLowerCase();
+  return {
+    ...(mode === "urgent" || mode === "all" || mode === "off" ? { notifications: mode } : {}),
+    ...(channel && SNOWFLAKE.test(channel) ? { notificationsChannelId: channel } : {}),
+    mirrorWeb: mirror ? mirror === "on" || mirror === "true" || mirror === "1" : persona.discord?.mirrorWeb === true,
+    problems,
+  };
+}
 export type DiscordSelection = { config: DiscordConfig } | { off: string } | { invalid: string };
 
 export function selectDiscordChannel(env: NodeJS.ProcessEnv, persona: { id: string; discord?: { channelId?: string; ownerUserId?: string } }): DiscordSelection {
@@ -81,7 +109,13 @@ type Deps = {
 
 export type DiscordChannel = ReturnType<typeof discordChannel>;
 
-export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { webUrl?: string; name?: string; decide?: ChannelDecide } & Deps = {}) {
+export function discordChannel(
+  config: DiscordConfig,
+  turn: ChannelTurn,
+  // `notifications`: what /notifications lists (absent: the command is not registered). `progressMs`: the shortest time between two
+  // edits of the status message. `busyWaitMs` x `busyTries`: how long a message waits for a reply already running elsewhere.
+  o: { webUrl?: string; name?: string; decide?: ChannelDecide; notifications?: () => ChannelNotice[]; progressMs?: number; busyWaitMs?: number; busyTries?: number } & Deps = {},
+) {
   const http = o.fetch ?? fetch;
   const Socket = o.WebSocket ?? (globalThis.WebSocket as unknown as new (url: string) => WS);
   const now = o.now ?? (() => new Date());
@@ -110,6 +144,14 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
   let fatal = false;
   let queue: Promise<void> = Promise.resolve();
   let handled = 0;
+  // The newest message seen in the channel, from anyone: a reply names the message it answers only when something came in between.
+  let latestId: string | undefined;
+  let appId: string | undefined;
+  let registered = false;
+  let registering = false;
+  const progressMs = o.progressMs ?? 1500;
+  const busyWaitMs = o.busyWaitMs ?? 3000;
+  const busyTries = o.busyTries ?? 20;
 
   const set = (s: PortState, d: string) => {
     state = s;
@@ -127,12 +169,22 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
     return res;
   }
 
-  // Posts a reply in order, each part within Discord's 2,000 characters; the first part answers the owner's message. Mentions in the
-  // text never ping anyone. A part that fails is logged and the rest are not sent (so the channel never shows a reply with a hole).
-  async function post(text: string, replyTo?: string): Promise<boolean> {
-    const parts = splitText(text.trim() || "(empty reply)", MAX_CONTENT);
+  // Posts a reply in order, each part within Discord's 2,000 characters and each rendering by itself (src/discord-format.ts).
+  // `replyTo`: the first part names the owner's message (used only when other messages came in between). `components`: a row for
+  // the last part (a link button). Mentions in the text never ping anyone. A part that fails is logged and the rest are not sent
+  // (so the channel never shows a reply with a hole).
+  async function post(text: string, opts: { replyTo?: string; components?: unknown[]; fallback?: string } = {}): Promise<boolean> {
+    const parts = splitDiscord(discordMarkdown(text.trim() || "(empty reply)"), MAX_CONTENT);
     for (const [i, content] of parts.entries()) {
-      const res = await rest("POST", `/channels/${config.channelId}/messages`, { content, allowed_mentions: { parse: [] }, ...(i === 0 && replyTo ? { message_reference: { message_id: replyTo, fail_if_not_exists: false } } : {}) }).catch((e) => e as Error);
+      const base = { content, allowed_mentions: { parse: [] }, ...(i === 0 && opts.replyTo ? { message_reference: { message_id: opts.replyTo, fail_if_not_exists: false } } : {}) };
+      const withRow = i === parts.length - 1 && opts.components?.length;
+      let res = await rest("POST", `/channels/${config.channelId}/messages`, withRow ? { ...base, components: opts.components } : base).catch((e) => e as Error);
+      // A row Discord refuses (a link it does not accept) never costs the reply: the part is sent again without it, the link as text.
+      if (withRow && !(res instanceof Error) && res.status === 400) {
+        log("components_refused", { part: i + 1 });
+        const extra = opts.fallback && content.length + opts.fallback.length + 1 <= MAX_CONTENT ? `${content} ${opts.fallback}` : content;
+        res = await rest("POST", `/channels/${config.channelId}/messages`, { ...base, content: extra }).catch((e) => e as Error);
+      }
       if (res instanceof Error || !res.ok) {
         log("post_failed", { part: i + 1, of: parts.length, status: res instanceof Error ? res.message.slice(0, 120) : res.status });
         return false;
@@ -149,6 +201,9 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
   // straight to the conversation in the web app when the instance's address is known, otherwise the words alone.
   const webLink = o.webUrl ? `${o.webUrl.replace(/\/*$/, "")}/#assistant` : undefined;
   const web = webLink ?? "the web page";
+  // A link button, when Discord will take the address (https and a real host name); otherwise the address is written in the line.
+  const linkRow = webLink && /^https:\/\/[^/\s]+\.[^/\s]+/.test(webLink) ? [{ type: 1, components: [{ type: 2, style: 5, label: "Open the web app", url: webLink }] }] : undefined;
+  const webWords = linkRow ? "the web page" : web;
   // A line from the server that sends the owner to the web page gets that link added.
   const linked = (text: string) => (webLink && /\bweb page\b/.test(text) && !text.includes(webLink) ? `${text} ${webLink}` : text);
   const BUTTON_ID = /^orbit:(confirm|cancel):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
@@ -182,7 +237,73 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
   // it had not seen acknowledged), and an interaction can be answered only once. A repeat is logged and dropped, never answered.
   const seenPresses = new Set<string>();
   const enabledButtons = (rows: unknown) => Array.isArray(rows) && rows.some((r: any) => Array.isArray(r?.components) && r.components.some((c: any) => c?.type === 2 && c.disabled !== true));
+  // The one answer an interaction gets. One attempt only: an answer later than Discord's 3 seconds is useless, and a failure is
+  // logged, never hidden.
+  const answerTo = (d: any) => async (body: unknown): Promise<boolean> => {
+    const res = await rest("POST", `/interactions/${d.id}/${d.token}/callback`, body, 3).catch((e) => e as Error);
+    const ok = !(res instanceof Error) && res.ok;
+    if (!ok) log("interaction_answer_failed", { type: (body as { type?: number }).type, status: res instanceof Error ? res.message.slice(0, 120) : res.status });
+    return ok;
+  };
+
+  // Slash commands (docs/discord.md, "Notifications"). /notifications answers privately (an ephemeral message only the person who
+  // typed it sees) with what the web app's notifications panel lists. It reads; it never runs a turn or changes anything. Only the
+  // owner is answered with content; the command is registered for the channel's server only, when READY names the application.
+  const COMMANDS = [{ name: "notifications", type: 1, description: "Show your recent notifications (only you see this)" }];
+  async function register(guild?: string) {
+    if (!o.notifications || registered || registering || !appId) return;
+    registering = true;
+    try {
+      let guildId = guild;
+      if (!guildId) {
+        const ch = await rest("GET", `/channels/${config.channelId}`);
+        guildId = ch.ok ? String(((await ch.json().catch(() => ({}))) as { guild_id?: unknown }).guild_id ?? "") : "";
+      }
+      if (!SNOWFLAKE.test(guildId ?? "")) return log("commands_not_registered", { detail: "the channel's server is not known yet" });
+      const res = await rest("PUT", `/applications/${appId}/guilds/${guildId}/commands`, COMMANDS);
+      registered = res.ok;
+      log(res.ok ? "commands_registered" : "commands_not_registered", res.ok ? { commands: COMMANDS.map((c) => c.name) } : { status: res.status });
+    } catch (e) {
+      log("commands_not_registered", { detail: e instanceof Error ? e.message.slice(0, 120) : "error" });
+    } finally {
+      registering = false;
+    }
+  }
+  function noticesText(): string {
+    const list = (o.notifications?.() ?? []).slice().sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    if (!list.length) return "🔔 No notifications are waiting.";
+    const lines = [`🔔 **Notifications** (${list.length})`];
+    let shown = 0;
+    for (const n of list) {
+      const at = Math.floor(new Date(n.createdAt).getTime() / 1000);
+      const one = n.text.replace(/\s*\n\s*/g, " ").trim();
+      const line = `- ${n.urgent ? "⚠️ " : ""}${Number.isFinite(at) ? `<t:${at}:R> ` : ""}${one.length > 300 ? `${one.slice(0, 299)}…` : one}`;
+      if (lines.join("\n").length + line.length > 1800) break;
+      lines.push(line);
+      shown++;
+    }
+    if (shown < list.length) lines.push(`-# ${list.length - shown} more in the web app.`);
+    return lines.join("\n");
+  }
+  function command(d: any) {
+    const id = String(d?.id ?? "");
+    if (id) {
+      if (seenPresses.has(id)) return log("duplicate_command_ignored", { interaction: id.slice(0, 24) });
+      seenPresses.add(id);
+      if (seenPresses.size > 500) seenPresses.delete(seenPresses.keys().next().value!);
+    }
+    const who = d.member?.user?.id ?? d.user?.id;
+    const privately = (content: string) => void answerTo(d)({ type: 4, data: { content: content.slice(0, MAX_CONTENT), flags: 64, allowed_mentions: { parse: [] } } });
+    if (who !== config.ownerId) {
+      log("ignored_non_owner_command", { author: String(who).slice(0, 20) });
+      return privately("Only the owner of this assistant can use that.");
+    }
+    if (d.data?.name === "notifications" && o.notifications) return privately(noticesText());
+    return privately("That command is not one of mine.");
+  }
+
   function pressed(d: any) {
+    if (d?.type === 2) return command(d);
     if (d?.type !== 3 || d?.data?.component_type !== 2 || d?.channel_id !== config.channelId) return;
     const pressId = String(d.id ?? "");
     if (pressId) {
@@ -192,13 +313,7 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
     }
     const m = BUTTON_ID.exec(typeof d.data.custom_id === "string" ? d.data.custom_id : "");
     const who = d.member?.user?.id ?? d.user?.id;
-    // One attempt only: an answer later than Discord's 3 seconds is useless, and a failure is logged, never hidden.
-    const answer = async (body: unknown): Promise<boolean> => {
-      const res = await rest("POST", `/interactions/${d.id}/${d.token}/callback`, body, 3).catch((e) => e as Error);
-      const ok = !(res instanceof Error) && res.ok;
-      if (!ok) log("interaction_answer_failed", { type: (body as { type?: number }).type, status: res instanceof Error ? res.message.slice(0, 120) : res.status });
-      return ok;
-    };
+    const answer = answerTo(d);
     const privately = (content: string) => void answer({ type: 4, data: { content, flags: 64, allowed_mentions: { parse: [] } } });
     if (!m || !o.decide) return privately("That button is not one of mine.");
     if (who !== config.ownerId) {
@@ -344,22 +459,49 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
     return undefined;
   }
 
-  // The reply as posted in the channel: the answer, any error, and how many proposals wait on the web page.
+  // The reply as posted in the channel: the answer, any error, and how many confirmations cannot be answered here.
   function formatResult(out: ChannelTurnResult): string {
     const lines: string[] = [];
-    if (out.busy) lines.push(`A reply is already in progress. This message was not run; send it again when that reply is done.`);
+    if (out.busy) lines.push(`⏳ Another reply is still running, so this message was not run. Send it again in a moment.`);
     else {
       if (out.reply) lines.push(out.reply);
       if (out.error) lines.push(`${out.reply ? "\n\n" : ""}⚠️ ${out.error}`);
-      if (!out.reply && !out.error) lines.push("(The turn finished without a reply.)");
-      if (out.proposals) lines.push(`\n\n🔒 ${out.proposals === 1 ? "1 proposal is" : `${out.proposals} proposals are`} waiting for your confirmation on ${web}. Nothing has run yet.`);
+      if (!out.reply && !out.error) lines.push("(No reply came back.)");
       // Cards that can be answered here follow as their own messages (postCard); without a decide hook they wait on the web page too.
-      if (out.cards?.length && !o.decide) lines.push(`\n\n🔒 ${out.cards.length === 1 ? "1 proposal is" : `${out.cards.length} proposals are`} waiting for your confirmation on ${web}. Nothing has run yet.`);
+      const waiting = (out.proposals ?? 0) + (out.cards?.length && !o.decide ? out.cards.length : 0);
+      if (waiting) lines.push(`\n\n🔒 ${waiting === 1 ? "1 proposal is" : `${waiting} proposals are`} waiting for your confirmation on ${webWords}. Nothing has run yet.`);
     }
     return lines.join("");
   }
+  const webOnly = (out: ChannelTurnResult) => !out.busy && (out.proposals ?? 0) + (out.cards?.length && !o.decide ? out.cards.length : 0) > 0;
+  const rowFor = (out: ChannelTurnResult) => (linkRow && webOnly(out) ? { components: linkRow, fallback: webLink } : {});
+
+  // The status message of a turn that uses tools (docs/discord.md, "While it works"): small text, sent silently, edited in place.
+  const stepName = (name: string) => name.replace(/[^A-Za-z0-9_.:-]/g, "").slice(0, 40);
+  function statusText(steps: ChannelStep[], done: boolean): string {
+    const count = `${steps.length} step${steps.length === 1 ? "" : "s"}`;
+    const named = steps.filter((x): x is { name: string; ok: boolean } => Boolean(x.name && stepName(x.name)));
+    if (!done) {
+      const head = `-# ⏳ Working… · ${count}`;
+      if (!named.length) return head;
+      return `${head}\n-# ${named.length > 5 ? "… " : ""}${named.slice(-5).map((x) => `${x.ok ? "✓" : "✗"} \`${stepName(x.name)}\``).join("  ")}`;
+    }
+    if (!named.length) return `-# ✓ ${count}`;
+    // Done: each tool once, in first-use order, with how often it ran and whether any call failed.
+    const seen = new Map<string, { n: number; failed: boolean }>();
+    for (const x of named) {
+      const k = stepName(x.name);
+      const e = seen.get(k) ?? { n: 0, failed: false };
+      seen.set(k, { n: e.n + 1, failed: e.failed || !x.ok });
+    }
+    const all = [...seen].map(([k, e]) => `${e.failed ? "✗ " : ""}\`${k}\`${e.n > 1 ? ` ×${e.n}` : ""}`);
+    return `-# 🔧 ${count}: ${all.slice(0, 8).join(" · ")}${all.length > 8 ? ` · +${all.length - 8} more` : ""}`;
+  }
 
   async function handle(message: { id: string; content: string; attachments?: unknown[] }) {
+    // The first thing this turn posts names the owner's message only if something else arrived after it.
+    let statusId: string | undefined;
+    const replyTo = () => (latestId && latestId !== message.id && latestId !== statusId ? message.id : undefined);
     let text = message.content.trim();
     const files = message.attachments?.length ? await readAttachments(message.attachments) : { photos: [], text: "", notes: [] as string[] };
     text = (text + files.text).trim();
@@ -368,23 +510,69 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
       files.notes.push(`The message with its attached text was longer than ${MAX_TURN_CHARS} characters, so the end was cut.`);
     }
     if (!text && !files.photos.length) {
-      await post(files.notes.length ? files.notes.join("\n") : "That message had no text, so there was nothing to answer.", message.id);
+      await post(files.notes.length ? files.notes.join("\n") : "That message had no text, so there was nothing to answer.", { replyTo: replyTo() });
       return;
     }
     typing();
     const keepTyping = every(typing, 8000);
+    // Status: nothing until the first tool call finishes; then one message, edited at most once per `progressMs`.
+    const steps: ChannelStep[] = [];
+    let statusDead = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let statusQ: Promise<void> = Promise.resolve();
+    const writeStatus = (done: boolean) =>
+      (statusQ = statusQ
+        .then(async () => {
+          if (statusDead) return;
+          const content = statusText(steps, done);
+          if (!statusId) {
+            const ref = replyTo();
+            const res = await rest("POST", `/channels/${config.channelId}/messages`, { content, flags: SILENT, allowed_mentions: { parse: [] }, ...(ref ? { message_reference: { message_id: ref, fail_if_not_exists: false } } : {}) });
+            const id = res.ok ? ((await res.json().catch(() => ({}))) as { id?: unknown }).id : undefined;
+            if (typeof id === "string" && id) statusId = id;
+            else {
+              statusDead = true;
+              log("status_post_failed", { status: res.status });
+            }
+          } else {
+            const res = await rest("PATCH", `/channels/${config.channelId}/messages/${statusId}`, { content, allowed_mentions: { parse: [] } });
+            if (!res.ok) log("status_edit_failed", { status: res.status });
+          }
+        })
+        .catch((e) => {
+          statusDead = true;
+          log("status_failed", { detail: e instanceof Error ? e.message.slice(0, 120) : "error" });
+        }));
+    const onStep = (step: ChannelStep) => {
+      steps.push({ ok: step.ok === true, ...(typeof step.name === "string" ? { name: step.name } : {}) });
+      if (timer || statusDead) return;
+      timer = later(() => {
+        timer = undefined;
+        void writeStatus(false);
+      }, steps.length === 1 ? 0 : progressMs);
+    };
     let out: ChannelTurnResult;
     try {
-      out = await turn(text, files.photos.length ? { photos: files.photos } : undefined);
+      const extra = { ...(files.photos.length ? { photos: files.photos } : {}), onStep };
+      out = await turn(text, extra);
+      // A reply already running (typed in the web app, or a task turn): wait for it instead of sending the owner away at once.
+      for (let i = 0; out.busy && i < busyTries && !stopped; i++) {
+        await new Promise((r) => later(r, busyWaitMs));
+        out = await turn(text, extra);
+      }
     } catch (e) {
       out = { error: e instanceof Error ? e.message : "the turn failed" };
     } finally {
       stopEvery(keepTyping);
     }
     handled++;
+    if (timer) cancel(timer);
+    timer = undefined;
+    // The status message ends as the turn's compact trace; the reply is a new message, so it notifies like any chat message.
+    if (statusId || steps.length) await writeStatus(true);
     const lines = [formatResult(out)];
     if (files.notes.length) lines.push(`\n\n📎 ${files.notes.join(" ")}`);
-    await post(lines.join(""), message.id);
+    await post(lines.join(""), { replyTo: replyTo(), ...rowFor(out) });
     for (const card of out.cards ?? []) await postCard(card);
   }
 
@@ -393,6 +581,8 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
       sessionId = d?.session_id;
       resumeUrl = d?.resume_gateway_url;
       botId = d?.user?.id;
+      appId = typeof d?.application?.id === "string" ? d.application.id : appId;
+      void register();
       backoff = 1000;
       set("live", `Connected as ${d?.user?.username ?? "the bot"}; listening in channel ${config.channelId} for its owner only.`);
       log("ready", { bot: botId });
@@ -400,12 +590,15 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
       backoff = 1000;
       set("live", `Connected (resumed); listening in channel ${config.channelId} for its owner only.`);
     } else if (t === "MESSAGE_CREATE") {
-      if (d?.channel_id !== config.channelId || !d?.author || d.author.bot || d.author.id === botId) return;
+      if (d?.channel_id !== config.channelId) return;
+      if (d?.id) latestId = String(d.id);
+      if (!d?.author || d.author.bot || d.author.id === botId) return;
       if (d.author.id !== config.ownerId) {
         log("ignored_non_owner", { author: String(d.author.id).slice(0, 20) });
         return;
       }
       if (d.type !== 0 && d.type !== 19) return; // default messages and replies only
+      if (!registered && typeof d.guild_id === "string") void register(d.guild_id);
       const message = { id: String(d.id), content: typeof d.content === "string" ? d.content : "", attachments: Array.isArray(d.attachments) ? d.attachments : [] };
       queue = queue.then(() => handle(message)).catch((e) => log("handle_failed", { detail: e instanceof Error ? e.message.slice(0, 200) : "error" }));
     } else if (t === "INTERACTION_CREATE") pressed(d);
@@ -545,16 +738,16 @@ export function discordChannel(config: DiscordConfig, turn: ChannelTurn, o: { we
     status(): PortStatus {
       return { port: "discord", state, impl: "discord-gateway", detail, verifiedAt };
     },
-    // A turn sent from another interface (the web page, the app), shown in the channel too: it is one conversation, so the channel
-    // shows the owner's message, quoted under "You", and the reply, without saying where it was typed. Queued behind Discord turns so the channel keeps the conversation's order;
-    // skipped while the bot is not connected.
+    // A turn sent from another interface (the web page, the app), shown in the channel too. Off by default (discord.mirrorWeb,
+    // docs/discord.md "Settings"): main.ts calls this only when the instance asks for it. The channel then shows the owner's
+    // message, quoted under "You", and the reply. Queued behind Discord turns; skipped while the bot is not connected.
     mirror(turn: { text: string; photos: number; reply?: string; error?: string; proposals: number; cards?: ChannelCard[] }) {
       if (state === "down") return;
       const said = turn.text.trim() ? turn.text.trim().split("\n").map((l) => `> ${l}`).join("\n") : "> (photos only)";
       const photos = turn.photos ? `\n> 📷 ${turn.photos === 1 ? "1 photo" : `${turn.photos} photos`}` : "";
       queue = queue
         .then(async () => {
-          if (await post(`**You:**\n${said}${photos}`) && (await post(formatResult(turn)))) for (const card of turn.cards ?? []) await postCard(card);
+          if ((await post(`**You:**\n${said}${photos}`)) && (await post(formatResult(turn), rowFor(turn)))) for (const card of turn.cards ?? []) await postCard(card);
         })
         .catch((e) => log("mirror_failed", { detail: e instanceof Error ? e.message.slice(0, 200) : "error" }));
     },
@@ -569,20 +762,23 @@ export function discordOffStatus(reason: string): PortStatus {
   return { port: "discord", state: "down", impl: "discord-gateway", detail: reason, verifiedAt: new Date().toISOString() };
 }
 
-// Notifications (src/notify.ts) through the instance's own bot, posted in its channel, when no webhook is installed: the same
-// message the webhook would send (at most 2,000 characters, never pinging anyone), with the persona's name and owner in place of
-// ORBIT's in the platform's wording. Returns the Discord message id as the delivery receipt; any failure throws (recorded, retried
-// at the next pump like a webhook failure).
-export function discordBotSink(config: DiscordConfig, o: { fetch?: typeof fetch; rewrite?: (text: string) => string } = {}) {
+// Notifications (src/notify.ts) through the instance's own bot, when no webhook is installed: the same message the webhook would
+// send (at most 2,000 characters, never pinging anyone), with the persona's name and owner in place of ORBIT's in the platform's
+// wording. They go to `channelId` when one is given (discord.notificationsChannelId: a channel of their own), otherwise to the chat
+// channel, where src/notify.ts notificationRoute decides which ones are posted at all. Returns the Discord message id as the
+// delivery receipt; any failure throws (recorded, retried at the next pump like a webhook failure).
+export function discordBotSink(config: DiscordConfig, o: { fetch?: typeof fetch; rewrite?: (text: string) => string; channelId?: string } = {}) {
   const http = o.fetch ?? fetch;
+  const channelId = o.channelId ?? config.channelId;
   return {
     name: "discord",
-    send: async (text: string): Promise<string> => {
-      const content = (o.rewrite ? o.rewrite(text) : text).slice(0, MAX_CONTENT);
-      const res = await http(`${API}/channels/${config.channelId}/messages`, {
+    channel: async (): Promise<string | undefined> => channelId,
+    send: async (text: string, opts?: { urgent?: boolean; silent?: boolean }): Promise<string> => {
+      const content = notificationContent(o.rewrite ? o.rewrite(text) : text, opts);
+      const res = await http(`${API}/channels/${channelId}/messages`, {
         method: "POST",
         headers: { authorization: `Bot ${config.token}`, "content-type": "application/json", "user-agent": "DiscordBot (https://github.com/DragonflyAI-sh/agent-platform, 1)" },
-        body: JSON.stringify({ content, allowed_mentions: { parse: [] } }),
+        body: JSON.stringify({ content, allowed_mentions: { parse: [] }, ...(opts?.silent ? { flags: SILENT } : {}) }),
         signal: AbortSignal.timeout(15_000),
       });
       if (!res.ok) {
