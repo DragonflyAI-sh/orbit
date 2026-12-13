@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { discordChannel, INTENTS, MAX_CONTENT, selectDiscordChannel } from "../src/discord.ts";
-import type { ChannelTurn, ChannelTurnResult } from "../src/discord.ts";
-import { OWNER, rig, say, scripted } from "./threads-fixture.ts";
+import type { ChannelNotice, ChannelTurn, ChannelTurnResult } from "../src/discord.ts";
+import { call, OWNER, rig, say, scripted } from "./threads-fixture.ts";
 
 // Discord as a chat channel (src/discord.ts) against a fake gateway and a fake REST API. Offline: nothing reaches Discord.
 
@@ -32,7 +32,10 @@ test("selection: off when nothing is set, refused with the reason when partly se
 });
 
 type Sent = { method: string; path: string; body: any };
-function harness(turn: ChannelTurn, o: { gateway?: number; webUrl?: string; cdn?: (url: string) => Response } = {}) {
+const GUILD = "1300000000000000001";
+const APP_ID = "1400000000000000002";
+function harness(turn: ChannelTurn, o: { gateway?: number; webUrl?: string; cdn?: (url: string) => Response; busyTries?: number; notifications?: () => ChannelNotice[]; refuseComponents?: boolean } = {}) {
+  let posted = 0;
   const sent: Sent[] = [];
   const sockets: FakeSocket[] = [];
   class FakeSocket {
@@ -67,9 +70,15 @@ function harness(turn: ChannelTurn, o: { gateway?: number; webUrl?: string; cdn?
     else assert.equal(init.headers.authorization, undefined, "the bot token is never sent to the CDN");
     if (path === "/gateway/bot") return new Response(JSON.stringify({ url: "wss://gateway.discord.gg" }), { status: o.gateway ?? 200 });
     if (!url.startsWith("https://discord.com/")) return o.cdn ? o.cdn(url) : new Response("no", { status: 404 });
+    // Shaped like Discord's answers: a created message comes back with its id, a channel with its server's id.
+    if (init.method === "POST" && path === `/channels/${CHANNEL}/messages`) {
+      if (o.refuseComponents && JSON.parse(init.body).components) return new Response(JSON.stringify({ code: 50035, message: "Invalid Form Body" }), { status: 400 });
+      return new Response(JSON.stringify({ id: `p${++posted}`, channel_id: CHANNEL }), { status: 200 });
+    }
+    if ((init.method ?? "GET") === "GET" && path === `/channels/${CHANNEL}`) return new Response(JSON.stringify({ id: CHANNEL, type: 0, guild_id: GUILD }), { status: 200 });
     return new Response("{}", { status: 200 });
   }) as typeof fetch;
-  const ch = discordChannel({ token: "tok", channelId: CHANNEL, ownerId: OWNER_ID }, turn, { fetch: fakeFetch, WebSocket: FakeSocket as any, random: () => 0.5, log: () => undefined, webUrl: o.webUrl });
+  const ch = discordChannel({ token: "tok", channelId: CHANNEL, ownerId: OWNER_ID }, turn, { fetch: fakeFetch, WebSocket: FakeSocket as any, random: () => 0.5, log: () => undefined, webUrl: o.webUrl, progressMs: 20, busyWaitMs: 10, busyTries: o.busyTries ?? 0, notifications: o.notifications });
   const until = async (ok: () => boolean) => {
     for (let i = 0; i < 200 && !ok(); i++) await new Promise((r) => setTimeout(r, 5));
     assert.ok(ok(), "condition not reached");
@@ -79,12 +88,13 @@ function harness(turn: ChannelTurn, o: { gateway?: number; webUrl?: string; cdn?
     await until(() => sockets.length === 1);
     const ws = sockets[0]!;
     ws.receive({ op: 10, d: { heartbeat_interval: 3_600_000 } });
-    ws.receive({ op: 0, s: 1, t: "READY", d: { session_id: "s1", resume_gateway_url: "wss://resume.discord.gg", user: { id: BOT_ID, username: "Nova" } } });
+    ws.receive({ op: 0, s: 1, t: "READY", d: { v: 10, session_id: "s1", resume_gateway_url: "wss://resume.discord.gg", user: { id: BOT_ID, username: "Nova", bot: true }, application: { id: APP_ID, flags: 0 }, guilds: [{ id: GUILD, unavailable: true }] } });
     return ws;
   };
   const message = (ws: FakeSocket, d: object, s = 2) => ws.receive({ op: 0, s, t: "MESSAGE_CREATE", d: { id: `m${s}`, type: 0, channel_id: CHANNEL, author: { id: OWNER_ID }, content: "hello", ...d } });
   const posts = () => sent.filter((x) => x.method === "POST" && x.path === `/channels/${CHANNEL}/messages`);
-  return { ch, sent, sockets, ready, message, posts, until };
+  const edits = () => sent.filter((x) => x.method === "PATCH" && x.path.startsWith(`/channels/${CHANNEL}/messages/`));
+  return { ch, sent, sockets, ready, message, posts, edits, until };
 }
 
 test("identifies with the message intents, goes live on READY, and runs only the owner's messages in its channel", async () => {
@@ -107,7 +117,8 @@ test("identifies with the message intents, goes live on READY, and runs only the
   const [post] = h.posts();
   assert.equal(post!.body.content, "echo: what's up?");
   assert.deepEqual(post!.body.allowed_mentions, { parse: [] }, "a reply never pings anyone");
-  assert.equal(post!.body.message_reference.message_id, "m6");
+  assert.equal(post!.body.message_reference, undefined, "nothing came in between, so it reads as the next chat message, not a quoted reply");
+  assert.equal(post!.body.flags, undefined, "a reply notifies like any chat message");
   assert.ok(h.sent.some((x) => x.path === `/channels/${CHANNEL}/typing`), "typing is shown while the turn runs");
   h.ch.stop();
 });
@@ -124,7 +135,6 @@ test("a long reply is posted whole, in order, in parts within Discord's limit; p
   const parts = h.posts().map((p) => p.body.content as string);
   assert.ok(parts.every((p) => p.length <= MAX_CONTENT));
   assert.equal(parts.join(""), long, "joined again, the parts are exactly the reply");
-  assert.ok(h.posts()[0]!.body.message_reference && !h.posts()[1]!.body.message_reference, "only the first part answers the message");
   const n = h.posts().length;
   h.message(ws, {}, 3);
   h.message(ws, {}, 4);
@@ -135,7 +145,7 @@ test("a long reply is posted whole, in order, in parts within Discord's limit; p
   const [proposed, busy, failed] = h.posts().slice(n).map((p) => p.body.content as string);
   // What cannot be answered in the channel links straight to the conversation in the web app.
   assert.match(proposed!, /^Proposed\.\n\n🔒 2 proposals are waiting for your confirmation on http:\/\/vultr:8792\/#assistant\. Nothing has run yet\.$/);
-  assert.equal(busy, "A reply is already in progress. This message was not run; send it again when that reply is done.", "no guess about which interface the other reply came from");
+  assert.equal(busy, "⏳ Another reply is still running, so this message was not run. Send it again in a moment.", "no guess about which interface the other reply came from");
   assert.match(failed!, /⚠️ model is down/);
   h.ch.stop();
 });
@@ -195,7 +205,16 @@ test("notifications through the bot: posted in the channel, never pinging, rewri
   assert.equal(await sink.send("ORBIT: memory is down" + "x".repeat(3000)), "555");
   assert.equal(seen[0]!.url, `https://discord.com/api/v10/channels/${CHANNEL}/messages`);
   assert.equal(seen[0]!.auth, "Bot tok");
-  assert.ok(seen[0]!.body.content.startsWith("Nova: memory is down") && seen[0]!.body.content.length === MAX_CONTENT);
+  assert.ok(seen[0]!.body.content.startsWith("-# 🔔 Notification\nNova: memory is down") && seen[0]!.body.content.length === MAX_CONTENT);
+  assert.equal(seen[0]!.body.flags, undefined);
+  await sink.send("ORBIT part is down", { urgent: true });
+  assert.equal(seen[1]!.body.content, "⚠️ **Needs attention**\nNova part is down");
+  await sink.send("PR ready", { silent: true });
+  assert.equal(seen[2]!.body.flags, 4096, "a silent notification carries SUPPRESS_NOTIFICATIONS");
+  const elsewhere = discordBotSink({ token: "tok", channelId: CHANNEL, ownerId: OWNER_ID }, { fetch: ok, channelId: "1600000000000000003" });
+  await elsewhere.send("x");
+  assert.equal(seen[3]!.url, "https://discord.com/api/v10/channels/1600000000000000003/messages", "a notifications channel of its own");
+  assert.equal(await elsewhere.channel(), "1600000000000000003");
   assert.deepEqual(seen[0]!.body.allowed_mentions, { parse: [] });
   const refused = discordBotSink({ token: "tok", channelId: CHANNEL, ownerId: OWNER_ID }, { fetch: (async () => new Response("{}", { status: 403 })) as typeof fetch });
   await assert.rejects(refused.send("x"), /HTTP 403/);
@@ -271,4 +290,184 @@ test("server: photos from a channel turn are checked, stored and attached to the
   const web = await x.api("/assistant/messages", "POST", { text: "typed on the page" });
   assert.equal(web.status, 200);
   assert.deepEqual(mirrored, [{ text: "typed on the page", photos: 0, reply: "Web reply.", proposals: 0 }], "a web turn is handed to the channel");
+});
+
+// ---- Native chat behaviour (docs/discord.md "How it behaves") ---------------------------------------------------------------
+
+test("a reply names the owner's message only when another message came in between", async () => {
+  let release: (() => void) | undefined;
+  const h = harness(async (text) => {
+    if (text === "first") await new Promise<void>((r) => (release = r));
+    return { reply: `re: ${text}` };
+  });
+  const ws = await h.ready();
+  h.message(ws, { content: "first" }, 2);
+  await h.until(() => Boolean(release));
+  h.message(ws, { content: "second" }, 3);
+  release!();
+  await h.until(() => h.ch.handled() === 2);
+  await h.ch.idle();
+  const [a, b] = h.posts();
+  assert.equal(a!.body.content, "re: first");
+  assert.equal(a!.body.message_reference.message_id, "m2", "the owner wrote again meanwhile, so the reply says which message it answers");
+  assert.equal(b!.body.content, "re: second");
+  assert.equal(b!.body.message_reference, undefined);
+  h.ch.stop();
+});
+
+test("a turn that uses tools shows one silent status message, edited in place, that ends as a compact trace; the reply is a new message", async () => {
+  const h = harness(async (_text, extra) => {
+    extra!.onStep!({ name: "email_search", ok: true });
+    await new Promise((r) => setTimeout(r, 15));
+    extra!.onStep!({ name: "email_search", ok: true });
+    extra!.onStep!({ name: "calendar_events", ok: false });
+    await new Promise((r) => setTimeout(r, 60));
+    return { reply: "You have two meetings." };
+  });
+  const ws = await h.ready();
+  h.message(ws, { content: "what's on today?" }, 2);
+  await h.until(() => h.ch.handled() === 1);
+  await h.ch.idle();
+  const posts = h.posts();
+  assert.equal(posts.length, 2, "one status message and one reply: never a message per step");
+  assert.equal(posts[0]!.body.content, "-# ⏳ Working… · 1 step\n-# ✓ `email_search`");
+  assert.equal(posts[0]!.body.flags, 4096, "the status message is silent");
+  assert.deepEqual(posts[0]!.body.allowed_mentions, { parse: [] });
+  const edits = h.edits();
+  assert.ok(edits.length >= 2 && edits.every((e) => e.path.endsWith("/messages/p1")), "progress is an edit of that one message");
+  assert.equal(edits[0]!.body.content, "-# ⏳ Working… · 3 steps\n-# ✓ `email_search`  ✓ `email_search`  ✗ `calendar_events`");
+  assert.equal(edits.at(-1)!.body.content, "-# 🔧 3 steps: `email_search` ×2 · ✗ `calendar_events`", "it ends as the turn's trace");
+  assert.equal(posts[1]!.body.content, "You have two meetings.");
+  assert.equal(posts[1]!.body.flags, undefined, "the reply itself notifies");
+  assert.ok(h.sent.indexOf(edits.at(-1)!) < h.sent.indexOf(posts[1]!), "the trace is final before the reply appears");
+  h.ch.stop();
+});
+
+test("steps without names (an owner who does not see tool details) show a count only; a turn without tools posts no status", async () => {
+  const h = harness(async (text, extra) => {
+    if (text === "work") {
+      extra!.onStep!({ ok: true });
+      extra!.onStep!({ ok: true });
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    return { reply: "ok" };
+  });
+  const ws = await h.ready();
+  h.message(ws, { content: "work" }, 2);
+  await h.until(() => h.ch.handled() === 1);
+  await h.ch.idle();
+  assert.ok(/^-# ⏳ Working… · [12] steps?$/.test(h.posts()[0]!.body.content));
+  assert.equal(h.edits().at(-1)!.body.content, "-# ✓ 2 steps");
+  assert.ok(!h.sent.some((x) => /email|calendar|`/.test(JSON.stringify(x.body ?? ""))), "no tool name reaches the channel");
+  const before = h.posts().length;
+  h.message(ws, { content: "hi" }, 3);
+  await h.until(() => h.ch.handled() === 2);
+  await h.ch.idle();
+  assert.deepEqual(h.posts().slice(before).map((p) => p.body.content), ["ok"]);
+  h.ch.stop();
+});
+
+test("a message sent while another reply is running waits for it instead of being refused at once", async () => {
+  const results: ChannelTurnResult[] = [{ busy: true }, { busy: true }, { reply: "done waiting" }];
+  const h = harness(async () => results.shift()!, { busyTries: 5 });
+  const ws = await h.ready();
+  h.message(ws, {}, 2);
+  await h.until(() => h.ch.handled() === 1);
+  await h.ch.idle();
+  assert.deepEqual(h.posts().map((p) => p.body.content), ["done waiting"]);
+  h.ch.stop();
+});
+
+test("confirmations that need the web app get a link button when the address is https; a refused button falls back to the link as text", async () => {
+  const h = harness(async () => ({ reply: "Proposed.", proposals: 1 }), { webUrl: "https://orbit.example.com/" });
+  const ws = await h.ready();
+  h.message(ws, {}, 2);
+  await h.until(() => h.ch.handled() === 1);
+  await h.ch.idle();
+  const post = h.posts()[0]!.body;
+  assert.equal(post.content, "Proposed.\n\n🔒 1 proposal is waiting for your confirmation on the web page. Nothing has run yet.");
+  assert.deepEqual(post.components, [{ type: 1, components: [{ type: 2, style: 5, label: "Open the web app", url: "https://orbit.example.com/#assistant" }] }], "a link button: no custom_id, so it can never be pressed as a confirmation");
+  h.ch.stop();
+  const r = harness(async () => ({ reply: "Proposed.", proposals: 1 }), { webUrl: "https://orbit.example.com/", refuseComponents: true });
+  const ws2 = await r.ready();
+  r.message(ws2, {}, 2);
+  await r.until(() => r.ch.handled() === 1);
+  await r.ch.idle();
+  assert.equal(r.posts().length, 2);
+  assert.equal(r.posts()[1]!.body.components, undefined);
+  assert.ok(String(r.posts()[1]!.body.content).endsWith("Nothing has run yet. https://orbit.example.com/#assistant"));
+  r.ch.stop();
+});
+
+test("Markdown Discord does not render is adapted, and a code block split across messages is closed and reopened", async () => {
+  const { discordMarkdown, splitDiscord } = await import("../src/discord-format.ts");
+  const md = "#### Details\n\n| Name | Count |\n| --- | ---: |\n| **alpha** | 2 |\n| beta | 10 |\n\n```md\n#### not a heading\n| a | b |\n| - | - |\n```\n### Kept";
+  assert.equal(discordMarkdown(md), "**Details**\n\n```\nName   Count\n-----  -----\nalpha  2\nbeta   10\n```\n\n```md\n#### not a heading\n| a | b |\n| - | - |\n```\n### Kept");
+  const code = Array.from({ length: 120 }, (_, i) => `const line${i} = ${"y".repeat(30)};`).join("\n");
+  const text = `Here it is:\n\n\`\`\`ts\n${code}\n\`\`\`\nDone.`;
+  const parts = splitDiscord(text, MAX_CONTENT);
+  assert.ok(parts.length >= 3 && parts.every((p) => p.length <= MAX_CONTENT));
+  for (const p of parts) assert.equal((p.match(/^```/gm) ?? []).length % 2, 0, "every message has balanced code fences");
+  assert.ok(parts[1]!.startsWith("```ts\n"), "the block is reopened with its language");
+  const rejoined = parts.map((p, i) => (i > 0 ? p.replace(/^```ts\n/, "") : p)).map((p, i) => (i < parts.length - 1 ? p.replace(/\n```$/, "\n") : p)).join("");
+  assert.equal(rejoined, text, "apart from the added fences nothing is lost or repeated");
+});
+
+test("/notifications: registered for the channel's server, answered privately to the owner only, and it never runs a turn", async () => {
+  let turns = 0;
+  const notices: ChannelNotice[] = [
+    { text: "PR ready: https://github.com/o/r/pull/1", urgent: false, createdAt: "2026-12-08T10:00:00.000Z" },
+    { text: "Nova part \"memory\" is down since 10:05:\nno route", urgent: true, createdAt: "2026-12-08T10:05:00.000Z" },
+  ];
+  const h = harness(async () => (turns++, { reply: "x" }), { notifications: () => notices });
+  const ws = await h.ready();
+  await h.until(() => h.sent.some((x) => x.method === "PUT"));
+  const put = h.sent.find((x) => x.method === "PUT")!;
+  assert.equal(put.path, `/applications/${APP_ID}/guilds/${GUILD}/commands`);
+  assert.deepEqual(put.body, [{ name: "notifications", type: 1, description: "Show your recent notifications (only you see this)" }]);
+  const interaction = (id: string, user: string) =>
+    ws.receive({ op: 0, s: 9, t: "INTERACTION_CREATE", d: { id, application_id: APP_ID, type: 2, token: `tok-${id}`, version: 1, guild_id: GUILD, channel_id: CHANNEL, member: { user: { id: user } }, data: { id: "77", name: "notifications", type: 1 } } });
+  interaction("i1", OWNER_ID);
+  interaction("i2", "111111111111111111");
+  interaction("i1", OWNER_ID);
+  await h.until(() => h.sent.filter((x) => x.path.endsWith("/callback")).length === 2);
+  const [mine, theirs] = h.sent.filter((x) => x.path.endsWith("/callback"));
+  assert.equal(mine!.path, "/interactions/i1/tok-i1/callback");
+  assert.equal(mine!.body.type, 4);
+  assert.equal(mine!.body.data.flags, 64, "ephemeral: only the person who typed the command sees it");
+  assert.equal(mine!.body.data.content, `🔔 **Notifications** (2)\n- ⚠️ <t:1796724300:R> Nova part "memory" is down since 10:05: no route\n- <t:1796724000:R> PR ready: https://github.com/o/r/pull/1`);
+  assert.equal(theirs!.body.data.content, "Only the owner of this assistant can use that.");
+  assert.equal(theirs!.body.data.flags, 64);
+  assert.equal(turns, 0);
+  assert.equal(h.posts().length, 0, "nothing is posted in the channel");
+  h.ch.stop();
+});
+
+test("settings: defaults, persona values, env overrides, and bad values reported and ignored", async () => {
+  const { discordSettings } = await import("../src/discord.ts");
+  assert.deepEqual(discordSettings({}, {}), { mirrorWeb: false, problems: [] });
+  assert.deepEqual(discordSettings({}, { discord: { notifications: "all", notificationsChannelId: "1600000000000000003", mirrorWeb: true } }), { notifications: "all", notificationsChannelId: "1600000000000000003", mirrorWeb: true, problems: [] });
+  const env = discordSettings({ ORBIT_DISCORD_NOTIFICATIONS: "OFF", ORBIT_DISCORD_NOTIFICATIONS_CHANNEL: "general", ORBIT_DISCORD_MIRROR_WEB: "off" }, { discord: { notifications: "all", mirrorWeb: true } });
+  assert.equal(env.notifications, "off");
+  assert.equal(env.notificationsChannelId, undefined);
+  assert.equal(env.mirrorWeb, false);
+  assert.equal(env.problems.length, 1);
+  assert.equal(discordSettings({ ORBIT_DISCORD_NOTIFICATIONS: "loud" }, {}).notifications, undefined);
+});
+
+test("server: the channel is told each finished tool call, with the tool's name only on the admin install", async () => {
+  const run = async (role: "admin" | "standard") => {
+    const d = mkdtempSync(join(tmpdir(), `discord-steps-${role}-`));
+    let turn: ChannelTurn | undefined;
+    rig({ dir: d, extra: () => ({ role, assistantDir: join(d, "assistant"), channels: { onTurn: (t: ChannelTurn) => (turn = t) } }), model: scripted([{ text: "", calls: [call("memory_search", { query: "noodle" })] }, say("Found it.")]) });
+    const steps: object[] = [];
+    const out = await turn!("what is my top priority?", { onStep: (s) => steps.push(s) });
+    return { out, steps };
+  };
+  const admin = await run("admin");
+  assert.equal(admin.out.reply, "Found it.");
+  assert.deepEqual(admin.steps, [{ name: "memory_search", ok: true }]);
+  const standard = await run("standard");
+  assert.equal(standard.out.reply, "Found it.");
+  assert.deepEqual(standard.steps, [{ ok: true }], "a standard install's owner sees no tool details on the page, so none here either");
 });

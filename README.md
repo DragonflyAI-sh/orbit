@@ -46,7 +46,7 @@ for other instances. `deploy/install.sh` remains ORBIT's full installer.
 
 **Admin and standard installs.** ORBIT is the admin install (`"role": "admin"` in its persona). Nova and other specializations are standard installs: Claude jobs (launch, steer, approve), server operations, workspace tools, PR inspection and the config view are refused there for everyone, at tool registration, at dispatch and on every route, while the ordinary owner tools keep working. ORBIT's privileged actions still need the owner's confirmation. ORBIT's persona must set the role before it syncs this platform version. See `docs/instance-roles.md`.
 
-**Discord.** Each instance can use its own bot in its own channel as a second front door to its Assistant conversation. The bot answers the owner only, and confirmations stay on the web page. See `docs/discord.md`.
+**Discord.** Each instance can use its own bot in its own channel as a second front door to its Assistant conversation. The bot answers the owner only; only urgent notifications are posted in the chat channel (the rest are in the web app and under `/notifications`). See `docs/discord.md`.
 
 **Integrations page.** `/integrations` (and `/integrations/<name>` deep links) is an owner-only page where each bot's owner sees every integration and connects the self-service ones; the calendar is the first. Secrets are write-only and are kept in the instance's own state directory. See `docs/integrations.md`.
 
@@ -122,7 +122,7 @@ Keyword search over the vault, owner only: ORBIT asks tailscaled who sent each r
 
 Owner only. `POST /notifications {text, urgent}` queues a message; `POST /schedule` takes `{text, at}`, `{text, everyMinutes}` (5 or more) or `{text, dailyAt: "HH:MM"}` (Pacific). Jobs are checked every 30 seconds and persist in the service's state directory.
 
-Quiet hours, 23:00-08:00 Pacific, hold non-urgent messages back from Discord; the web page lists them at once (it only shows what someone opens), so a job that finishes at night is on the page then. Every notification records receipts only when delivery is proven: `shown` when the web page listed it in the open notifications panel of a visible tab (a display receipt, not read; `docs/assistant.md`, "Notifications"), `discord` with the message id when Discord accepted it. Discord is off until a webhook URL is installed at `/etc/credstore/orbit.discord-webhook` (root, 0600).
+In Discord, only urgent notifications are posted in the chat channel unless the instance is set otherwise (`docs/discord.md`, "Notifications"). Quiet hours, 23:00-08:00 Pacific, hold non-urgent messages back from Discord; the web page lists them at once (it only shows what someone opens), so a job that finishes at night is on the page then. Every notification records receipts only when delivery is proven: `shown` when the web page listed it in the open notifications panel of a visible tab (a display receipt, not read; `docs/assistant.md`, "Notifications"), `discord` with the message id when Discord accepted it. Discord is off until a webhook URL is installed at `/etc/credstore/orbit.discord-webhook` (root, 0600).
 
 **Watch.** Every 30-second tick, ORBIT checks its own parts. A part `degraded` or `down` for 5 minutes sends one message (urgent only for `down`), and one more when it is `live` again, with how long it was out. A part that goes from degraded to down sends one more, urgent. Parts whose `verifiedAt` is the Unix epoch ("not exercised yet") are ignored.
 

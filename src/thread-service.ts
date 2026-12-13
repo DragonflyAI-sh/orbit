@@ -52,6 +52,9 @@ export type TurnPrep = {
   maxRounds?: number;
   fallback?: boolean;
   author?: "orbit-supervisor" | "orbit-wake";
+  // Told after each tool call of this turn is stored (a chat channel's status message, src/discord.ts). Display only: it cannot
+  // change the turn, and a throw from it is ignored.
+  onStep?: (step: { name: string; ok: boolean }) => void;
   // Admission (a task's session, src/task-supervisor.ts humanTurn): called synchronously right after the thread's reply lock is taken,
   // before anything is stored or awaited. If it throws, the lock is freed and nothing is stored. What it returns: reference material
   // to add for this turn, and `rollback`, called if the user message then cannot be stored (the admission is undone).
@@ -396,6 +399,11 @@ export function threadService(d: {
             // A tool may keep its arguments and output out of the transcript (photo observations): the stub is what is stored and replayed.
             const kept = prep.tools.find((t) => t.name === name)?.transcript?.({ arguments: args, output, summary: record.summary, ok: record.ok }) ?? { arguments: args, output, summary: record.summary };
             threads.addCall(id, mid, { callId: call_id, name, arguments: kept.arguments, output: kept.output, ok: record.ok, provenance: record.provenance, source: record.source, summary: kept.summary, at: now().toISOString(), ...(record.interrupted ? { interrupted: record.interrupted } : {}), ...(record.abort ? { abort: record.abort } : {}), ...(record.outcomeUnknown ? { outcomeUnknown: true } : {}), ...(record.notRun ? { notRun: record.notRun } : {}), ...(record.budgetCut ? { budgetCut: record.budgetCut } : {}) });
+            try {
+              prep.onStep?.({ name, ok: record.ok });
+            } catch {
+              // A display hook never affects the turn.
+            }
             const pid = proposalIdOf(output);
             const p = pid ? proposals.peek(pid) : undefined;
             // A card the confirmation policy already stored for this call (adopt, below) is not stored twice.

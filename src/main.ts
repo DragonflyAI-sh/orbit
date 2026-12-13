@@ -5,7 +5,7 @@ import { calendarReader } from "./calendar.ts";
 import { integrationStore, resolveCalendars, resolveEmail } from "./integrations.ts";
 import { emailService } from "./email.ts";
 import { emailReadMarker } from "./email-read-status.ts";
-import { discordBotSink, discordChannel, discordOffStatus, selectDiscordChannel } from "./discord.ts";
+import { discordBotSink, discordChannel, discordOffStatus, discordSettings, selectDiscordChannel } from "./discord.ts";
 import type { DiscordChannel } from "./discord.ts";
 import { buildIngress } from "./ingress.ts";
 import { jobLauncher } from "./job-launch.ts";
@@ -22,7 +22,7 @@ import { probeEnv, selectModel } from "./model.ts";
 import { openrouterConfig, openrouterStartupLog, spendCapsOf } from "./openrouter.ts";
 import { SpendError, spendLedger } from "./spend-ledger.ts";
 import { nodes as devicePresence, tailscaleStatus } from "./nodes.ts";
-import { notifier, selectDiscord } from "./notify.ts";
+import { notificationRoute, notifier, selectDiscord } from "./notify.ts";
 import { adminOps } from "./ops-admin.ts";
 import { adminClient } from "./ops-admin-client.ts";
 import { jobStateOf, sysOps } from "./ops-sys.ts";
@@ -128,9 +128,16 @@ const vault = stateDir && vaultRemote
   : undefined;
 const memory = selectMemory(process.env, vault);
 // Notifications go to Discord through the webhook when one is installed (ORBIT), otherwise through the instance's own bot in its
-// channel (src/discord.ts discordBotSink), otherwise nowhere but the web page.
+// channel (src/discord.ts discordBotSink), otherwise nowhere but the web page. Which of them are posted, and whether silently, is
+// decided by notificationRoute (docs/discord.md "Notifications"): the chat channel gets only urgent ones unless the instance says
+// otherwise, and a channel of their own gets them all.
 const discordSelection = selectDiscordChannel(process.env, PERSONA);
-const notify = notifier(jsonStore(stateDir, "notifications", []), selectDiscord(process.env) ?? ("config" in discordSelection ? discordBotSink(discordSelection.config, { rewrite: (t) => personaModelText(t) }) : undefined));
+const discordPrefs = discordSettings(process.env, PERSONA);
+for (const problem of discordPrefs.problems) console.log(JSON.stringify({ at: new Date().toISOString(), event: "discord_settings", problem }));
+const noticeSink = selectDiscord(process.env) ?? ("config" in discordSelection ? discordBotSink(discordSelection.config, { rewrite: (t) => personaModelText(t), channelId: discordPrefs.notificationsChannelId }) : undefined);
+const notify = notifier(jsonStore(stateDir, "notifications", []), noticeSink, undefined, {
+  route: notificationRoute({ mode: discordPrefs.notifications, chatChannel: "config" in discordSelection ? discordSelection.config.channelId : undefined, sinkChannel: noticeSink?.channel }),
+});
 const tools = toolbox([githubRepoStatus()]);
 const ops = opsClient();
 // Server operations (tier 2): proposals need the owner's confirmation; the ledger is persisted so results survive a restart.
@@ -391,9 +398,10 @@ buildServer({
   integrations: { store: integrationsStore, calendar, email, markRead, ...(emailSend ? { send: emailSend } : {}) },
   channels: {
     describe: "config" in discordSel ? `Web chat at /, and Discord channel ${discordSel.config.channelId} for the owner (turns in the Assistant conversation).` : "off" in discordSel ? undefined : `Web chat at /. ${discordSel.invalid}`,
-    mirror: (turn) => discord?.mirror(turn),
+    // Turns typed in the web app are shown in the Discord channel only when the instance asks for it (discord.mirrorWeb).
+    ...(discordPrefs.mirrorWeb ? { mirror: (turn: Parameters<DiscordChannel["mirror"]>[0]) => discord?.mirror(turn) } : {}),
     onTurn: (turn, decide) => {
-      if ("config" in discordSel) discord = discordChannel(discordSel.config, turn, { webUrl: discordUrl, name: PERSONA.name, decide });
+      if ("config" in discordSel) discord = discordChannel(discordSel.config, turn, { webUrl: discordUrl, name: PERSONA.name, decide, notifications: () => notify.current().map((n) => ({ text: personaModelText(n.text), urgent: n.urgent, createdAt: n.createdAt })) });
     },
   },
   model,
