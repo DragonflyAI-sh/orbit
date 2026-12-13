@@ -32,7 +32,7 @@ const VAULT = {
     "| 1 | River ride | done (confirmed) | 2026-10-18 |", "| 2 | Star watch | idea | — |", "| 3 | Brewery hunt | scheduled | 2026-12-05 |", "| 4 | Ferry trip | done | 2026-10-25 |", "",
     "## Notes", "- Keep the cards in the kitchen drawer.", "",
   ].join("\n"),
-  "Projects/roof.md": "---\nstatus: active\npriority: P1\ntarget: 2026-11-01\nupdated: 2026-11-25\n---\n# Roof\n\n## Outcome\nA dry roof.\n\n## Blockers\n- Waiting on the roofer's quote\n- none\n\n## Next steps\n- [ ] Call the roofer\n- [x] Get three names\n\n## Milestones\n- [x] 2026-10-01: Survey done\n- [ ] 2026-12-10 — Shingles delivered\n",
+  "Projects/roof.md": "---\nstatus: active\npriority: P1\ntarget: 2026-11-01\nupdated: 2026-11-25\n---\n# Roof\n\n## Outcome\nA dry roof.\n\n## Blockers\n- Waiting on the roofer's quote\n- none\n\n## Next steps\n- [ ] Call the roofer\n- [x] Get three names\n\n## Milestones\n- [x] 2026-10-01: Survey done\n- [ ] 2099-12-10 — Shingles delivered\n",
   "Projects/desk.md": "---\nstatus: paused\npriority: low\nupdated: 2026-09-02\n---\n# Desk\n\n## Plan\n- Sand the top\n",
   "Projects/quiet.md": "---\nstatus: active\nupdated: 2026-09-01\n---\n# Quiet\n\n## Next actions\n- Something\n",
   "Projects/shed.md": "---\nstatus: done\npriority: 1\nupdated: 2026-08-01\n---\n# Shed\n",
@@ -106,7 +106,7 @@ test("detail: timeline, blockers, next steps, recent activity in Rai's time, lin
     ["2026-11-01", "Target", "target", false],
     ["2026-11-26", "Today", "today", false],
     ["2026-11-28", "Chase the quote", "due", false],
-    ["2026-12-10", "Shingles delivered", "milestone", false],
+    ["2099-12-10", "Shingles delivered", "milestone", false],
   ]);
   assert.deepEqual(roof.blockerList, ["Waiting on the roofer's quote", "Waiting: Chase the quote"], "'none' is not a blocker; a waiting task is");
   assert.deepEqual(roof.nextSteps, ["Call the roofer", "Chase the quote (due 2026-11-28)"], "the checked step is done");
@@ -132,7 +132,7 @@ test("sidebar summary: the card with its next steps, first blocker, next date an
   assert.deepEqual(roof.nextSteps, ["Call the roofer", "Chase the quote (due 2026-11-28)"]);
   assert.deepEqual([roof.blocker, roof.blockers, roof.overdue, roof.target], ["Waiting on the roofer's quote", 2, true, "2026-11-01"]);
   // The past target is not "next"; a milestone ahead wins over a task's due date.
-  assert.deepEqual(roof.milestone, { date: "2026-12-10", label: "Shingles delivered", kind: "milestone", done: false });
+  assert.deepEqual(roof.milestone, { date: "2099-12-10", label: "Shingles delivered", kind: "milestone", done: false });
   assert.deepEqual([roof.openTasks, roof.tasks, roof.tasksMore], [1, [], 0], "the open task is already a next step; the done one is not counted");
 
   // Open tasks beyond the next steps are listed (soonest due first), a few at most; the rest are counted.

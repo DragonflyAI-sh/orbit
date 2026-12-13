@@ -39,7 +39,11 @@ import { loadResearchTool, researchCompletion, researchStore, selectResearchLane
 import { memoryReport, modelTask, runner, toolCall } from "./runs.ts";
 import { scheduler } from "./schedule.ts";
 import { buildServer } from "./server.ts";
-import { stateRecentContext, vaultRecentContext } from "./recent-context.ts";
+import { dailyVaultRecentContext, stateRecentContext, vaultRecentContext } from "./recent-context.ts";
+import { resultsRoutines } from "./results-run.ts";
+import { isDailyTime } from "./time.ts";
+import type { ResultsState } from "./results-run.ts";
+import type { TaskNoteSync } from "./task-notes.ts";
 import { credentialFile, DEFAULT_REMOTE, vaultClone } from "./vault/clone.ts";
 import { vaultEdits as newVaultEdits } from "./vault/tools.ts";
 import { emailSender } from "./email-send.ts";
@@ -237,6 +241,44 @@ runs.recover();
 const schedule = scheduler(jsonStore(stateDir, "jobs", []), notify, () => new Date(), (worker, input) => runs.submit(worker, input));
 // The owner's launch reconciliation log: <state>/launch-reconciliations.json (src/launch-reconciliation.ts).
 const reconciliations = launchReconciliations(reconFile(stateDir), () => new Date(), { notify });
+// Work sessions and run links: <state>/work-sessions.json (docs/adr/0002-work-sessions.md).
+const work = workSessions(workFile(stateDir));
+// The vault's results layer (docs/results-layer.md): the Monday weekly review, the daily plan, the "place the work" block on owner turns,
+// closing stale work sessions, and the rolling note carried to the vault once a day instead of on every rewrite. Off unless the operator
+// sets ORBIT_RESULTS=on (no deploy file in this repository sets it) and this instance has a writable vault clone. ORBIT_RESULTS_WEEKLY_AT
+// and ORBIT_RESULTS_DAILY_AT (HH:MM, the persona's zone) move the two times.
+const resultsOn = process.env.ORBIT_RESULTS === "on" && Boolean(vault);
+const results = resultsOn && vault
+  ? resultsRoutines({
+      notes: async () => {
+        await vault.sync();
+        memory.invalidate?.();
+        const all = memory.notes?.().value;
+        if (!all) throw new Error("this vault copy cannot list its notes");
+        return all;
+      },
+      write: async (edits, meta) => {
+        const r = await vault.write(edits, { kind: "direct" }, { ...meta, batch: true });
+        memory.invalidate?.();
+        return { commit: r.commit };
+      },
+      notify: (text) => void notify.send(text),
+      store: jsonStore<ResultsState>(stateDir, "results", {}),
+      vaultEdits,
+      daily: () => {
+        const closed = work.closeStale({ all: () => jobs.all(), health: (j) => jobs.health(j) });
+        if (closed.length) console.log(JSON.stringify({ at: new Date().toISOString(), port: "work-sessions", action: "close-stale", closed: closed.length }));
+      },
+      ...(isDailyTime(process.env.ORBIT_RESULTS_WEEKLY_AT ?? "") ? { weeklyAt: process.env.ORBIT_RESULTS_WEEKLY_AT } : {}),
+      ...(isDailyTime(process.env.ORBIT_RESULTS_DAILY_AT ?? "") ? { dailyAt: process.env.ORBIT_RESULTS_DAILY_AT } : {}),
+    })
+  : undefined;
+// Task notes (src/task-notes.ts) ride the same switch. `since` is when the switch was first seen on: older tasks get a note only when
+// Rai asks for the backfill.
+const taskNotesState = jsonStore<{ since?: string }>(stateDir, "task-notes", {});
+if (resultsOn && !taskNotesState.read().since) taskNotesState.write({ since: new Date().toISOString() });
+let noteSync: TaskNoteSync | undefined;
+console.log(`orbit results layer: ${results ? "on" : `off (${process.env.ORBIT_RESULTS === "on" ? "no writable vault clone" : "ORBIT_RESULTS is not on"})`}`);
 const watchTick = () => {
   // Runner events that arrive after an owner reconciliation are logged once and reported. Never throws; never changes a job.
   reconciliations.observe(jobs);
@@ -265,6 +307,12 @@ const tick = () => {
     .then(() => review.retry())
     .then(() => autoFix.sweep())
     .then(() => followUp.sweep())
+    .then(() => noteSync?.sweep().then((ran) => {
+      for (const r of ran) console.log(JSON.stringify({ at: new Date().toISOString(), port: "task-notes", task: r.task, action: r.action, detail: r.detail.slice(0, 300), ...(r.commit ? { commit: r.commit } : {}) }));
+    }))
+    .then(() => results?.tick().then((ran) => {
+      for (const r of ran) console.log(JSON.stringify({ at: new Date().toISOString(), port: "results", routine: r.routine, state: r.state, detail: r.detail.slice(0, 300), ...(r.commit ? { commit: r.commit } : {}) }));
+    }))
     .catch((err) => console.error(JSON.stringify({ at: new Date().toISOString(), tick: String(err) })))
     .finally(watchTick);
 };
@@ -371,7 +419,27 @@ buildServer({
   photoSemantic,
   smoke,
   // Work sessions and run links: <state>/work-sessions.json (docs/adr/0002-work-sessions.md).
-  workSessions: workSessions(workFile(stateDir)),
+  workSessions: work,
+  results,
+  taskNotes: resultsOn && vault
+    ? {
+        port: {
+          read: async (path) => {
+            await vault.sync();
+            return vault.readNoteQueued(path);
+          },
+          write: async (edits, summary) => {
+            const r = await vault.write(edits, { kind: "direct" }, { actor: "task-notes", summary });
+            memory.invalidate?.();
+            return { commit: r.commit };
+          },
+        },
+        since: taskNotesState.read().since ?? new Date().toISOString(),
+        onSync: (s) => {
+          noteSync = s;
+        },
+      }
+    : undefined,
   // Supervised tasks: <state>/tasks.json (docs/adr/0003-supervised-tasks.md). Turns run when the owner or the Assistant starts one,
   // and (automatic follow-up) only if the operator sets ORBIT_TASK_FOLLOWUPS=on AND Rai opts a task in: off by default, and not set by
   // any deploy file in this repository. Task turns use the same model as every other turn (no task-specific model is configured).
@@ -397,13 +465,15 @@ buildServer({
   // The rolling note is the vault file Memory/recent-context.md when the clone exists (written through the vault tools, with the
   // same policy, secret refusal, log line and git pipeline); otherwise it stays in ORBIT's state directory.
   recentContext: vault
-    ? vaultRecentContext({
+    ? ((inVault) => (resultsOn ? dailyVaultRecentContext({ local: stateRecentContext(jsonStore(stateDir, "recent-context-local", null)), vault: inVault }) : inVault))(
+        vaultRecentContext({
         memory,
         clone: vault,
         legacy: jsonStore(stateDir, "recent-context", null),
         // Every policy decision for a rolling-note write is audited; the caller context comes from the request that caused it.
         audit: (d) => console.log(JSON.stringify({ at: new Date().toISOString(), port: "vault", action: "recent-context", ...d })),
-      })
+      }),
+      )
     : stateRecentContext(jsonStore(stateDir, "recent-context", null)),
   nodes,
   jobs,

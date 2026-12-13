@@ -113,6 +113,9 @@ import { supervisorWake, WAKE_MAX_ROUNDS, wakeFile } from "./task-wake.ts";
 import type { SupervisorWake, WakeBackend, WakeTurn } from "./task-wake.ts";
 import type { TaskScheduler } from "./task-scheduler.ts";
 import { taskVaultSync } from "./task-vault.ts";
+import type { ResultsRoutines } from "./results-run.ts";
+import { taskNoteSync } from "./task-notes.ts";
+import type { TaskNoteSync, TaskNotesPort } from "./task-notes.ts";
 import { calendarResultsOf } from "./calendar-results.ts";
 import type { CalendarEnv } from "./calendar-results.ts";
 import { emailResultsOf, emailViewOf, EmailActionRefusal, gmailSearchLink, messageSearch, pinAction } from "./email-results.ts";
@@ -238,6 +241,13 @@ export type Deps = {
   // turn (which model that is stays configuration; nothing here picks one). `taskTurnsMax`: supervised turns running at once.
   tasks?: Tasks;
   taskVault?: TaskVaultPort;
+  // The vault's results layer (src/results-run.ts): the weekly review and daily plan tools, and the "place the work" block owner turns
+  // carry. Absent (the default): no such tool is offered and no turn carries the block.
+  results?: ResultsRoutines;
+  // Task notes in the vault (src/task-notes.ts): every supervised task gets a note in the vault's task schema, kept in step with the task.
+  // `since`: tasks created before it get a note only through task_notes_backfill. `onSync` hands the sync to main.ts, which ticks it.
+  // Absent (the default): tasks reach the vault only by the manual sync of a hand-linked note, as before.
+  taskNotes?: { port: TaskNotesPort; since: string; onSync?: (s: TaskNoteSync) => void };
   taskModel?: ModelPort;
   // Repair 4: an explicit table from task-turn kind to configured model ports (src/task-routing.ts). Absent (main.ts sets none): every
   // task turn uses `taskModel` (or the model every turn uses), as before. A route to an unknown, paid or tool-less port refuses the turn.
@@ -349,6 +359,8 @@ export function buildServer({
   adminOps,
   sysOps,
   vaultEdits,
+  results,
+  taskNotes,
   configView,
   prInspect,
   hostInventory,
@@ -412,7 +424,7 @@ export function buildServer({
     return [
       fixed("policy", "fail-closed", "Allows reads and chat replies; memory, vault writes, the config view, notify, schedule, runs, tools, devices and jobs for the owner only; refuses everything else." + (role === "admin" ? " This is the admin install: jobs, server operations, workspace tools, pull-request inspection and the config view are available to the owner, each privileged action still behind its confirmation." : " This is a standard install: jobs, job steering, server operations, workspace tools, pull-request inspection and the config view are refused for everyone.")),
       fixed("channel", "web", channels?.describe ?? "Web chat at /. Discord is not configured; CLI is not built."),
-      ...[model.status(), memory.status(), notify.status(), schedule.status(), runs.status(), tools.status(), nodes.status(), ...(jobs ? [launcherStatus(jobs.status())] : []), ...ports.map((p) => p.status()), ...(integrations ? [integrations.calendar.status(), integrations.email.status()] : []), ...(photoSemantic ? [photoSemantic.status()] : []), ...(watch ? [watch.status()] : [])].map((s) => withFreshness(s, now)),
+      ...[model.status(), memory.status(), notify.status(), schedule.status(), runs.status(), tools.status(), nodes.status(), ...(results ? [results.status()] : []), ...(jobs ? [launcherStatus(jobs.status())] : []), ...ports.map((p) => p.status()), ...(integrations ? [integrations.calendar.status(), integrations.email.status()] : []), ...(photoSemantic ? [photoSemantic.status()] : []), ...(watch ? [watch.status()] : [])].map((s) => withFreshness(s, now)),
     ].map((s) => withAvailability(withCheck(s, smoke?.forPort(s.port, now))));
   };
   watch?.attach(() => statuses().filter((st) => st.port !== "watch"));
@@ -595,6 +607,8 @@ export function buildServer({
     links: (pid) => tasks.proposalLinks(pid).length,
   };
   const tasksVault = taskVaultSync({ tasks, port: taskVault, observers: taskObservers, now });
+  const noteSync = taskNotes ? taskNoteSync({ tasks, port: taskNotes.port, statusLine: (id) => tasksVault.sync(id), since: taskNotes.since, now }) : undefined;
+  if (noteSync) taskNotes?.onSync?.(noteSync);
   const supervisor = taskSupervisor({
     tasks,
     createThread: (title) => threads.create(title, { taskSession: true }).id,
@@ -943,6 +957,18 @@ export function buildServer({
         // memory.status() reports the failure; the reply goes ahead without notes.
       }
     }
+    // Place the work (the vault's AGENTS.md section 8): what this week and this cycle hold, so the reply can say what a request serves.
+    // Owner turns only, and never a task's own session (its context is scoped to the task).
+    if (isOwner && results && !o.taskSession) {
+      let all: ReadonlyMap<string, string> | undefined;
+      try {
+        all = baseMemory.notes?.().value;
+      } catch {
+        // memory.status() reports the failure; the turn goes ahead without the block.
+      }
+      const place = results.placeNote(all);
+      if (place) notes = notes ? `${place}\n\n${notes}` : place;
+    }
     if (isOwner) {
       const devices = `### Devices right now (from Tailscale)\n${nodes.summary()}`;
       notes = notes ? `${devices}\n\n${notes}` : devices;
@@ -951,7 +977,7 @@ export function buildServer({
     notes = notes ? `${nowNote(clock())}\n\n${notes}` : nowNote(clock());
     const current = limits(isOwner);
     const offered = isOwner && model.step
-      ? [...refuseLegacyContext(withDuplicateWarning([...withLaneGuard(chatTools({ memory, toolbox: tools, ops, admin: adminOps, sys: sysOps, vault: vaultEdits, config: configView ? () => configView(statuses()) : undefined, jobs, notify, proposals, launchable }), () => researchLane().names, () => [...routines.keys()]), ...textReaderTools({ memory, jobs }), ...laneTools()], proposals, (brief) => (jobs ? findDuplicates(brief, jobs.all(), (j) => jobs.health(j)) : []))), ...(prInspect ?? []), ...(hostInventory ?? []), ...(workspace?.tools ?? []), ...(workspaceAdmin?.tools ?? []), ...(integrations ? [...calendarTools(integrations.calendar, { now: clock, zone: ZONE }), ...emailTools(integrations.email, { zone: ZONE }), ...(emailLabels ? [...organizeTools(integrations.email), ...emailLabels.tools] : []), ...(integrations.markRead?.tools(owner) ?? []), ...(integrations.send?.enabled() ? integrations.send.tools : [])] : []), ...(scope === "assistant" ? sessionTools(sessions, { caller: assistantSessionId(), isOwner }) : []), ...(conversation ? [...photoTools({ attachments, sources: photoSources, caller: conversation, isOwner, now: clock, zone: ZONE }), ...observationTools({ store: photoObservations, attachments, sources: observationSources, caller: conversation, isOwner, now: clock, zone: ZONE, onChange: semantic ? (ref) => semantic.invalidate(ref) : undefined }), ...(semantic ? [photoSearchTool({ semantic, attachments, caller: conversation, isOwner, zone: ZONE })] : [])] : [])]
+      ? [...refuseLegacyContext(withDuplicateWarning([...withLaneGuard(chatTools({ memory, toolbox: tools, ops, admin: adminOps, sys: sysOps, vault: vaultEdits, config: configView ? () => configView(statuses()) : undefined, jobs, notify, proposals, launchable }), () => researchLane().names, () => [...routines.keys()]), ...textReaderTools({ memory, jobs }), ...laneTools(), ...(results?.tools ?? []), ...(noteSync?.tools ?? [])], proposals, (brief) => (jobs ? findDuplicates(brief, jobs.all(), (j) => jobs.health(j)) : []))), ...(prInspect ?? []), ...(hostInventory ?? []), ...(workspace?.tools ?? []), ...(workspaceAdmin?.tools ?? []), ...(integrations ? [...calendarTools(integrations.calendar, { now: clock, zone: ZONE }), ...emailTools(integrations.email, { zone: ZONE }), ...(emailLabels ? [...organizeTools(integrations.email), ...emailLabels.tools] : []), ...(integrations.markRead?.tools(owner) ?? []), ...(integrations.send?.enabled() ? integrations.send.tools : [])] : []), ...(scope === "assistant" ? sessionTools(sessions, { caller: assistantSessionId(), isOwner }) : []), ...(conversation ? [...photoTools({ attachments, sources: photoSources, caller: conversation, isOwner, now: clock, zone: ZONE }), ...observationTools({ store: photoObservations, attachments, sources: observationSources, caller: conversation, isOwner, now: clock, zone: ZONE, onChange: semantic ? (ref) => semantic.invalidate(ref) : undefined }), ...(semantic ? [photoSearchTool({ semantic, attachments, caller: conversation, isOwner, zone: ZONE })] : [])] : [])]
       : [];
     if (o.taskSession) offered.splice(0, offered.length, ...taskScopedTools(offered));
     // A standard install is never offered the admin tools (jobs, server operations, workspace, PR inspection, config view); allowAgent
