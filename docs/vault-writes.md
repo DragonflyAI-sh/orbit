@@ -54,6 +54,8 @@ There is no delete, no shell, no arbitrary file write, and no tool takes a branc
 | Where / what | Result |
 | --- | --- |
 | `Projects/`, `Tasks/`, `Areas/`, `Resources/`, `Memory/`, `Inbox/` (exact spelling), `now.md`, `Machines/orbit.md` | **Direct** write (subject to the checks below). `System/memory.md` and `System/conventions.md` are read at run time and shown by `vault_policy`; `Memory/` writes are additionally screened for sensitive categories. |
+| `Reviews/<YYYY-Www>.md`, `Cycles/<YYYY-MM-DD>.md` (exact shapes only) | **Direct**, except what the results layer protects (next row). See `docs/results-layer.md`. |
+| A project entering or leaving `status: active`; a project's `measure`, `goal`, `target`, `stop_by` or `Stop rule` text; a cycle's `status` or `Outcomes`; a new cycle that is not a draft | **Proposal**, whatever operation makes the change (judged from the note before and after). |
 | `Log/<year>/<date>-orbit.md` (ORBIT's own log) | **Append-only.** An edit is accepted only if the whole existing text is still the start of the new text, with something added. Replacing, removing or editing earlier lines (by `replace_text`, `set_frontmatter`, `append_section` into a middle section, `rewrite_body`, `create_note` over an existing file, or `archive_note`) is **refused**, in confirmed mode too. An explicit append to today's log is kept together with the original text and the automatic audit line, in that order. |
 | `Journal/` | Direct only for appending to a `Plan` section of an existing note. Anything else: **proposal**. |
 | Note tagged `#rai` (body tag, `tags:` front matter, nested `#rai/…`; checked before and after the edit) | **Proposal**. |

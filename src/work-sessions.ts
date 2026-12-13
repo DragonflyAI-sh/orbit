@@ -42,9 +42,18 @@ export type WorkSession = {
   origin: Origin;
   // The proposal whose confirmation created it.
   createdBy: string;
-  // `open` only: nothing closes a work session yet. A finished or failed run does not close it (its goal is not tracked).
-  lifecycle: "open";
+  // `open` until closed. A finished or failed run does not close it by itself (its goal is not tracked): it is closed by Rai, or by
+  // closeStale() once every run has ended and nothing has happened for WORK_IDLE_CLOSE_MS. A closed work session takes no new launch;
+  // its record and links stay as they are.
+  lifecycle: "open" | "closed";
+  closedAt?: string;
+  // Why it was closed, in words (for example "expired: every run ended and nothing happened for 7 days").
+  closedWhy?: string;
 };
+// How long a work session whose runs have all ended stays open with nothing happening before closeStale() closes it.
+export const WORK_IDLE_CLOSE_MS = 7 * 24 * 60 * 60 * 1000;
+// A run whose job the job store no longer holds (it keeps the newest 200) has an unknown end. After this long it is treated as over.
+export const WORK_UNKNOWN_RUN_CLOSE_MS = 30 * 24 * 60 * 60 * 1000;
 
 export type Attachment = "new" | "follow-up" | "retry";
 // What is known about the launch a confirmation started. `launching`: recorded before the launch began and not settled (in progress, or
@@ -92,7 +101,7 @@ export function workFile(dir: string | undefined): WorkBackend {
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const validOrigin = (o: unknown): o is Origin => isObj(o) && ((o.basis === "server-turn" && isOriginId(o.session)) || (o.basis === "unknown" && o.session === null && typeof o.why === "string"));
-const validSession = (s: unknown): s is WorkSession => isObj(s) && isWorkSessionId(s.id) && typeof s.createdAt === "string" && validOrigin(s.origin) && typeof s.createdBy === "string" && s.lifecycle === "open";
+const validSession = (s: unknown): s is WorkSession => isObj(s) && isWorkSessionId(s.id) && typeof s.createdAt === "string" && validOrigin(s.origin) && typeof s.createdBy === "string" && (s.lifecycle === "open" || s.lifecycle === "closed");
 const LAUNCH_STATES: readonly string[] = ["launching", "launched", "failed", "not-launched", "ambiguous"];
 const validLink = (l: unknown): l is RunLink =>
   isObj(l) && typeof l.proposal === "string" && isWorkSessionId(l.workSession) && validOrigin(l.origin) && ["new", "follow-up", "retry"].includes(l.attachment as string) && typeof l.confirmedAt === "string" && isObj(l.launch) && LAUNCH_STATES.includes(l.launch.state as string) && (l.launch.job === undefined || (typeof l.launch.job === "string" && JOB_ID.test(l.launch.job)));
@@ -271,7 +280,7 @@ export function workSessions(backend: WorkBackend, now: () => Date = () => new D
       if (plan.attachment === "new") ws = { id: workSessionId(randomUUID()), createdAt: at, origin, createdBy: proposal, lifecycle: "open" };
       else {
         const existing = session(plan.workSession);
-        if (!existing || origin.session === null || existing.origin.session !== origin.session) throw new WorkError(409, "That work session cannot take this launch.");
+        if (!existing || existing.lifecycle !== "open" || origin.session === null || existing.origin.session !== origin.session) throw new WorkError(409, "That work session cannot take this launch.");
       }
       const link: RunLink = { proposal, workSession: ws?.id ?? (plan as { workSession: string }).workSession, origin, attachment: plan.attachment, ...(plan.attachment === "retry" && plan.retryOf ? { retryOf: plan.retryOf } : {}), confirmedAt: at, launch: { state: "launching", at } };
       commit({ v: Math.max(f.v, WORK_FILE_VERSION), sessions: ws ? [...f.sessions, ws] : f.sessions, links: [...f.links, link] });
@@ -325,10 +334,65 @@ export function workSessions(backend: WorkBackend, now: () => Date = () => new D
       return changed;
     },
 
+    // Closes one open work session (Rai's explicit close). Returns it, or undefined when it does not exist or is already closed.
+    close(id: string, why: string): WorkSession | undefined {
+      const f = load();
+      const ws = session(id);
+      if (!ws || ws.lifecycle !== "open") return undefined;
+      const closed: WorkSession = { ...ws, lifecycle: "closed", closedAt: now().toISOString(), closedWhy: why.replace(/\s+/g, " ").trim().slice(0, 200) };
+      commit({ ...f, sessions: f.sessions.map((s) => (validSession(s) && s.id === id ? closed : s)) });
+      return closed;
+    },
+
+    // Closes every open work session that is over and quiet: each of its launches is settled (none `launching` or `ambiguous`), each
+    // run's job has ended (done, failed or blocked; a job the store no longer holds counts only after WORK_UNKNOWN_RUN_CLOSE_MS), and
+    // nothing happened (creation, a confirmation, a runner event) for `idleMs`. One write. Reads the job store; changes no job. Without
+    // a readable job store nothing is closed. Returns what it closed.
+    closeStale(jobs: JobsReader | undefined, idleMs: number = WORK_IDLE_CLOSE_MS): WorkSession[] {
+      if (!jobs) return [];
+      let all: Job[];
+      try {
+        all = jobs.all();
+      } catch {
+        return [];
+      }
+      const f = load();
+      const at = now();
+      const byId = new Map(all.map((j) => [j.id, j]));
+      const closing = new Map<string, WorkSession>();
+      for (const ws of sessions()) {
+        if (ws.lifecycle !== "open") continue;
+        const mine = links().filter((l) => l.workSession === ws.id);
+        let last = ws.createdAt;
+        let over = true;
+        let unknown = 0;
+        for (const l of mine) {
+          if (l.confirmedAt > last) last = l.confirmedAt;
+          if (l.launch.state === "launching" || l.launch.state === "ambiguous") over = false;
+          if (!l.launch.job) continue;
+          const job = byId.get(l.launch.job);
+          if (!job) {
+            unknown++;
+            if (at.getTime() - new Date(l.confirmedAt).getTime() < WORK_UNKNOWN_RUN_CLOSE_MS) over = false;
+            continue;
+          }
+          if (job.state !== "done" && job.state !== "failed" && job.state !== "blocked") over = false;
+          if (job.lastEventAt && job.lastEventAt > last) last = job.lastEventAt;
+        }
+        if (!over || at.getTime() - new Date(last).getTime() < idleMs) continue;
+        const days = Math.round(idleMs / 86_400_000);
+        const why = mine.length === 0 ? `expired: no run was ever recorded and nothing happened for ${days} days` : `expired: every run ended and nothing happened for ${days} days${unknown ? ` (${unknown} run(s) are no longer in the job store; their end is not known)` : ""}`;
+        closing.set(ws.id, { ...ws, lifecycle: "closed", closedAt: at.toISOString(), closedWhy: why });
+      }
+      if (!closing.size) return [];
+      commit({ ...f, sessions: f.sessions.map((s) => (validSession(s) && closing.has(s.id) ? closing.get(s.id)! : s)) });
+      return [...closing.values()];
+    },
+
     status() {
       try {
         load();
-        return { state: "live" as const, persisted: backend.persisted, sessions: sessions().length, links: links().length };
+        return { state: "live" as const, persisted: backend.persisted, sessions: sessions().length, open: sessions().filter((s) => s.lifecycle === "open").length, links: links().length };
       } catch {
         return { state: "unavailable" as const, persisted: backend.persisted, detail: problem ?? "unreadable" };
       }

@@ -277,7 +277,7 @@ export function workAdapter(work: WorkSessions, jobs?: JobsReader): SessionAdapt
         title: ws.origin.session ? `Work started from ${ws.origin.session}` : "Work started from an unknown conversation",
         titleSource: "fixed",
         purpose: WORK_PURPOSE,
-        lifecycle: "open",
+        lifecycle: ws.lifecycle === "closed" ? "archived" : "open",
         activity: { state: "idle", lastMessageAt: null, basis: "a work session has no messages or turns of its own; work.runActivity is the activity of its runs, derived from the job store" },
         createdAt: ws.createdAt,
         updatedAt: last,

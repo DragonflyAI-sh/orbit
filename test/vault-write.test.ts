@@ -43,8 +43,10 @@ test("direct writes: all five operations commit, push, log in the same commit an
   await clone.write([E("replace_text", { path: "Tasks/todo.md", find: "- [ ] one", replace: "- [x] one" })], direct, meta);
   assert.equal(fx.remoteFile("Tasks/todo.md"), "# Todo\n- [x] one\n");
 
-  await clone.write([E("set_frontmatter", { path: "Projects/alpha.md", key: "status", value: "paused" })], direct, meta);
-  assert.match(fx.remoteFile("Projects/alpha.md"), /^---\nstatus: paused\ntags: \[project\]\n---\n/);
+  await clone.write([E("set_frontmatter", { path: "Projects/alpha.md", key: "priority", value: 2 })], direct, meta);
+  assert.match(fx.remoteFile("Projects/alpha.md"), /^---\nstatus: active\ntags: \[project\]\npriority: 2\n---\n/);
+  // Parking an active project is Rai's decision (AGENTS.md section 4; docs/results-layer.md): never a direct write.
+  await rejects(clone.write([E("set_frontmatter", { path: "Projects/alpha.md", key: "status", value: "paused" })], direct, meta), "needs_confirmation", /parking or stopping an active project/);
 
   const moved = await clone.write([E("archive_note", { path: "Tasks/todo.md" })], direct, meta);
   assert.ok(moved.files.includes("Archive/Tasks/todo.md"));
@@ -263,7 +265,9 @@ test("archive keeps the folder structure, never overwrites, and only moves notes
   await rejects(clone.write([E("archive_note", { path: "System/memory.md" })], direct, meta), "policy_refused");
   await rejects(clone.write([E("archive_note", { path: "Projects/secret-rai.md" })], direct, meta), "needs_confirmation");
   await rejects(clone.write([E("archive_note", { path: "Journal/2026/2026-11-09.md" })], direct, meta), "needs_confirmation");
-  await clone.write([E("archive_note", { path: "Projects/alpha.md" })], direct, meta);
+  // Archiving an active project stops it, so it needs Rai (docs/results-layer.md); confirmed, it moves like any other note.
+  await rejects(clone.write([E("archive_note", { path: "Projects/alpha.md" })], direct, meta), "needs_confirmation", /archiving an active project/);
+  await clone.write([E("archive_note", { path: "Projects/alpha.md" })], { kind: "confirmed", reasons: ["archiving an active project stops it (AGENTS.md section 4)"] }, meta);
   await clone.write([E("create_note", { path: "Projects/alpha.md", content: "again" })], direct, meta);
   await rejects(clone.write([E("archive_note", { path: "Projects/alpha.md" })], direct, meta), "precondition_failed", /already exists/);
 });

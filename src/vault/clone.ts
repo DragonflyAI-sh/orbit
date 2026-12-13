@@ -41,7 +41,10 @@ export function credentialFile(env: NodeJS.ProcessEnv): () => string | undefined
 
 export type WriteMode = { kind: "direct" } | { kind: "confirmed"; reasons: string[] };
 // `summary` replaces the per-edit description in the log line and the commit subject (the rolling note uses it).
-export type WriteMeta = { actor: string; summary?: string };
+// `batch`: set only by ORBIT's own routines (the weekly review writes the review note, the cycle row, now.md and each active project's
+// `current` in one commit). It raises the edit limit to ROUTINE_MAX_EDITS; every edit still goes through the same plan() and policy.
+export type WriteMeta = { actor: string; summary?: string; batch?: true };
+export const ROUTINE_MAX_EDITS = 8;
 
 export type WriteResult = {
   status: "committed";
@@ -358,7 +361,8 @@ export function vaultClone(deps: VaultCloneDeps) {
   }
 
   async function writeLocked(edits: VaultEdit[], mode: WriteMode, meta: WriteMeta): Promise<WriteResult> {
-    if (!edits.length || edits.length > MAX_EDITS) throw new VaultError("invalid_input", `A write holds 1 to ${MAX_EDITS} edits.`);
+    const max = meta.batch ? ROUTINE_MAX_EDITS : MAX_EDITS;
+    if (!edits.length || edits.length > max) throw new VaultError("invalid_input", `A write holds 1 to ${max} edits.`);
     const git = runner();
     let held = false;
     // From the first change to the working tree until it is back at the remote head, readers keep their snapshot.

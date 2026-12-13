@@ -9,6 +9,7 @@ import type { VaultEdit } from "./vault/edit.ts";
 import { dataBlock, neutralize } from "./thread-context.ts";
 import { maskContent, maskText } from "./threads.ts";
 import type { Thread, Threads } from "./threads.ts";
+import { ZONE } from "./time.ts";
 
 // Rolling recent context: a short, model-rewritten note about what Rai has been working on and what is still open, fed to
 // every thread. It lives behind RecentContextPort. With the vault write credential it is the vault file
@@ -119,6 +120,33 @@ export function vaultRecentContext(d: {
       failed
         ? `vault ${RECENT_NOTE_PATH}; the last save FAILED at ${failed.at} (${failed.reason}), so the note is not being updated`
         : `vault ${RECENT_NOTE_PATH}${saved ? `, last saved ${saved.at}` : d.clone.credentialPresent() ? ", nothing saved yet" : "; NOT saving: the vault write credential is not installed"}`,
+  };
+}
+
+// The rolling note kept in ORBIT's state directory and carried to the vault at most once a day (docs/results-layer.md). Every rewrite
+// is saved locally; the first rewrite of each local day is also written to the vault file, through the vault port and its own policy
+// check, with the caller of the request that caused it. Later rewrites that day stay local, so the note costs the vault one commit a day
+// at most instead of one per rewrite. Other machines therefore see a note up to a day old; this ORBIT always reads its own latest.
+// A failed vault write does not fail the rewrite: the local note is saved, and describe() says the vault copy is behind and why.
+export function dailyVaultRecentContext(d: { local: RecentContextPort; vault: RecentContextPort; now?: () => Date; zone?: string }): RecentContextPort {
+  const now = d.now ?? (() => new Date());
+  const day = (at: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: d.zone ?? ZONE, year: "numeric", month: "2-digit", day: "2-digit" }).format(at);
+  let behind: string | undefined;
+  return {
+    read: async () => (await d.local.read()) ?? (await d.vault.read()),
+    async write(note, caller) {
+      await d.local.write(note, caller);
+      const inVault = await d.vault.read();
+      const at = inVault ? new Date(inVault.updatedAt) : undefined;
+      if (inVault && (inVault.text === note.text || (at && !Number.isNaN(at.getTime()) && day(at) === day(now())))) return;
+      try {
+        await d.vault.write(note, caller);
+        behind = undefined;
+      } catch (err) {
+        behind = (err instanceof Error ? err.message : String(err)).slice(0, 200);
+      }
+    },
+    describe: () => `${d.local.describe()}; carried to the vault at most once a day (${d.vault.describe()})${behind ? `; today's vault copy was NOT written: ${behind}` : ""}`,
   };
 }
 

@@ -99,6 +99,8 @@ const PROTECTED_DIRS = ["System", ".obsidian", "scripts"];
 // The instance writes its own log file and machine note (ORBIT: Log/<year>/<date>-orbit.md and Machines/orbit.md).
 const LOG_FILE = new RegExp(`^Log/\\d{4}/\\d{4}-\\d{2}-\\d{2}-${PERSONA.id}\\.md$`);
 const MACHINE_NOTE = `Machines/${PERSONA.id}.md`;
+export const REVIEW_NOTE = /^Reviews\/\d{4}-W\d{2}\.md$/;
+export const CYCLE_NOTE = /^Cycles\/\d{4}-\d{2}-\d{2}\.md$/;
 export const isOrbitLog = (path: string): boolean => LOG_FILE.test(path);
 // Append-only: the whole existing text is still the start of the new text, and something was added.
 export const isAppendOnly = (before: string, after: string): boolean => after.length > before.length && after.startsWith(before);
@@ -114,6 +116,10 @@ export function areaOf(path: string): { area: Area; label: string } {
   if (lower(top) === "archive") return { area: "archive", label: "Archive/" };
   if (segs.length > 1 && DIRECT_DIRS.includes(top)) return { area: "direct", label: `${top}/` };
   if (path === "now.md" || path === MACHINE_NOTE || LOG_FILE.test(path)) return { area: "direct", label: path };
+  // The results layer (AGENTS.md section 3: "write the weekly review, add Scoreboard rows, draft a cycle note"). Only the two exact
+  // shapes: a weekly review named by its ISO week and a cycle named by its start date. classify() narrows Cycles/ further.
+  if (REVIEW_NOTE.test(path)) return { area: "direct", label: "Reviews/" };
+  if (CYCLE_NOTE.test(path)) return { area: "direct", label: "Cycles/" };
   return { area: "outside", label: top };
 }
 
@@ -395,6 +401,65 @@ export function applyEdit(edit: VaultEdit, read: Read): Applied {
 
 // ---- policy ----------------------------------------------------------------------------------------------------------------
 
+// One top-level front matter value as written ("" when absent or empty), without quotes or a trailing comment.
+export function fmValue(text: string, key: string): string {
+  const line = splitFrontmatter(text).fm?.find((l) => l.startsWith(`${key}:`));
+  if (line === undefined) return "";
+  const v = line.slice(key.length + 1).replace(/\s+#.*$/, "").trim();
+  return (v.match(/^"(.*)"$/) ?? v.match(/^'(.*)'$/))?.[1] ?? v;
+}
+
+// The text of the first section whose heading starts with `name` (any level, case-insensitive), without the heading line; undefined
+// when the note has no such section.
+export function sectionText(text: string, name: string): string | undefined {
+  const lines = splitFrontmatter(text).body.split("\n");
+  const all = headings(lines);
+  const h = all.find((x) => x.text.toLowerCase().startsWith(name.toLowerCase()));
+  if (!h) return undefined;
+  const next = all.find((x) => x.index > h.index && x.level <= h.level);
+  return lines.slice(h.index + 1, next ? next.index : lines.length).join("\n").trim();
+}
+
+// The results layer's protected changes (AGENTS.md section 4; System/priority.md "Portfolio rules"). Judged from the note before and
+// after the edit, so it holds for every operation (a front matter field, a replaced passage, a whole-note save):
+//  - a project entering or leaving `status: active` (start, park, stop; creating or archiving an active project counts);
+//  - a change to a project's `measure`, `goal`, `target` or `stop_by`, or to the text of its `Stop rule` section;
+//  - a cycle's `status` (activating or closing it; a new cycle note is direct only as a draft) or its `Outcomes` section.
+// Everything else in those notes (`current`, Scoreboard rows, Changes, Resume here, Log, Decisions) stays a direct write.
+const RESULT_FIELDS = ["measure", "goal", "target", "stop_by"] as const;
+export function resultsReasons(applied: Applied): string[] {
+  const { edit, before, after } = applied;
+  const out: string[] = [];
+  // A note under Projects/ counts as a project unless it says it is something else both before and after (a resource note kept beside
+  // a project hub). A note with no `type` counts, so removing the field is not a way around the rule.
+  const typed = (t: string) => fmValue(t, "type");
+  const isProject = /^Projects\//.test(edit.path) && [typed(before), typed(after)].some((t) => t === "project" || t === "");
+  if (isProject) {
+    const was = fmValue(before, "status") === "active";
+    if (edit.op === "archive_note") return was ? ["archiving an active project stops it (AGENTS.md section 4)"] : [];
+    const is = fmValue(after, "status") === "active";
+    if (was !== is) out.push(is ? "making a project active (AGENTS.md section 4)" : "parking or stopping an active project (AGENTS.md section 4)");
+    // A new note that is not active may carry draft values; they bind nothing until the project is made active, which is asked.
+    const draft = edit.op === "create_note" && !is;
+    if (!draft) {
+      const changed = RESULT_FIELDS.filter((k) => fmValue(before, k) !== fmValue(after, k));
+      if (changed.length) out.push(`changing a project's ${changed.join(", ")} (AGENTS.md section 4)`);
+      const stopWas = sectionText(before, "Stop rule");
+      const stopIs = sectionText(after, "Stop rule");
+      if (edit.op !== "create_note" && (stopWas ?? "") !== (stopIs ?? "")) out.push("changing a project's stop rule (AGENTS.md section 4)");
+    }
+  }
+  if (CYCLE_NOTE.test(edit.path)) {
+    if (edit.op === "create_note") {
+      if (fmValue(after, "status") !== "draft") out.push("a new cycle note is only ever a draft; activating a cycle is Rai's decision (AGENTS.md section 4)");
+    } else {
+      if (fmValue(before, "status") !== fmValue(after, "status")) out.push("activating or closing a cycle (AGENTS.md section 4)");
+      if ((sectionText(before, "Outcomes") ?? "") !== (sectionText(after, "Outcomes") ?? "")) out.push("changing a cycle's Outcomes (AGENTS.md section 4)");
+    }
+  }
+  return out;
+}
+
 export type Verdict = { kind: "direct" } | { kind: "protected"; reasons: string[] } | { kind: "refused"; reason: string };
 
 const PLAN_HEADING = /^plan\b/i;
@@ -402,14 +467,15 @@ const MOVABLE = new Set(["Projects", "Tasks", "Areas", "Resources", "Memory", "I
 
 // AGENTS.md section 3 (direct writes) and section 4 (needs Rai). Fails closed: a path or operation the policy does not
 // explicitly allow is refused, and a protected change is only ever a proposal. Rules:
-//  - direct: Projects/ Tasks/ Areas/ Resources/ Memory/ Inbox/, now.md, Machines/orbit.md, Log/<year>/<date>-orbit.md;
+//  - direct: Projects/ Tasks/ Areas/ Resources/ Memory/ Inbox/, now.md, Machines/orbit.md, Log/<year>/<date>-orbit.md,
+//    Reviews/<YYYY-Www>.md and Cycles/<YYYY-MM-DD>.md (minus what resultsReasons() protects);
 //  - Journal/ is direct only for appending to a plan section of an existing note;
 //  - protected (proposal card): other Journal/ changes, notes tagged #rai (before or after), a new sensitive category,
 //    AGENTS.md, System/, .obsidian/, scripts/;
 //  - refused outright: anything else, writing into Archive/ except by archive_note, and archiving anything not movable.
 export function classify(applied: Applied): Verdict {
   const { edit } = applied;
-  const reasons: string[] = [];
+  const reasons: string[] = [...resultsReasons(applied)];
 
   if (edit.op === "archive_note") {
     const src = areaOf(edit.path);
@@ -420,13 +486,15 @@ export function classify(applied: Applied): Verdict {
     if (isTaggedRai(applied.before)) reasons.push(`note is tagged #${TAG}`);
     return reasons.length ? { kind: "protected", reasons } : { kind: "direct" };
   }
+  if (REVIEW_NOTE.test(edit.path) && fmValue(applied.after, "type") !== "review") return { kind: "refused", reason: "A note under Reviews/ must be a weekly review (type: review)." };
+  if (CYCLE_NOTE.test(edit.path) && fmValue(applied.after, "type") !== "cycle") return { kind: "refused", reason: "A note under Cycles/ must be a cycle note (type: cycle)." };
 
   const where = areaOf(edit.path);
   if (where.area === "archive") return { kind: "refused", reason: "Archive/ is written only by archive_note." };
   if (isOrbitLog(edit.path) && !isAppendOnly(applied.before, applied.after)) {
     return { kind: "refused", reason: `${edit.path} is ORBIT's audit log and is append-only: an edit may add lines after the existing text but never change, replace or remove what is there.` };
   }
-  if (where.area === "outside") return { kind: "refused", reason: `${edit.path} is outside the areas ORBIT may write (Projects/, Tasks/, Areas/, Resources/, Memory/, Inbox/, now.md, Machines/orbit.md, its own Log/ file).` };
+  if (where.area === "outside") return { kind: "refused", reason: `${edit.path} is outside the areas ORBIT may write (Projects/, Tasks/, Areas/, Resources/, Memory/, Inbox/, Reviews/<YYYY-Www>.md, Cycles/<YYYY-MM-DD>.md, now.md, Machines/orbit.md, its own Log/ file).` };
   const ext = where.area === "protected" ? CONFIG_EXT : TEXT_EXT;
   if (!ext.test(edit.path)) return { kind: "refused", reason: where.area === "protected" ? "Only text and config files can be edited here." : "Only .md notes can be edited." };
 
