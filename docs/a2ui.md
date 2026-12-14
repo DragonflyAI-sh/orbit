@@ -17,11 +17,12 @@ A surface may use only these components. `checkSurface` refuses anything else, a
 | `Text` | `text`, `variant` | Markdown, but only `### heading`, `**bold**`, backslash escapes and `[label](https://…)` links. `variant: "caption"` is small supporting text |
 | `Divider` | | A rule between parts |
 | `Button` | `child` (its `Text` label), `variant`, `action` | Raises one named event with a context |
+| `Image` | `ref`, `description` | One of the owner's stored photos, named by its photo reference (`ph_…`), never by an address or bytes. Each renderer gets the picture its own way, through a path that re-authorizes the reference every time |
 | `TextField` | `name`, `label`, `value`, `kind`, `multiline`, `maxLength` | One value the owner types: `kind` is `text` (default), `date` or `time`. When a button of the same surface is pressed, the renderer adds every field's current value to the raised action as `context.fields[name]` |
 
 Inside a `List`, a `Column` of two `Text`s whose first is a caption is a detail row: a label and its value. A list made only of detail rows is folded away as "Details" on the page; any other list (a result's rows) is shown as it is.
 
-Pictures are not in the catalog yet, so photo galleries are still drawn by the page alone.
+A picture is only ever a reference: a surface never carries an address, a file name or image data.
 
 ## How renderers stay the same
 
@@ -37,7 +38,7 @@ Pictures are not in the catalog yet, so photo galleries are still drawn by the p
 | Card that already ran, or was refused or cancelled | The card, details folded away | One message after the reply: title, sentence and what happened; no details, no buttons |
 | Card answered on another surface, or expired | Redrawn at the next refresh | Its message is rewritten at once with the stored outcome, and its buttons are removed |
 | Email results, labels added, calendar results | The surfaces, with their buttons and fields. Opening the page once with `?results=classic` goes back to the page's own result renderers in that browser (`?results=a2ui` returns to the default). The surfaces are in every reply's view as `surfaces` either way | One message per result after the reply, from the surface. An email result has a "Show a message…" menu and a "Mark N unread as read" button |
-| Photo galleries | Drawn by the page | Not shown |
+| Photo galleries | Drawn by the page's own gallery viewer (the gallery surface is not sent to the page) | One message after the reply: a line per photo, and the photos themselves when the instance allows it (`discord.photos`); otherwise a line saying they are in the web app |
 
 ## Result actions
 
@@ -72,6 +73,6 @@ Small differences from the page's own renderers, which remain available with `?r
 ## Not done yet
 
 - The page's own result renderers (`src/web/email.js`, `src/web/calendar.js`) are still shipped for `?results=classic` and for a reply without surfaces. Once the surface renderers have been in use for a while they can be removed, and with them the second description of a result.
-- Photo galleries are drawn by the page only. Showing them in Discord would mean uploading the owner's private photos to Discord, which is a decision for the owner, not a rendering detail.
+- On the page, galleries are still drawn by the gallery viewer (`src/web/gallery.js`), not from the gallery surface: the viewer opens a photo large and links to where it was sent, which a surface does not describe.
 - A Discord card posted before a restart is not updated when it later expires (the timer does not survive the restart); a press on it then says it expired, as before.
 - Discord's container layout components are not used; surfaces are drawn as message text and buttons, which is what the confirmation flow has been tested with.

@@ -35,7 +35,7 @@ export type Persona = {
   themeColor: { dark: string; light: string };
   // Discord as a chat channel (src/discord.ts): the channel and the only account whose messages are run.
   // `notifications`, `notificationsChannelId`, `mirrorWeb`: docs/discord.md "Settings".
-  discord?: { channelId?: string; ownerUserId?: string; notifications?: "urgent" | "all" | "off"; notificationsChannelId?: string; mirrorWeb?: boolean };
+  discord?: { channelId?: string; ownerUserId?: string; notifications?: "urgent" | "all" | "off"; notificationsChannelId?: string; mirrorWeb?: boolean; photos?: boolean };
   // The instance's own vault repository (src/vault/clone.ts): written with the <id>.github-vault credential.
   vault?: { remote: string };
   // The one Gmail label namespace this instance may create labels in (docs/email-labels.md, "Creating labels"): the parent label and its
@@ -136,6 +136,7 @@ export function loadPersona(dir = personaDir()): Persona {
   const dcr = (dc ?? {}) as Record<string, unknown>;
   if (dcr.notifications !== undefined && dcr.notifications !== "urgent" && dcr.notifications !== "all" && dcr.notifications !== "off") fail(dir, "discord.notifications must be urgent, all or off");
   if (dcr.mirrorWeb !== undefined && typeof dcr.mirrorWeb !== "boolean") fail(dir, "discord.mirrorWeb must be true or false");
+  if (dcr.photos !== undefined && typeof dcr.photos !== "boolean") fail(dir, "discord.photos must be true or false");
   const noticeChannel = snowflake("notificationsChannelId");
   const discord = {
     channelId: snowflake("channelId"),
@@ -143,6 +144,7 @@ export function loadPersona(dir = personaDir()): Persona {
     ...(dcr.notifications !== undefined ? { notifications: dcr.notifications as "urgent" | "all" | "off" } : {}),
     ...(noticeChannel ? { notificationsChannelId: noticeChannel } : {}),
     ...(dcr.mirrorWeb !== undefined ? { mirrorWeb: dcr.mirrorWeb as boolean } : {}),
+    ...(dcr.photos !== undefined ? { photos: dcr.photos as boolean } : {}),
   };
   const vj = json.vault;
   if (vj !== undefined && (typeof vj !== "object" || vj === null || Array.isArray(vj))) fail(dir, "vault must be an object");

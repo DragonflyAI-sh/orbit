@@ -35,7 +35,7 @@ test("selection: off when nothing is set, refused with the reason when partly se
 type Sent = { method: string; path: string; body: any };
 const GUILD = "1300000000000000001";
 const APP_ID = "1400000000000000002";
-function harness(turn: ChannelTurn, o: { gateway?: number; webUrl?: string; cdn?: (url: string) => Response; busyTries?: number; notifications?: () => ChannelNotice[]; refuseComponents?: boolean; webhooks?: "allowed" | "forbidden"; mirrorMaxMs?: number; act?: ChannelAct; decide?: ChannelDecide } = {}) {
+function harness(turn: ChannelTurn, o: { gateway?: number; webUrl?: string; cdn?: (url: string) => Response; busyTries?: number; notifications?: () => ChannelNotice[]; refuseComponents?: boolean; webhooks?: "allowed" | "forbidden"; mirrorMaxMs?: number; act?: ChannelAct; decide?: ChannelDecide; photos?: boolean; photo?: (ref: string) => Buffer | undefined; refuseUpload?: boolean } = {}) {
   let hookMade = false;
   let posted = 0;
   const sent: Sent[] = [];
@@ -67,6 +67,15 @@ function harness(turn: ChannelTurn, o: { gateway?: number; webUrl?: string; cdn?
   }
   const fakeFetch = (async (url: string, init: any) => {
     const path = url.replace("https://discord.com/api/v10", "");
+    // A file upload arrives as multipart/form-data: recorded as its JSON part and what each file part is (never the bytes).
+    if (init.body instanceof FormData) {
+      const files = [...init.body.entries()].filter(([k]) => k !== "payload_json").map(([k, v]) => ({ part: k, filename: (v as File).name, type: (v as File).type, size: (v as File).size }));
+      sent.push({ method: init.method, path, body: { ...JSON.parse(String(init.body.get("payload_json"))), files } });
+      assert.equal(init.headers.authorization, "Bot tok");
+      assert.equal(init.headers["content-type"], undefined, "the multipart boundary is set by the runtime, not by hand");
+      if (o.refuseUpload) return new Response(JSON.stringify({ message: "Missing Permissions", code: 50013 }), { status: 403 });
+      return new Response(JSON.stringify({ id: `p${++posted}`, channel_id: CHANNEL, attachments: files.map((f, i) => ({ id: String(i), filename: f.filename, size: f.size })) }), { status: 200 });
+    }
     sent.push({ method: init.method ?? "GET", path, body: init.body ? JSON.parse(init.body) : undefined });
     if (url.startsWith("https://discord.com/")) assert.equal(init.headers.authorization, "Bot tok");
     else assert.equal(init.headers.authorization, undefined, "the bot token is never sent to the CDN");
@@ -88,7 +97,7 @@ function harness(turn: ChannelTurn, o: { gateway?: number; webUrl?: string; cdn?
     if ((init.method ?? "GET") === "GET" && path === `/channels/${CHANNEL}`) return new Response(JSON.stringify({ id: CHANNEL, type: 0, guild_id: GUILD }), { status: 200 });
     return new Response("{}", { status: 200 });
   }) as typeof fetch;
-  const ch = discordChannel({ token: "tok", channelId: CHANNEL, ownerId: OWNER_ID }, turn, { fetch: fakeFetch, WebSocket: FakeSocket as any, random: () => 0.5, log: () => undefined, webUrl: o.webUrl, progressMs: 20, busyWaitMs: 10, busyTries: o.busyTries ?? 0, notifications: o.notifications, mirrorMaxMs: o.mirrorMaxMs, act: o.act, decide: o.decide, expirySlackMs: 10 });
+  const ch = discordChannel({ token: "tok", channelId: CHANNEL, ownerId: OWNER_ID }, turn, { fetch: fakeFetch, WebSocket: FakeSocket as any, random: () => 0.5, log: () => undefined, webUrl: o.webUrl, progressMs: 20, busyWaitMs: 10, busyTries: o.busyTries ?? 0, notifications: o.notifications, mirrorMaxMs: o.mirrorMaxMs, act: o.act, decide: o.decide, expirySlackMs: 10, photos: o.photos, photo: o.photo });
   const until = async (ok: () => boolean) => {
     for (let i = 0; i < 200 && !ok(); i++) await new Promise((r) => setTimeout(r, 5));
     assert.ok(ok(), "condition not reached");
@@ -509,9 +518,12 @@ test("/notifications: registered for the channel's server, answered privately to
 
 test("settings: defaults, persona values, env overrides, and bad values reported and ignored", async () => {
   const { discordSettings } = await import("../src/discord.ts");
-  assert.deepEqual(discordSettings({}, {}), { mirrorWeb: true, problems: [] }, "every surface shows the same conversation unless the instance says no");
+  assert.deepEqual(discordSettings({}, {}), { mirrorWeb: true, photos: false, problems: [] }, "every surface shows the same conversation unless the instance says no");
   assert.equal(discordSettings({}, { discord: { mirrorWeb: false } }).mirrorWeb, false);
-  assert.deepEqual(discordSettings({}, { discord: { notifications: "all", notificationsChannelId: "1600000000000000003", mirrorWeb: true } }), { notifications: "all", notificationsChannelId: "1600000000000000003", mirrorWeb: true, problems: [] });
+  assert.deepEqual(discordSettings({}, { discord: { notifications: "all", notificationsChannelId: "1600000000000000003", mirrorWeb: true } }), { notifications: "all", notificationsChannelId: "1600000000000000003", mirrorWeb: true, photos: false, problems: [] });
+  assert.equal(discordSettings({}, { discord: { photos: true } }).photos, true, "photos go to Discord only when the instance says so");
+  assert.equal(discordSettings({ ORBIT_DISCORD_PHOTOS: "off" }, { discord: { photos: true } }).photos, false);
+  assert.equal(discordSettings({ ORBIT_DISCORD_PHOTOS: "on" }, {}).photos, true);
   const env = discordSettings({ ORBIT_DISCORD_NOTIFICATIONS: "OFF", ORBIT_DISCORD_NOTIFICATIONS_CHANNEL: "general", ORBIT_DISCORD_MIRROR_WEB: "off" }, { discord: { notifications: "all", mirrorWeb: true } });
   assert.equal(env.notifications, "off");
   assert.equal(env.notificationsChannelId, undefined);
@@ -662,4 +674,67 @@ test("a card whose proposal expires is brought up to date when it stops waiting,
   assert.deepEqual(edit.body.components, [], "its buttons are gone");
   assert.match(edit.body.content, /This expired before it was answered\. Nothing was done/);
   h.ch.stop();
+});
+
+// ---- photo galleries (docs/discord.md "Photos") ------------------------------------------------------------------------------------
+
+const GALLERY = async () => {
+  const { gallerySurface } = await import("../src/result-surfaces.ts");
+  const { smallJpeg } = await import("./jpeg-fixture.ts");
+  const refs = ["a", "b", "c"].map((c) => `ph_${c.repeat(32)}`);
+  const surface = gallerySurface({ callId: "show1", at: "2026-12-08T10:00:00Z", items: [
+    { position: 1, ref: refs[0]!, status: "ok", src: "/assistant/photos/x", caption: "Garden bed", source: { conversation: { id: "assistant", kind: "assistant" as never, title: "Assistant" }, message: null, sentAt: "2026-12-01T10:00:00Z", sentLocal: "Dec 1, 2:00 AM" } },
+    { position: 2, ref: refs[1]!, status: "ok", src: "/assistant/photos/y" },
+    { position: 3, ref: refs[2]!, status: "ok", src: "/assistant/photos/z", caption: "Fence" },
+  ] });
+  return { surface, refs, jpeg: (n: number) => smallJpeg(n, 40, 30) };
+};
+const runGallery = async (o: Parameters<typeof harness>[1]) => {
+  const g = await GALLERY();
+  const h = harness(async () => ({ reply: "Here they are.", surfaces: [g.surface] }), o);
+  const ws = await h.ready();
+  h.message(ws, {}, 2);
+  await h.until(() => h.ch.handled() === 1);
+  await h.ch.idle();
+  return { h, g };
+};
+
+test("photos stay out of Discord unless the instance allows them: the gallery is a line saying where they are, and no photo is read", async () => {
+  let read = 0;
+  const { h } = await runGallery({ photo: () => (read++, Buffer.from([0xff, 0xd8])) });
+  assert.deepEqual(h.posts().map((p) => p.body.content), ["Here they are.", "**3 photos**\n-# 1. Garden bed · Dec 1, 2:00 AM\n-# 3. Fence\n-# 📷 The photos are shown in the web app."]);
+  assert.equal(h.posts()[1]!.body.files, undefined);
+  assert.equal(read, 0, "nothing is read when nothing will be sent");
+  h.ch.stop();
+});
+
+test("with photos allowed, a gallery is uploaded with its message: JPEGs named by position, captions as alt text, silent, never pinging", async () => {
+  const asked: string[] = [];
+  const g0 = await GALLERY();
+  const { h, g } = await runGallery({ photos: true, photo: (ref) => (asked.push(ref), ref === g0.refs[1] ? undefined : g0.jpeg(asked.length)) });
+  assert.deepEqual(asked, g.refs, "each photo is read by its reference, in order, through the server");
+  const up = h.posts()[1]!.body;
+  assert.equal(up.content, "**3 photos**\n-# 1. Garden bed · Dec 1, 2:00 AM\n-# 3. Fence\n-# 1 more in the web app.", "a photo that could not be read is counted, not faked");
+  assert.equal(up.flags, 4096);
+  assert.deepEqual(up.allowed_mentions, { parse: [] });
+  assert.deepEqual(up.attachments, [{ id: 0, filename: "photo-1.jpg", description: "Garden bed" }, { id: 1, filename: "photo-2.jpg", description: "Fence" }]);
+  assert.deepEqual(up.files.map((f: any) => [f.part, f.filename, f.type]), [["files[0]", "photo-1.jpg", "image/jpeg"], ["files[1]", "photo-2.jpg", "image/jpeg"]]);
+  assert.ok(up.files.every((f: any) => f.size > 100));
+  assert.ok(!JSON.stringify(up).includes("ph_"), "no photo reference leaves in a name or in the text");
+  h.ch.stop();
+});
+
+test("an upload Discord refuses, or bytes that are not a JPEG, fall back to the line; the reply is never held back", async () => {
+  const g0 = await GALLERY();
+  const refused = await runGallery({ photos: true, photo: () => g0.jpeg(1), refuseUpload: true });
+  const tried = refused.h.posts();
+  assert.equal(tried.length, 3, "the reply, the refused upload, then the line");
+  assert.equal(tried[1]!.body.files.length, 3);
+  assert.equal(tried[2]!.body.files, undefined);
+  assert.match(tried[2]!.body.content, /^\*\*3 photos\*\*\n[\s\S]*\n-# 📷 The photos could not be attached here \(the bot may lack Attach Files\); they are in the web app\.$/);
+  refused.h.ch.stop();
+  const junk = await runGallery({ photos: true, photo: () => Buffer.from("<html>not a photo</html>") });
+  assert.match(junk.h.posts().at(-1)!.body.content, /could not be read here; they are in the web app\.$/);
+  assert.equal(junk.h.posts().at(-1)!.body.files, undefined);
+  junk.h.ch.stop();
 });

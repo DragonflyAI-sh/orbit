@@ -56,6 +56,7 @@ Optional, in `persona.json` under `discord`, or by environment variable (which w
 | `notifications` / `ORBIT_DISCORD_NOTIFICATIONS` | `urgent`, `all`, `off` | `urgent` in the chat channel, `all` in a channel of their own |
 | `notificationsChannelId` / `ORBIT_DISCORD_NOTIFICATIONS_CHANNEL` | a channel id (string) the bot can post in | none: the chat channel |
 | `mirrorWeb` / `ORBIT_DISCORD_MIRROR_WEB` | `true` / `false` (`on` / `off` in the environment) | `true` |
+| `photos` / `ORBIT_DISCORD_PHOTOS` | `true` / `false` (`on` / `off` in the environment) | `false`: photos the assistant shows are not uploaded to Discord |
 
 A bad value in `persona.json` stops startup with the reason, like the other persona settings; a bad environment value is logged (`discord_settings`) and ignored. The notify port's status line says which mode is in force and where notifications are posted.
 
@@ -65,6 +66,11 @@ Everything structured comes from one A2UI description per card or result, the sa
 
 - **A card that already ran.** Most actions run without asking. The page shows the settled card under the reply; the channel shows it too, as one silent message after the reply: its title, its sentence and what happened ("Job started. Done for you, no click needed…"). Details stay folded away and there is nothing to press. Admin-only execution cards go only to the admin install, and a settled Gmail label-change card is never sent to a channel, as before.
 - **Results.** Email results, the labels a reply added and calendar results follow the reply as one silent message each: senders, subjects and times as the page lists them, with the same "Open in Gmail" and calendar links. A result too long for one message is cut at a row boundary and ends with "More in the web app.". An email result's message has a "Show a message…" menu and a "Mark N unread as read" button: picking a message shows it to you privately and leaves it unread; marking as read runs through the confirmation policy and, when that asks, posts the confirmation card here. Drafting a reply is on the page only (docs/a2ui.md "Result actions").
+- **Photos.** When the assistant shows you photos (a gallery under the reply on the page), the channel gets one message after the reply with a line per photo: its caption and when it was sent. By default that message ends with "The photos are shown in the web app." and no photo leaves the instance. With `discord.photos` set to `true`, the photos are uploaded with that message, up to ten:
+  - Each photo is read through the server at that moment, which checks again that the conversation may see it. One that is gone or no longer visible is left out and counted ("1 more in the web app.").
+  - Files are named by position (`photo-1.jpg`); the caption is the alt text. No photo reference, title or path is in a name or in the text.
+  - The message is silent and pings no one. If Discord refuses the upload (the bot needs Attach Files), the line is posted instead and `gallery_upload_failed` is logged.
+  - Turning this on sends your stored photos to Discord, where they stay under Discord's terms and are visible to anyone who can read the channel. Deleting a photo in ORBIT does not delete a copy already posted there.
 - At most eight such messages follow one reply.
 
 ## Confirmations

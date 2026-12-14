@@ -76,7 +76,10 @@ function recallRig(model: ModelPort, start: string, dir = mkdtempSync(join(tmpdi
   const clock = { t: Date.parse(start) };
   const now = () => new Date(clock.t);
   const attachments = attachmentStore(join(dir, "attachments"), { now });
-  const r = rig({ dir, model, now, extra: () => ({ assistantDir: join(dir, "assistant"), attachments }) });
+  // What a chat channel is handed (src/discord.ts): a web turn's end, with its surfaces, and the photo read for a gallery.
+  const channel: { done?: any; photo?: (ref: string) => Buffer | undefined } = {};
+  const r = rig({ dir, model, now, extra: () => ({ assistantDir: join(dir, "assistant"), attachments, channels: { onTurn: (_t: unknown, _d: unknown, _a: unknown, photo: (ref: string) => Buffer | undefined) => void (channel.photo = photo), mirror: () => ({ done: (turn: unknown) => void (channel.done = turn) }) } }) });
+  (r as any).channel = channel;
   const base = async () => {
     await r.api("/status");
     return `http://127.0.0.1:${(r.server.address() as AddressInfo).port}`;
@@ -171,6 +174,19 @@ for (const kind of ["chatgpt", "openai"] as const) {
       assert.equal(i.source.conversation.title, "Garden planning");
       assert.match(i.caption, /tomato bed/);
     }
+    // A chat channel is handed the same gallery as a surface: the photos by reference, in the shown order, and nothing else of them.
+    const { blocksOf, checkSurface } = await import("../src/a2ui-catalog.ts");
+    const channel = (r as any).channel as { done?: any; photo?: (ref: string) => Buffer | undefined };
+    const gallery = channel.done.surfaces.find((x: any) => blocksOf(x).blocks.some((b) => b.t === "image"));
+    assert.ok(gallery, "the reply's surfaces include the gallery");
+    assert.deepEqual(checkSurface(gallery), []);
+    assert.deepEqual(blocksOf(gallery).blocks.flatMap((b) => (b.t === "image" ? [b.ref] : [])), shownOrder);
+    assert.doesNotMatch(JSON.stringify(gallery), /\/assistant\/photos|attachments|\.jpg/, "no address, path or file name: only references");
+    // The channel reads a photo through the server, which re-authorizes the reference each time and returns the stored JPEG.
+    const bytes = channel.photo!(shownOrder[0]);
+    assert.ok(bytes && bytes[0] === 0xff && bytes[1] === 0xd8, "the stored JPEG");
+    assert.equal(channel.photo!(`ph_${"0".repeat(32)}`), undefined, "a reference this conversation cannot see gives nothing");
+    assert.equal(channel.photo!("../../etc/passwd"), undefined);
     // The page loads the actual stored processed bytes through the Assistant's display route.
     for (const i of items) {
       const img = await r.get(i.src);
