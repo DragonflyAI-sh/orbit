@@ -17,6 +17,7 @@ import { jsonStore } from "../src/store.ts";
 import { fakeFlagImap } from "./helpers/fake-imap-flags.ts";
 import type { FlagMessage } from "./helpers/fake-imap-flags.ts";
 import { call, OWNER, rig, say, scripted } from "./threads-fixture.ts";
+import type { ChannelAct } from "../src/channel-cards.ts";
 
 // Typed email results, their actions and per-post Details (docs/email-results.md), against a fake Gmail on a real socket.
 // Synthetic mail only; no live mailbox, no sending (there is no SMTP here at all).
@@ -121,6 +122,8 @@ test("details: only the owner of the admin install gets diagnostics; a task-exec
 // ---- the server: views, routes and the existing policy -----------------------------------------------------------------------------
 
 async function server(o: { role?: "admin" | "standard"; auto?: boolean } = {}) {
+  // What the server hands a chat channel (src/discord.ts): its turn, its card decisions and its result actions.
+  const channel: { act?: ChannelAct } = {};
   const imap = await fakeFlagImap({ user: USER, pass: APP_PASSWORD, messages: inbox() });
   servers.push(imap);
   const dir = mkdtempSync(join(tmpdir(), "email-results-"));
@@ -134,6 +137,8 @@ async function server(o: { role?: "admin" | "standard"; auto?: boolean } = {}) {
     model,
     extra: ({ proposals }) => ({
       ...(o.role ? { role: o.role } : {}),
+      assistantDir: join(dir, "assistant"),
+      channels: { onTurn: (_turn: unknown, _decide: unknown, act: ChannelAct) => void (channel.act = act) },
       ...(o.auto ? { confirmations: confirmPolicy({ config: parseAutoConfirm({}), store: jsonStore(undefined, "auto", { launches: [] as string[] }) }) } : {}),
       integrations: { store, calendar: calendarReader(() => []), email: emailService(source, { connect: imapConnect }), markRead: emailReadMarker({ source, proposals, instance: "orbit", connect: imapConnect }) },
     }),
@@ -147,7 +152,7 @@ async function server(o: { role?: "admin" | "standard"; auto?: boolean } = {}) {
   const r = reply.email[0];
   const ref = { conversation: `thread:${t.id}`, message: reply.id, result: r.key, account: r.account };
   const flags = (uid: number) => imap.state.messages.find((m) => m.uid === uid)!.flags;
-  return { x, imap, t, view, reply, r, ref, flags, acct };
+  return { x, imap, t, view, reply, r, ref, flags, acct, channel };
 }
 
 test("server: the list becomes a typed group; Show reads one exact message as plain data and leaves it unread", async () => {
@@ -440,4 +445,39 @@ test("server: an edited event preview is a pure calculation: a new When line and
   for (const bad of [{ endTime: "11:00" }, { date: "tomorrow" }, { title: " " }, { zone: "Mars/Olympus" }]) assert.equal((await s.x.api("/calendar/plan-preview", "POST", { ...good, ...bad })).status, 400, JSON.stringify(bad));
   s.x.caller.who = "someone-else@example.test";
   assert.equal((await s.x.api("/calendar/plan-preview", "POST", good)).status, 403);
+});
+
+test("server: a channel's result buttons run the same pinned actions as the page's: Show reads one message, Mark as read leaves a card to confirm", async () => {
+  const { blocksOf } = await import("../src/a2ui-catalog.ts");
+  const s = await server();
+  const act = s.channel.act!;
+  assert.ok(act, "the server hands a channel its result-action hook");
+  // The result a channel acts on is one of the Assistant conversation (the one a channel talks to).
+  const sent = await s.x.api("/assistant/messages", "POST", { text: "What is unread?" });
+  assert.equal(sent.status, 200, JSON.stringify(sent.data).slice(0, 300));
+  const reply = sent.data.assistant.chunks.flatMap((c: any) => c.messages).find((m: any) => m.role === "assistant" && m.surfaces);
+  const buttons = blocksOf(reply.surfaces[0]).buttons;
+  const show = buttons.find((b) => b.event.name === "email_show" && b.event.context.id === `${V}.102`)!;
+  assert.equal(show.row, "● **Lunch**", "a button knows the row it sits in, for the channel's menu");
+
+  const shown = await act(show.event.name, show.event.context);
+  assert.equal(shown.ok, true, shown.text);
+  assert.match(blocksOf(shown.surface!).blocks.map((b) => (b.t === "text" ? b.text : "")).join("\n"), /Body 102\./);
+  assert.deepEqual(s.flags(102), [], "showing it in a channel never marks it read");
+
+  const all = buttons.find((b) => b.event.name === "email_mark_read" && b.event.context.scope === "unread")!;
+  const marked = await act(all.event.name, all.event.context);
+  assert.equal(marked.ok, true, marked.text);
+  assert.equal(marked.text, "Nothing has been marked yet: confirm the card below.");
+  assert.equal(marked.cards?.length, 1, "the confirmation card, for the channel to post with its buttons");
+  assert.equal(marked.cards![0]!.kind, "email_mark_read");
+  assert.equal(marked.cards![0]!.buttons.length, 2);
+  assert.deepEqual(s.imap.stores, [], "nothing is marked until that card is confirmed");
+
+  // What a channel cannot do, whatever it sends.
+  assert.equal((await act("email_draft", show.event.context)).ok, false, "no drafting from a channel");
+  assert.equal((await act("email_send", show.event.context)).ok, false);
+  assert.match((await act("email_show", { ...show.event.context, conversation: `thread:${s.t.id}` })).text, /not part of this conversation/);
+  assert.equal((await act("email_show", { ...show.event.context, id: `${V}.999` })).ok, false, "an id the result did not show");
+  assert.equal((await act("email_show", { ...show.event.context, account: "someone-else" })).ok, false);
 });

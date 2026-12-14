@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { discordChannel, INTENTS, MAX_CONTENT, selectDiscordChannel } from "../src/discord.ts";
 import type { ChannelNotice, ChannelTurn, ChannelTurnResult } from "../src/discord.ts";
+import type { ChannelAct, ChannelDecide } from "../src/channel-cards.ts";
 import { call, OWNER, rig, say, scripted } from "./threads-fixture.ts";
 
 // Discord as a chat channel (src/discord.ts) against a fake gateway and a fake REST API. Offline: nothing reaches Discord.
@@ -34,7 +35,7 @@ test("selection: off when nothing is set, refused with the reason when partly se
 type Sent = { method: string; path: string; body: any };
 const GUILD = "1300000000000000001";
 const APP_ID = "1400000000000000002";
-function harness(turn: ChannelTurn, o: { gateway?: number; webUrl?: string; cdn?: (url: string) => Response; busyTries?: number; notifications?: () => ChannelNotice[]; refuseComponents?: boolean; webhooks?: "allowed" | "forbidden"; mirrorMaxMs?: number } = {}) {
+function harness(turn: ChannelTurn, o: { gateway?: number; webUrl?: string; cdn?: (url: string) => Response; busyTries?: number; notifications?: () => ChannelNotice[]; refuseComponents?: boolean; webhooks?: "allowed" | "forbidden"; mirrorMaxMs?: number; act?: ChannelAct; decide?: ChannelDecide } = {}) {
   let hookMade = false;
   let posted = 0;
   const sent: Sent[] = [];
@@ -87,7 +88,7 @@ function harness(turn: ChannelTurn, o: { gateway?: number; webUrl?: string; cdn?
     if ((init.method ?? "GET") === "GET" && path === `/channels/${CHANNEL}`) return new Response(JSON.stringify({ id: CHANNEL, type: 0, guild_id: GUILD }), { status: 200 });
     return new Response("{}", { status: 200 });
   }) as typeof fetch;
-  const ch = discordChannel({ token: "tok", channelId: CHANNEL, ownerId: OWNER_ID }, turn, { fetch: fakeFetch, WebSocket: FakeSocket as any, random: () => 0.5, log: () => undefined, webUrl: o.webUrl, progressMs: 20, busyWaitMs: 10, busyTries: o.busyTries ?? 0, notifications: o.notifications, mirrorMaxMs: o.mirrorMaxMs });
+  const ch = discordChannel({ token: "tok", channelId: CHANNEL, ownerId: OWNER_ID }, turn, { fetch: fakeFetch, WebSocket: FakeSocket as any, random: () => 0.5, log: () => undefined, webUrl: o.webUrl, progressMs: 20, busyWaitMs: 10, busyTries: o.busyTries ?? 0, notifications: o.notifications, mirrorMaxMs: o.mirrorMaxMs, act: o.act, decide: o.decide, expirySlackMs: 10 });
   const until = async (ok: () => boolean) => {
     for (let i = 0; i < 200 && !ok(); i++) await new Promise((r) => setTimeout(r, 5));
     assert.ok(ok(), "condition not reached");
@@ -546,5 +547,119 @@ test("what a reply carries besides its text is drawn after it, one silent messag
   await h.until(() => h.ch.handled() === 1);
   await h.ch.idle();
   assert.deepEqual(h.posts().map((p) => [p.body.content, p.body.flags]), [["Labelled.", undefined], ["**Labels added**\nAdded to 2 emails.\n**Clients**: 2", 4096]]);
+  h.ch.stop();
+});
+
+// ---- result controls and expiry (docs/a2ui.md "Result actions") ------------------------------------------------------------------
+
+const RESULT = async () => {
+  const { emailSurface, messageSurface } = await import("../src/result-surfaces.ts");
+  const email: any = { kind: "group", key: "list0", provider: "gmail-imap", account: "k", untrusted: "Other people's text.", total: 2, unreadIds: ["600001.101"],
+    items: [{ id: "600001.101", from: "Ana <ana@example.org>", subject: "Invoice **overdue**", when: "Mon", unread: true }, { id: "600001.102", from: "Bo <bo@example.org>", subject: "Lunch", when: "Tue", unread: false }],
+    capabilities: { show: true, draftReply: true, markRead: true, openInGmail: true } };
+  return { surface: emailSurface(email, { conversation: "assistant", message: "m1" }), opened: messageSurface({ id: "600001.102", from: "Bo", to: "me", date: "Tue", subject: "Lunch", unread: false, text: "Noon?" }, "Other people's writing.") };
+};
+// A component interaction as Discord delivers it in a server channel (a menu carries `values`).
+const component = (ws: any, id: string, custom_id: string, o: { user?: string; values?: string[]; type?: number } = {}) =>
+  ws.receive({ op: 0, s: 20, t: "INTERACTION_CREATE", d: { id, application_id: APP_ID, type: 3, token: `tok-${id}`, version: 1, guild_id: GUILD, channel_id: CHANNEL, member: { user: { id: o.user ?? OWNER_ID } }, message: { id: "p2", components: [] }, data: { custom_id, component_type: o.values ? 3 : (o.type ?? 2), ...(o.values ? { values: o.values } : {}) } } });
+
+test("a result gets a Show menu and a mark-as-read button; a pick is answered privately with the message; only the owner; nothing from Discord is trusted", async () => {
+  const { surface, opened } = await RESULT();
+  const acted: [string, Record<string, unknown>][] = [];
+  const card = { id: "11111111-2222-4333-8444-555555555555", kind: "email_mark_read" as const, text: "**Mark email as read**", buttons: [{ label: "Mark as read", style: "primary" as const, verb: "confirm" as const }, { label: "Leave unread", style: "secondary" as const, verb: "cancel" as const }] };
+  const act: ChannelAct = async (name, context) => (acted.push([name, context]), name === "email_show" ? { ok: true, text: "", surface: opened } : { ok: true, text: "Nothing has been marked yet: confirm the card below.", cards: [card] });
+  const decide = Object.assign(async () => ({ ok: true, text: "Done." }), { status: () => ({ open: true as const }) }) as ChannelDecide;
+  const h = harness(async () => ({ reply: "Here is your mail.", surfaces: [surface] }), { act, decide });
+  const ws = await h.ready();
+  h.message(ws, {}, 2);
+  await h.until(() => h.ch.handled() === 1);
+  await h.ch.idle();
+  const result = h.posts()[1]!.body;
+  assert.equal(result.flags, 4096);
+  const [menuRow, buttonRow] = result.components;
+  const menu = menuRow.components[0];
+  assert.equal(menu.type, 3);
+  assert.equal(menu.placeholder, "Show a message…");
+  assert.deepEqual(menu.options, [{ label: "Invoice **overdue**", value: "0" }, { label: "Lunch", value: "1" }], "one entry per message, by its subject as written");
+  assert.match(menu.custom_id, /^orbit:pick:[0-9a-f]{12}$/);
+  assert.deepEqual({ type: buttonRow.components[0].type, label: buttonRow.components[0].label }, { type: 2, label: "Mark 1 shown unread as read" });
+  assert.ok(!JSON.stringify(result.components).includes("600001"), "a control carries a token, never a message id");
+
+  // Someone else, an unknown token, and a value outside the menu: nothing runs.
+  component(ws, "i1", menu.custom_id, { values: ["1"], user: "111111111111111111" });
+  component(ws, "i2", "orbit:pick:000000000000", { values: ["0"] });
+  component(ws, "i3", menu.custom_id, { values: ["7"] });
+  await h.until(() => h.sent.filter((x) => x.path.endsWith("/callback")).length === 3);
+  assert.deepEqual(acted, []);
+  const refusals = h.sent.filter((x) => x.path.endsWith("/callback")).map((x) => x.body);
+  assert.ok(refusals.every((b) => b.type === 4 && b.data.flags === 64));
+  assert.equal(refusals[0]!.data.content, "Only the owner of this channel can use that.");
+  assert.match(refusals[1]!.data.content, /from before a restart.*Nothing was done/);
+
+  // The owner picks "Lunch": a private "working" answer at once, then the message, privately. Nothing is posted in the channel.
+  const posts = h.posts().length;
+  component(ws, "i4", menu.custom_id, { values: ["1"] });
+  await h.until(() => h.sent.some((x) => x.method === "PATCH" && x.path === `/webhooks/${APP_ID}/tok-i4/messages/@original`));
+  assert.deepEqual(acted, [["email_show", { conversation: "assistant", message: "m1", result: "list0", account: "k", id: "600001.102" }]], "the context the surface gave, kept here, not taken from Discord");
+  assert.deepEqual(h.sent.find((x) => x.path === "/interactions/i4/tok-i4/callback")!.body, { type: 5, data: { flags: 64 } });
+  const shown = h.sent.find((x) => x.path === `/webhooks/${APP_ID}/tok-i4/messages/@original`)!.body;
+  assert.match(shown.content, /^\*\*Lunch\*\*\n/);
+  assert.match(shown.content, /Noon\?/);
+  assert.equal(h.posts().length, posts);
+
+  // Mark as read: answered privately, and the confirmation card is posted in the channel with its own Confirm and Cancel.
+  component(ws, "i5", buttonRow.components[0].custom_id);
+  await h.until(() => h.posts().length === posts + 1);
+  await h.ch.idle();
+  assert.deepEqual(acted[1], ["email_mark_read", { conversation: "assistant", message: "m1", result: "list0", account: "k", ids: ["600001.101"], scope: "unread" }]);
+  assert.equal(h.sent.find((x) => x.path === `/webhooks/${APP_ID}/tok-i5/messages/@original`)!.body.content, "Nothing has been marked yet: confirm the card below.");
+  const posted = h.posts().at(-1)!.body;
+  assert.equal(posted.content, "🔒 **Mark email as read**");
+  assert.deepEqual(posted.components[0].components.map((b: any) => b.custom_id), [`orbit:confirm:${card.id}`, `orbit:cancel:${card.id}`]);
+  // The same interaction delivered again by the gateway runs nothing.
+  component(ws, "i5", buttonRow.components[0].custom_id);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(acted.length, 2);
+  h.ch.stop();
+});
+
+test("a result without a way to act gets no controls: no hook on this install, or a surface with no buttons", async () => {
+  const { surface } = await RESULT();
+  const { labelsAddedSurface } = await import("../src/result-surfaces.ts");
+  const none = harness(async () => ({ reply: "Mail.", surfaces: [surface] }));
+  let ws = await none.ready();
+  none.message(ws, {}, 2);
+  await none.until(() => none.ch.handled() === 1);
+  await none.ch.idle();
+  assert.equal(none.posts()[1]!.body.components, undefined);
+  none.ch.stop();
+  const plain = harness(async () => ({ reply: "Done.", surfaces: [labelsAddedSurface({ labels: [{ name: "Clients" }], messages: 1 }, "r1")] }), { act: async () => ({ ok: true, text: "" }) });
+  ws = await plain.ready();
+  plain.message(ws, {}, 2);
+  await plain.until(() => plain.ch.handled() === 1);
+  await plain.ch.idle();
+  assert.equal(plain.posts()[1]!.body.components, undefined);
+  plain.ch.stop();
+});
+
+test("a card whose proposal expires is brought up to date when it stops waiting, with no press", async () => {
+  const id = "22222222-2222-4333-8444-555555555555";
+  let open = true;
+  const decide = Object.assign(async () => ({ ok: true, text: "Done." }), {
+    status: () => (open ? { open: true as const } : { open: false as const, settled: true, outcome: "expired" as const, text: "Expired: this proposal expired or was lost in a restart. Nothing was done.", card: { id, kind: "job_launch" as const, text: "**Build in orbit**\nThis expired before it was answered. Nothing was done; ask again if you still want it.", buttons: [] } }),
+  }) as ChannelDecide;
+  const card = { id, kind: "job_launch" as const, text: "**Start this build?**", buttons: [{ label: "Start build", style: "primary" as const, verb: "confirm" as const }, { label: "Cancel", style: "secondary" as const, verb: "cancel" as const }], expiresAt: new Date(Date.now() + 60).toISOString() };
+  const h = harness(async () => ({ reply: "It is waiting for you.", cards: [card] }), { decide });
+  const ws = await h.ready();
+  h.message(ws, {}, 2);
+  await h.until(() => h.ch.handled() === 1);
+  await h.ch.idle();
+  assert.equal(h.edits().length, 0);
+  open = false;
+  await h.until(() => h.edits().length === 1);
+  const edit = h.edits()[0]!;
+  assert.equal(edit.path, `/channels/${CHANNEL}/messages/p2`, "the card's own message");
+  assert.deepEqual(edit.body.components, [], "its buttons are gone");
+  assert.match(edit.body.content, /This expired before it was answered\. Nothing was done/);
   h.ch.stop();
 });

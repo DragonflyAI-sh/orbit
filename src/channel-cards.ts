@@ -19,7 +19,8 @@ export const CHANNEL_TEXT_MAX = 1900;
 
 export type ChannelButton = { label: string; style: "primary" | "secondary"; verb: "confirm" | "cancel" };
 // A card as a channel shows it: Markdown text (headings, bold and backslash escapes only) and, while it waits, its two buttons.
-export type ChannelCard = { id: string; kind: CardKind; text: string; buttons: ChannelButton[] };
+// `expiresAt`: when a waiting card stops waiting, so the channel can bring its message up to date then.
+export type ChannelCard = { id: string; kind: CardKind; text: string; buttons: ChannelButton[]; expiresAt?: string };
 // What pressing a button did, in words for the channel, with the card's new text (no buttons: a card is answered once). `outcome`
 // picks the mark the channel shows: "sent" only when the provider's acceptance was recorded (an email: Gmail accepted it, which is
 // not proof of delivery), "already" for a card answered before, "expired", "failed" (nothing was done) or "unknown" (it may have run).
@@ -32,6 +33,12 @@ export type ChannelDecision = { ok: boolean; text: string; outcome?: ChannelOutc
 // otherwise `settled` (answered on any surface, or expired: `outcome` and `text` say the stored result, `card` is its terminal text) or
 // not answerable here at all (not this conversation's card, or a kind confirmed on the web page only).
 export type ChannelStatus = { open: true } | { open: false; settled: boolean; outcome?: ChannelOutcome; text: string; card?: ChannelCard };
+// A button of a result surface pressed in a channel (docs/a2ui.md "Result actions"): the event's name and the context the surface
+// gave it. The channel has checked that its owner pressed it; the server checks policy and pins the ids to the stored result, as
+// for the page's own buttons. `surface`: what to show the owner privately (an opened message). `cards`: confirmation cards the
+// action left waiting, for the channel to post with their buttons. Nothing here ever sends mail.
+export type ChannelActResult = { ok: boolean; text: string; surface?: A2uiMessage; cards?: ChannelCard[] };
+export type ChannelAct = (name: string, context: Record<string, unknown>) => Promise<ChannelActResult>;
 export type ChannelDecide = ((cardId: string, verb: "confirm" | "cancel") => Promise<ChannelDecision>) & { status?: (cardId: string) => ChannelStatus };
 
 // Whether every part of the card fits a channel message whole (src/a2ui.ts never cuts a card; a channel has less room than the page).
@@ -53,7 +60,7 @@ export function channelCard(c: Card, surface: A2uiMessage): ChannelCard {
   }
   const waiting = c.state === "open";
   const here = waiting && CHANNEL_CONFIRMABLE.has(c.kind) && shownWhole(c) && text.length <= CHANNEL_TEXT_MAX && buttons.length === 2;
-  return { id: c.id, kind: c.kind, text: text.slice(0, CHANNEL_TEXT_MAX), buttons: here ? buttons : [] };
+  return { id: c.id, kind: c.kind, text: text.slice(0, CHANNEL_TEXT_MAX), buttons: here ? buttons : [], ...(here && c.expiresAt ? { expiresAt: c.expiresAt } : {}) };
 }
 
 // A settled Gmail label-change card in a channel (src/post-details.ts settledDetailCard): a channel has no admin-only Details
