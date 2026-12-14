@@ -35,8 +35,8 @@ Pictures are not in the catalog yet, so photo galleries are still drawn by the p
 | --- | --- | --- |
 | Card waiting for your answer | The card with its two buttons | The same text, whole, with the same two buttons, for the kinds a channel may confirm (docs/discord.md). Other kinds are counted with a link to the web app |
 | Card that already ran, or was refused or cancelled | The card, details folded away | One message after the reply: title, sentence and what happened; no details, no buttons |
-| Card answered on another surface | Redrawn at the next refresh | Its message is rewritten at once with the stored outcome, and its buttons are removed |
-| Email results, labels added, calendar results | The surfaces, with their buttons and fields. Opening the page once with `?results=classic` goes back to the page's own result renderers in that browser (`?results=a2ui` returns to the default). The surfaces are in every reply's view as `surfaces` either way | One message per result after the reply, from the surface. No actions |
+| Card answered on another surface, or expired | Redrawn at the next refresh | Its message is rewritten at once with the stored outcome, and its buttons are removed |
+| Email results, labels added, calendar results | The surfaces, with their buttons and fields. Opening the page once with `?results=classic` goes back to the page's own result renderers in that browser (`?results=a2ui` returns to the default). The surfaces are in every reply's view as `surfaces` either way | One message per result after the reply, from the surface. An email result has a "Show a message…" menu and a "Mark N unread as read" button |
 | Photo galleries | Drawn by the page | Not shown |
 
 ## Result actions
@@ -51,7 +51,12 @@ An email result's surface carries buttons when the result allows them: **Show** 
 - A text field carries no authority: what is typed is checked by the route like any other input.
 - **Show** answers with the message as a surface too (`surface` in the `/email/show` answer): headers, the text as plain text, and a line saying it is other people's writing. It has no buttons and never marks the message read.
 - A result read from an account that is no longer the connected one has no buttons.
-- Discord draws the same results without their buttons and fields for now.
+- **In Discord** an email result's message carries two controls, built from the same surface buttons: a menu "Show a message…" with one entry per message (by its subject), and "Mark N unread as read". Only the owner can use them, and the answer is private (only you see it).
+  - Picking a message shows it privately, as plain text; it stays unread.
+  - Mark as read goes through the same confirmation policy as on the page: it either runs, or leaves a confirmation card, which is then posted in the channel with its own Confirm and Cancel.
+  - A control carries a random token, never a message id. What the token stands for is kept by the bot in memory for the newest 200 results, so a control from before a restart answers "ask again" and does nothing.
+  - Both go through the same server code as the page's routes (`emailResultAction`), after the owner policy check: the ids are pinned to the stored result, and only a result of the Assistant conversation is accepted.
+  - Draft reply, per-message Mark as read and the event preview are not offered in Discord: fields and long rows of buttons do not fit a chat message.
 
 The page draws results from these surfaces by default. A calendar event's description is folded away under the event as "Details"; a message with no trusted Gmail link shows the exact search to paste into Gmail instead. Both modes were run in a real browser against the real server with a synthetic mailbox and calendar: Show, Draft reply, Mark as read, the event preview, and `?results=classic`.
 
@@ -67,6 +72,6 @@ Small differences from the page's own renderers, which remain available with `?r
 ## Not done yet
 
 - The page's own result renderers (`src/web/email.js`, `src/web/calendar.js`) are still shipped for `?results=classic` and for a reply without surfaces. Once the surface renderers have been in use for a while they can be removed, and with them the second description of a result.
-- Result actions in Discord, and photo galleries anywhere but the page.
-- A Discord card whose proposal expires keeps its buttons until someone presses one (the press then says it expired).
+- Photo galleries are drawn by the page only. Showing them in Discord would mean uploading the owner's private photos to Discord, which is a decision for the owner, not a rendering detail.
+- A Discord card posted before a restart is not updated when it later expires (the timer does not survive the restart); a press on it then says it expired, as before.
 - Discord's container layout components are not used; surfaces are drawn as message text and buttons, which is what the confirmation flow has been tested with.

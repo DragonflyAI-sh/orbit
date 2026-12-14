@@ -39,7 +39,8 @@ const MAX_DEPTH = 12;
 const ID = /^[A-Za-z0-9_]{1,80}$/;
 const HTTPS = /^https:\/\/[^\s<>"'`\\]+$/;
 
-export type SurfaceButton = { id: string; label: string; variant: "primary" | "secondary"; event: { name: string; context: Record<string, unknown> } };
+// `row`: the line of the list row the button sits in (a message's subject), for an interface that offers a row's buttons as a menu.
+export type SurfaceButton = { id: string; label: string; variant: "primary" | "secondary"; event: { name: string; context: Record<string, unknown> }; row?: string };
 export type Block =
   | { t: "heading"; id: string; text: string }
   | { t: "text"; id: string; text: string; inList: boolean }
@@ -102,6 +103,7 @@ export function blocksOf(msg: A2uiMessage): SurfaceBlocks {
   const blocks: Block[] = [];
   const buttons: SurfaceButton[] = [];
   const seen = new Set<string>();
+  let rowLine: string | undefined;
   const textOf = (id: unknown): string => {
     const t = typeof id === "string" ? byId.get(id) : undefined;
     return t?.component === "Text" && typeof t.text === "string" ? t.text : "";
@@ -124,7 +126,12 @@ export function blocksOf(msg: A2uiMessage): SurfaceBlocks {
           blocks.push({ t: "detail", id: x.id, label: textOf(a.id), value: textOf(b.id), folded: list.folded });
           return;
         }
-        return void kids.forEach((k) => walk(k, depth + 1, list));
+        // A row of a list: its first plain Text is the row's line, which its buttons are said to belong to.
+        const outer = rowLine;
+        if (list && x.component === "Column") rowLine = a?.component === "Text" && a.variant !== "caption" ? textOf(a.id) : undefined;
+        kids.forEach((k) => walk(k, depth + 1, list));
+        rowLine = outer;
+        return;
       }
       case "Text": {
         const t = textOf(x.id);
@@ -147,7 +154,7 @@ export function blocksOf(msg: A2uiMessage): SurfaceBlocks {
         const label = textOf(x.child);
         if (typeof x.child === "string") seen.add(x.child);
         if (event && typeof event.name === "string" && event.name && label) {
-          buttons.push({ id: x.id, label, variant: x.variant === "primary" ? "primary" : "secondary", event: { name: event.name, context: event.context && typeof event.context === "object" ? (event.context as Record<string, unknown>) : {} } });
+          buttons.push({ id: x.id, label, variant: x.variant === "primary" ? "primary" : "secondary", event: { name: event.name, context: event.context && typeof event.context === "object" ? (event.context as Record<string, unknown>) : {} }, ...(rowLine ? { row: rowLine } : {}) });
         }
         return;
       }
