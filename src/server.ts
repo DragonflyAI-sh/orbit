@@ -282,7 +282,8 @@ export type Deps = {
     // conversation on every surface.
     // Called when the turn starts; what it returns is told each finished tool call and, once, how the turn ended. `proposals`: cards
     // that wait on the web page only; `cards`: cards the channel may show with their buttons.
-    mirror?: (start: { text: string; photos: number }) =>
+    // `images`: the JPEG bytes of the photos sent with the message, read only if the channel calls it.
+    mirror?: (start: { text: string; photos: number; images?: () => Buffer[] }) =>
       | { onStep?: (step: { name?: string; ok: boolean }) => void; done: (turn: { reply?: string; error?: string; proposals?: number; cards?: ChannelCard[]; surfaces?: A2uiMessage[] }) => void }
       | undefined;
     // A card was decided (on any surface): a channel that shows it brings its message up to date from the server's record.
@@ -2378,7 +2379,15 @@ export function buildServer({
         // into the channel is guarded, and the channel is always told the turn ended.
         let shown: ReturnType<NonNullable<NonNullable<typeof channels>["mirror"]>>;
         try {
-          shown = channels?.mirror?.({ text, photos: photos.refs.length });
+          // The photos sent with this message, for a channel that shows photos: read from the attachment store, in the Assistant's
+          // own scope, only when the channel asks (it does not when photos are off for it). They are the ones this request, made by
+          // the verified owner, just bound to its own message; a file that is missing or damaged is left out.
+          const sentRefs = photos.refs;
+          const images = () => sentRefs.flatMap((r) => {
+            const got = attachments.load(r.id, "assistant");
+            return got.ok ? [got.bytes] : [];
+          });
+          shown = channels?.mirror?.({ text, photos: sentRefs.length, ...(sentRefs.length ? { images } : {}) });
         } catch {
           shown = undefined;
         }

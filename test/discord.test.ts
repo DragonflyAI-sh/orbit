@@ -749,3 +749,66 @@ test("an upload Discord refuses, or bytes that are not a JPEG, fall back to the 
   assert.equal(junk.h.posts().at(-1)!.body.files, undefined);
   junk.h.ch.stop();
 });
+
+// ---- the owner's own photos, sent on another surface (docs/discord.md "One conversation on every surface") -----------------------
+
+test("photos sent with a web message are uploaded with the mirrored message under the owner's name; off by default they are only counted and never read", async () => {
+  const { smallJpeg } = await import("./jpeg-fixture.ts");
+  let read = 0;
+  const images = () => (read++, [smallJpeg(1, 40, 30), smallJpeg(2, 40, 30)]);
+  // Off (the default): the count, as before, and the photos are not even read.
+  const off = harness(async () => ({ reply: "x" }), { webhooks: "allowed" });
+  await off.ready();
+  off.ch.mirror({ text: "Look at this", photos: 2, images })!.done({ reply: "Nice." });
+  await off.ch.idle();
+  assert.equal(read, 0);
+  assert.equal(off.sent.find((x) => x.path.startsWith(`/webhooks/${HOOK}/`))!.body.content, "Look at this\n-# 📷 2 photos");
+  off.ch.stop();
+  // On: one webhook message carrying the text and both photos, as the owner.
+  const on = harness(async () => ({ reply: "x" }), { webhooks: "allowed", photos: true });
+  await on.ready();
+  on.ch.mirror({ text: "Look at this", photos: 2, images })!.done({ reply: "Nice." });
+  await on.ch.idle();
+  assert.equal(read, 1);
+  const said = on.sent.filter((x) => x.path.startsWith(`/webhooks/${HOOK}/`));
+  assert.equal(said.length, 1);
+  assert.equal(said[0]!.path, `/webhooks/${HOOK}/hook-token?wait=true`);
+  assert.equal(said[0]!.body.content, "Look at this", "no count line: the photos themselves are there");
+  assert.equal(said[0]!.body.username, "You");
+  assert.equal(said[0]!.body.flags, 4096);
+  assert.deepEqual(said[0]!.body.allowed_mentions, { parse: [] });
+  assert.deepEqual(said[0]!.body.attachments, [{ id: 0, filename: "photo-1.jpg" }, { id: 1, filename: "photo-2.jpg" }]);
+  assert.deepEqual(said[0]!.body.files.map((f: any) => [f.part, f.filename, f.type]), [["files[0]", "photo-1.jpg", "image/jpeg"], ["files[1]", "photo-2.jpg", "image/jpeg"]]);
+  assert.equal(on.posts().at(-1)!.body.content, "Nice.");
+  on.ch.stop();
+});
+
+test("photos only, a photo that is not a JPEG, and no webhook: the message is still whole and honest about what is not shown", async () => {
+  const { smallJpeg } = await import("./jpeg-fixture.ts");
+  // Photos with no text, one unusable: the usable one is attached and the other is counted.
+  const mixed = harness(async () => ({ reply: "x" }), { webhooks: "allowed", photos: true });
+  await mixed.ready();
+  mixed.ch.mirror({ text: "", photos: 2, images: () => [smallJpeg(1, 40, 30), Buffer.from("not a photo")] })!.done({ reply: "ok" });
+  await mixed.ch.idle();
+  const one = mixed.sent.find((x) => x.path.startsWith(`/webhooks/${HOOK}/`))!.body;
+  assert.equal(one.content, "-# 📷 1 photo more in the web app");
+  assert.equal(one.files.length, 1);
+  mixed.ch.stop();
+  // No Manage Webhooks: the bot posts the quote and attaches the photos itself.
+  const bot = harness(async () => ({ reply: "x" }), { webhooks: "forbidden", photos: true });
+  await bot.ready();
+  bot.ch.mirror({ text: "Look", photos: 1, images: () => [smallJpeg(3, 40, 30)] })!.done({ reply: "ok" });
+  await bot.ch.idle();
+  const posted = bot.posts()[0]!.body;
+  assert.equal(posted.content, "> Look");
+  assert.equal(posted.files.length, 1);
+  assert.equal(posted.flags, 4096);
+  bot.ch.stop();
+  // The upload is refused: the quote with the count, as when photos are off.
+  const refused = harness(async () => ({ reply: "x" }), { webhooks: "forbidden", photos: true, refuseUpload: true });
+  await refused.ready();
+  refused.ch.mirror({ text: "Look", photos: 1, images: () => [smallJpeg(3, 40, 30)] })!.done({ reply: "ok" });
+  await refused.ch.idle();
+  assert.deepEqual(refused.posts().filter((p) => !p.body.files).map((p) => p.body.content), ["> Look\n> -# 📷 1 photo", "ok"]);
+  refused.ch.stop();
+});

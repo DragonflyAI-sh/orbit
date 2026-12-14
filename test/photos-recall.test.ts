@@ -77,8 +77,8 @@ function recallRig(model: ModelPort, start: string, dir = mkdtempSync(join(tmpdi
   const now = () => new Date(clock.t);
   const attachments = attachmentStore(join(dir, "attachments"), { now });
   // What a chat channel is handed (src/discord.ts): a web turn's end, with its surfaces, and the photo read for a gallery.
-  const channel: { done?: any; photo?: (ref: string) => Buffer | undefined } = {};
-  const r = rig({ dir, model, now, extra: () => ({ assistantDir: join(dir, "assistant"), attachments, channels: { onTurn: (_t: unknown, _d: unknown, _a: unknown, photo: (ref: string) => Buffer | undefined) => void (channel.photo = photo), mirror: () => ({ done: (turn: unknown) => void (channel.done = turn) }) } }) });
+  const channel: { started?: any; done?: any; photo?: (ref: string) => Buffer | undefined } = {};
+  const r = rig({ dir, model, now, extra: () => ({ assistantDir: join(dir, "assistant"), attachments, channels: { onTurn: (_t: unknown, _d: unknown, _a: unknown, photo: (ref: string) => Buffer | undefined) => void (channel.photo = photo), mirror: (start: any) => ((channel.started = start), { done: (turn: unknown) => void (channel.done = turn) }) } }) });
   (r as any).channel = channel;
   const base = async () => {
     await r.api("/status");
@@ -667,4 +667,28 @@ test("schemas: photos_show is strict with a required bounded refs list; photos_l
   assert.match(text, /Searching by what photos show \(topic or observation search\) does not exist yet/);
   // A text-only setup gets none of it.
   assert.doesNotMatch(instructions([], undefined, []), /photos_show/);
+});
+
+test("a photo sent with a web message is handed to a chat channel with that message: the stored JPEG, read only when the channel asks", async () => {
+  const p = provider("chatgpt", "gpt-6-astra", []);
+  const r = recallRig(p.model, "2026-11-15T17:00:00Z");
+  try {
+    p.scripts.push(() => ({ text: "Nice garden." }));
+    const id = await r.upload("/assistant/attachments", smallJpeg(7, 48, 36));
+    const res = await r.api("/assistant/messages", "POST", { text: "Look at this", attachments: [id] });
+    assert.equal(res.status, 200, JSON.stringify(res.data).slice(0, 300));
+    const started = (r as any).channel.started;
+    assert.equal(started.text, "Look at this");
+    assert.equal(started.photos, 1);
+    const images: Buffer[] = started.images();
+    assert.equal(images.length, 1);
+    assert.ok(images[0]![0] === 0xff && images[0]![1] === 0xd8, "the stored, processed JPEG");
+    assert.deepEqual(Object.keys(started).sort(), ["images", "photos", "text"], "no id, path or reference is handed over");
+    // A message without photos carries no reader at all.
+    p.scripts.push(() => ({ text: "Hello." }));
+    await r.api("/assistant/messages", "POST", { text: "hi" });
+    assert.equal((r as any).channel.started.images, undefined);
+  } finally {
+    r.close();
+  }
 });
