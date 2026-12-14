@@ -474,8 +474,19 @@ test("confirmations that need the web app get a link button when the address is 
 
 test("Markdown Discord does not render is adapted, and a code block split across messages is closed and reopened", async () => {
   const { discordMarkdown, splitDiscord } = await import("../src/discord-format.ts");
+  // A table becomes rows a phone can read; bold and links inside cells keep working; code is never touched.
   const md = "#### Details\n\n| Name | Count |\n| --- | ---: |\n| **alpha** | 2 |\n| beta | 10 |\n\n```md\n#### not a heading\n| a | b |\n| - | - |\n```\n### Kept";
-  assert.equal(discordMarkdown(md), "**Details**\n\n```\nName   Count\n-----  -----\nalpha  2\nbeta   10\n```\n\n```md\n#### not a heading\n| a | b |\n| - | - |\n```\n### Kept");
+  assert.equal(discordMarkdown(md), "**Details**\n\n-# Name — Count\n- **alpha** — 2\n- **beta** — 10\n\n```md\n#### not a heading\n| a | b |\n| - | - |\n```\n### Kept");
+  assert.equal(
+    discordMarkdown("| PR | Status | Owner |\n|---|---|---|\n| [#54](https://github.com/x/y/pull/54) | merged | Rai |\n| #57 | open | |\n| #58 | | |"),
+    "- **[#54](https://github.com/x/y/pull/54)** · Status: merged · Owner: Rai\n- **#57** · Status: open\n- **#58**",
+    "three or four columns: each cell carries its column's name; empty cells are left out",
+  );
+  // Only a wide table stays a table, as an aligned code block.
+  assert.equal(discordMarkdown("| A | B | C | D | E |\n|---|---|---|---|---|\n| 1 | **2** | 3 | 4 | 5 |"), "```\nA  B  C  D  E\n-  -  -  -  -\n1  2  3  4  5\n```");
+  // A rule, an image, task boxes and <br>: nothing is shown raw.
+  assert.equal(discordMarkdown("Intro\n\n---\n\n- [ ] todo\n- [x] done\n![chart](https://x.example/c.png)\nline<br>two\n***"), "Intro\n\n- ☐ todo\n- ☑ done\n[chart](https://x.example/c.png)\nline\ntwo\n");
+  assert.equal(discordMarkdown("```\n---\n- [ ] x\n```"), "```\n---\n- [ ] x\n```");
   const code = Array.from({ length: 120 }, (_, i) => `const line${i} = ${"y".repeat(30)};`).join("\n");
   const text = `Here it is:\n\n\`\`\`ts\n${code}\n\`\`\`\nDone.`;
   const parts = splitDiscord(text, MAX_CONTENT);
