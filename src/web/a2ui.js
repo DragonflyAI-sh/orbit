@@ -68,7 +68,8 @@
     return mk("div", { className: `${c.variant === "caption" ? "a2ui-text a2ui-caption" : "a2ui-text"}${part}` }, ...inline(raw));
   }
 
-  function render(message, onAction) {
+  function render(message, onAction, options) {
+    const imageSrc = options && typeof options.imageSrc === "function" ? options.imageSrc : null;
     const surface = message && message.version === VERSION && message.createSurface;
     if (!surface || typeof surface.surfaceId !== "string" || !Array.isArray(surface.components)) return null;
     const byId = new Map();
@@ -106,6 +107,15 @@
           return d;
         }
         case "Divider": return mk("hr", { className: "a2ui-divider" });
+        case "Image": {
+          // One of the owner's photos, by reference. The host page says where a reference is fetched (a route that re-authorizes
+          // it); without that, or for anything that is not a photo reference, only the description is shown.
+          if (typeof c.ref !== "string" || !/^ph_[0-9a-f]{32}$/.test(c.ref)) return null;
+          const alt = typeof c.description === "string" ? c.description : "";
+          const src = imageSrc ? imageSrc(c.ref) : null;
+          if (typeof src !== "string" || !src.startsWith("/")) return mk("div", { className: "a2ui-text a2ui-caption", textContent: alt || "Photo" });
+          return mk("img", { className: "a2ui-image", src, alt, loading: "lazy" });
+        }
         case "TextField": {
           // One value the owner types (src/a2ui-catalog.ts). The label is literal text; the value is only ever read as text.
           if (typeof c.name !== "string" || typeof c.label !== "string") return null;

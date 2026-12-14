@@ -44,7 +44,7 @@ import { parseJob } from "./schedule.ts";
 import type { Watch } from "./watch.ts";
 import { findDuplicates, withDuplicateWarning } from "./duplicates.ts";
 import { cardSurface, proposalActionOf, type A2uiMessage } from "./a2ui.ts";
-import { calendarSurface, draftFormSurface, draftSavedSurface, emailSurface, labelsAddedSurface, messageSurface, planPreviewSurface } from "./result-surfaces.ts";
+import { calendarSurface, draftFormSurface, draftSavedSurface, emailSurface, gallerySurface, labelsAddedSurface, messageSurface, planPreviewSurface } from "./result-surfaces.ts";
 import { channelCard, settledChannelCard, type ChannelAct, type ChannelCard, type ChannelDecide, type ChannelOutcome } from "./channel-cards.ts";
 import { cardActivity, messageEvents, parseRunInput, proposalResult, runError, runFinished, runStarted, sse, SSE_KEEPALIVE, type AguiEvent } from "./agui.ts";
 import { withAutoRun, type AutoSettle } from "./auto-run.ts";
@@ -274,7 +274,9 @@ export type Deps = {
   channels?: {
     // `decide`: what a channel calls when its owner presses a card's button (src/channel-cards.ts).
     // `act`: what a channel calls when its owner presses a button of a result surface (Show, Mark as read).
-    onTurn?: (turn: ChannelTurn, decide: ChannelDecide, act: ChannelAct) => void;
+    // `photo`: the bytes of one photo a gallery surface names, for a channel that shows galleries. Re-authorized at every call under
+    // the Assistant conversation's reach (src/photo-access.ts fetch); undefined when the photo is not visible there or is gone.
+    onTurn?: (turn: ChannelTurn, decide: ChannelDecide, act: ChannelAct, photo: (ref: string) => Buffer | undefined) => void;
     describe?: string;
     // A turn sent from the web page's Assistant tab (or the app), so the channel can show it too, as it happens: it is the same
     // conversation on every surface.
@@ -1371,7 +1373,7 @@ export function buildServer({
   // cards that are no longer waiting (run for the owner, refused, cancelled), then its typed results. The same cards and results
   // the page shows for this reply, under the same rules: never a privileged card outside the admin role, never a settled Gmail
   // label-change card (execution detail: src/post-details.ts), and results only when integrations are connected.
-  const replySurfaces = (reply: { id?: string; cards?: string[]; calls?: Parameters<typeof calendarResultsOf>[0] } | undefined, chunkCards: readonly Card[]): A2uiMessage[] => {
+  const replySurfaces = (reply: { id?: string; cards?: string[]; calls?: Parameters<typeof calendarResultsOf>[0]; gallery?: unknown } | undefined, chunkCards: readonly Card[]): A2uiMessage[] => {
     if (!reply) return [];
     const out: A2uiMessage[] = [];
     for (const id of reply.cards ?? []) {
@@ -1385,6 +1387,8 @@ export function buildServer({
       if (labelsAdded) out.push(labelsAddedSurface(labelsAdded, reply.id ?? "reply"));
       for (const r of calendarResultsOf(reply.calls, calendarEnv)) out.push(calendarSurface(r));
     }
+    // Galleries the reply showed (photos_show), resolved now under the Assistant conversation's own reach, as the page's are.
+    for (const g of display.galleries(assistantSessionId(), safeGalleries(reply.gallery)) ?? []) out.push(gallerySurface(g));
     return out;
   };
   const lastReply = () => {
@@ -1628,7 +1632,13 @@ export function buildServer({
     if (b.status === "already-read") return { ok: true, text: typeof b.note === "string" ? b.note : "Already read. Nothing was changed." };
     return { ok: true, text: typeof b.outcome?.note === "string" ? b.outcome.note : "Done." };
   };
-  channels?.onTurn?.(channelTurn, channelDecide, channelAct);
+  const channelPhoto = (ref: string): Buffer | undefined => {
+    const allowed = decide("attachments", "read", true);
+    audit("attachments", "channel:photo", allowed);
+    const got = allowed.allow && isPhotoRef(ref) ? display.fetch(assistantSessionId(), ref) : undefined;
+    return got?.ok ? got.bytes : undefined;
+  };
+  channels?.onTurn?.(channelTurn, channelDecide, channelAct, channelPhoto);
 
   // What the Integrations page shows (docs/integrations.md): each integration's state, what it lets the bot do and what it never
   // does, who manages it, and for a self-managed secret when it was set and a short hint. Never a secret.

@@ -2,6 +2,7 @@ import { A2UI_BASIC_CATALOG, A2UI_VERSION, plain, type A2uiComponent, type A2uiM
 import { mdLink } from "./a2ui-catalog.ts";
 import type { CalendarItem, CalendarLink, CalendarResult } from "./calendar-results.ts";
 import type { EmailResult, GmailLink, LabelsAdded } from "./email-results.ts";
+import type { GalleryView } from "./photo-access.ts";
 
 // A2UI surfaces for the typed results a reply carries (docs/a2ui.md, "Results"): email results, the labels a reply added, and
 // calendar results. Each is built from the same typed result the page draws (src/email-results.ts, src/calendar-results.ts), which
@@ -64,6 +65,9 @@ function builder(surfaceId: string) {
     },
     buttons(buttons: Press[]) {
       if (buttons.length) kids.push(row(buttons));
+    },
+    image(ref: string, description: string) {
+      kids.push(add({ component: "Image", ref, description }, "img"));
     },
     field(f: Field) {
       kids.push(add({ component: "TextField", ...f }, "f"));
@@ -142,6 +146,23 @@ export function planPreviewSurface(key: string, p: { title: string; when: string
   b.text(`${plain(p.when)} (${plain(p.zone)})`);
   b.text(cal(p.handoff));
   b.text("Overlaps were checked for the original time only; ask to plan it again to re-check. Nothing is saved until you save it in Google Calendar.", "caption");
+  return b.done();
+}
+
+// A gallery the assistant showed under a reply (photos_show, docs/photo-recall.md), as a surface: each photo by its reference, with
+// its caption and when it was sent. Built from the gallery view the page gets, so it is resolved under the same policy: a photo
+// this conversation can no longer see is a line saying so, never a picture.
+export function gallerySurface(g: GalleryView): A2uiMessage {
+  const b = builder(sid("photos", g.callId));
+  const shown = g.items.filter((i) => i.status === "ok").length;
+  b.text(`### ${count(shown, "photo")}`);
+  for (const i of g.items) {
+    const about = dot(i.caption && plain(i.caption), i.source?.sentLocal && plain(i.source.sentLocal));
+    if (i.status === "ok") {
+      b.image(i.ref, i.caption ?? "");
+      if (about) b.text(`${i.position}. ${about}`, "caption");
+    } else b.text(`${i.position}. ${plain(i.note ?? "This photo is not available.")}`, "caption");
+  }
   return b.done();
 }
 

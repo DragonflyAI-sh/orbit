@@ -20,7 +20,7 @@ import { readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { discordMarkdown, splitDiscord } from "./discord-format.ts";
-import { surfaceText } from "./discord-a2ui.ts";
+import { imagesOf, surfaceText } from "./discord-a2ui.ts";
 import type { A2uiMessage } from "./a2ui.ts";
 import type { PortState, PortStatus } from "./ports.ts";
 import { notificationContent } from "./notify.ts";
@@ -68,20 +68,24 @@ export type DiscordConfig = { token: string; channelId: string; ownerId: string 
 // can still be brought up to date here. Only ids: nothing about the card itself.
 export type CardStore = { read(): Record<string, string>; write(v: Record<string, string>): void };
 // Settings that are not needed to run the channel (docs/discord.md, "Settings"). Unset means the default.
-export type DiscordSettings = { notifications?: "urgent" | "all" | "off"; notificationsChannelId?: string; mirrorWeb: boolean; problems: string[] };
+// `photos`: whether galleries the assistant shows are uploaded into the channel. Off unless the instance says yes: it sends the
+// owner's stored photos to Discord.
+export type DiscordSettings = { notifications?: "urgent" | "all" | "off"; notificationsChannelId?: string; mirrorWeb: boolean; photos: boolean; problems: string[] };
 
-export function discordSettings(env: NodeJS.ProcessEnv, persona: { discord?: { notifications?: string; notificationsChannelId?: string; mirrorWeb?: boolean } }): DiscordSettings {
+export function discordSettings(env: NodeJS.ProcessEnv, persona: { discord?: { notifications?: string; notificationsChannelId?: string; mirrorWeb?: boolean; photos?: boolean } }): DiscordSettings {
   const problems: string[] = [];
   const mode = (env.ORBIT_DISCORD_NOTIFICATIONS || persona.discord?.notifications || "").trim().toLowerCase();
   if (mode && mode !== "urgent" && mode !== "all" && mode !== "off") problems.push(`discord.notifications is "${mode.slice(0, 20)}", not urgent, all or off: the default is used.`);
   const channel = (env.ORBIT_DISCORD_NOTIFICATIONS_CHANNEL || persona.discord?.notificationsChannelId || "").trim();
   if (channel && !SNOWFLAKE.test(channel)) problems.push("discord.notificationsChannelId is not a Discord id: notifications stay with the chat channel's rules.");
   const mirror = (env.ORBIT_DISCORD_MIRROR_WEB ?? "").trim().toLowerCase();
+  const photos = (env.ORBIT_DISCORD_PHOTOS ?? "").trim().toLowerCase();
   return {
     ...(mode === "urgent" || mode === "all" || mode === "off" ? { notifications: mode } : {}),
     ...(channel && SNOWFLAKE.test(channel) ? { notificationsChannelId: channel } : {}),
     // On unless the instance says no: every surface shows the same conversation.
     mirrorWeb: mirror ? !(mirror === "off" || mirror === "false" || mirror === "0") : persona.discord?.mirrorWeb !== false,
+    photos: photos ? photos === "on" || photos === "true" || photos === "1" : persona.discord?.photos === true,
     problems,
   };
 }
@@ -126,7 +130,7 @@ export function discordChannel(
   turn: ChannelTurn,
   // `notifications`: what /notifications lists (absent: the command is not registered). `progressMs`: the shortest time between two
   // edits of the status message. `busyWaitMs` x `busyTries`: how long a message waits for a reply already running elsewhere.
-  o: { webUrl?: string; name?: string; decide?: ChannelDecide; notifications?: () => ChannelNotice[]; progressMs?: number; busyWaitMs?: number; busyTries?: number; mirrorMaxMs?: number; cardStore?: CardStore; act?: ChannelAct; expirySlackMs?: number } & Deps = {},
+  o: { webUrl?: string; name?: string; decide?: ChannelDecide; notifications?: () => ChannelNotice[]; progressMs?: number; busyWaitMs?: number; busyTries?: number; mirrorMaxMs?: number; cardStore?: CardStore; act?: ChannelAct; expirySlackMs?: number; photos?: boolean; photo?: (ref: string) => Buffer | undefined } & Deps = {},
 ) {
   const http = o.fetch ?? fetch;
   const Socket = o.WebSocket ?? (globalThis.WebSocket as unknown as new (url: string) => WS);
@@ -203,6 +207,48 @@ export function discordChannel(
       }
     }
     return true;
+  }
+
+  // A gallery (docs/discord.md "Photos"): its text and, when this instance allows photos in the channel (discord.photos), the
+  // photos themselves, uploaded with the message. Each photo is read through the server's hook, which re-authorizes its reference
+  // under the conversation's own reach at that moment; one that cannot be read is left out and counted. Files are named by
+  // position only (photo-1.jpg): no reference, title or path leaves the instance in a name. Sent silently, never pinging.
+  // Without the setting, or if Discord refuses the upload, the channel gets the text and a line saying where the photos are.
+  async function postGallery(text: string, pictures: { ref: string; description: string }[]): Promise<void> {
+    const elsewhere = (why: string) => post(`${text}\n-# 📷 ${why}`, { silent: true });
+    if (!o.photos || !o.photo) return void (await elsewhere(`${pictures.length === 1 ? "The photo is" : "The photos are"} shown in the web app.`));
+    const files: { bytes: Buffer; description: string }[] = [];
+    for (const p of pictures.slice(0, 10)) {
+      let bytes: Buffer | undefined;
+      try {
+        bytes = o.photo(p.ref);
+      } catch {
+        bytes = undefined;
+      }
+      // Only what is really a JPEG of a sane size is sent on.
+      if (bytes && bytes.length <= 8 * 1024 * 1024 && bytes[0] === 0xff && bytes[1] === 0xd8) files.push({ bytes, description: p.description });
+    }
+    if (!files.length) return void (await elsewhere("The photos could not be read here; they are in the web app."));
+    const missing = pictures.length - files.length;
+    const content = `${text}${missing ? `\n-# ${missing} more in the web app.` : ""}`.slice(0, MAX_CONTENT);
+    const send = async (attempt = 0): Promise<Response> => {
+      const form = new FormData();
+      form.set("payload_json", JSON.stringify({ content, allowed_mentions: { parse: [] }, flags: SILENT, attachments: files.map((f, i) => ({ id: i, filename: `photo-${i + 1}.jpg`, ...(f.description ? { description: f.description.slice(0, 1024) } : {}) })) }));
+      files.forEach((f, i) => form.set(`files[${i}]`, new Blob([new Uint8Array(f.bytes)], { type: "image/jpeg" }), `photo-${i + 1}.jpg`));
+      const res = await http(`${API}/channels/${config.channelId}/messages`, { method: "POST", headers: auth, body: form, signal: AbortSignal.timeout(60_000) });
+      if (res.status === 429 && attempt < 2) {
+        const after = Number((await res.json().catch(() => ({})))?.retry_after);
+        await new Promise((r) => later(r, Math.min(10_000, Math.max(250, Number.isFinite(after) ? after * 1000 : 1000))));
+        return send(attempt + 1);
+      }
+      return res;
+    };
+    const res = await send().catch((e) => e as Error);
+    if (res instanceof Error || !res.ok) {
+      log("gallery_upload_failed", { photos: files.length, status: res instanceof Error ? res.message.slice(0, 120) : res.status });
+      return void (await elsewhere("The photos could not be attached here (the bot may lack Attach Files); they are in the web app."));
+    }
+    log("gallery_uploaded", { photos: files.length });
   }
 
   const typing = () => void rest("POST", `/channels/${config.channelId}/typing`).catch(() => undefined);
@@ -698,6 +744,11 @@ export function discordChannel(
     // draws under it. A surface outside the catalog is not drawn at all.
     for (const surface of (out.surfaces ?? []).slice(0, 8)) {
       const text = surfaceText(surface);
+      const pictures = text ? imagesOf(surface) : [];
+      if (text && pictures.length) {
+        await postGallery(text, pictures);
+        continue;
+      }
       const controls = text ? surfaceControls(surface) : undefined;
       if (text) await post(text, { silent: true, ...(controls ? { components: controls } : {}) });
       else log("surface_not_drawn", { surface: String(surface?.createSurface?.surfaceId ?? "").slice(0, 60) });

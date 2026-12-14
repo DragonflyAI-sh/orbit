@@ -5,7 +5,7 @@ import type { A2uiComponent, A2uiMessage } from "./a2ui.ts";
 // this catalog, and each interface is a renderer of that same description: the web page, the mobile and desktop apps
 // (src/web/a2ui.js) and a chat channel (src/discord-a2ui.ts).
 //
-// The catalog is deliberately small (pictures are not in it yet: photo galleries are still drawn by the page alone). A surface that uses anything outside it is refused by `checkSurface` before it is stored or
+// The catalog is deliberately small (a picture is only ever a reference to a stored photo). A surface that uses anything outside it is refused by `checkSurface` before it is stored or
 // sent, so no renderer ever has to guess. Renderers do not walk the component graph themselves: `blocksOf` turns a surface into
 // one ordered list of blocks, and every non-DOM renderer draws from that list, so they cannot disagree about order or content.
 //
@@ -17,6 +17,9 @@ import type { A2uiComponent, A2uiMessage } from "./a2ui.ts";
 //                                      variant "caption" is small supporting text
 //   Divider                            a rule between parts
 //   Button    child (a Text), variant?, action {event {name, context}}
+//   Image     ref, description         one of the owner's stored photos, named by its photo reference ("ph_…", src/photo-ref.ts),
+//                                      never by an address or bytes. A renderer gets the picture its own way, through a path
+//                                      that re-authorizes the reference every time; one that cannot shows the description.
 //   TextField name, label, value?, kind?, multiline?, maxLength?
 //                                      one value the owner types: kind "text" (default), "date" (YYYY-MM-DD) or "time" (HH:MM).
 //                                      When a button of the surface is pressed, the renderer adds every field's current value to
@@ -32,6 +35,7 @@ export const CATALOG: Readonly<Record<string, readonly string[]>> = {
   Text: ["text", "variant"],
   Divider: [],
   Button: ["child", "variant", "action"],
+  Image: ["ref", "description"],
   TextField: ["name", "label", "value", "kind", "multiline", "maxLength"],
 };
 export const SURFACE_MAX_COMPONENTS = 400;
@@ -48,6 +52,7 @@ export type Block =
   // `folded`: the row belongs to a List the surface asks to keep folded away (a job card's whole brief).
   | { t: "detail"; id: string; label: string; value: string; folded: boolean }
   | { t: "divider"; id: string }
+  | { t: "image"; id: string; ref: string; description: string }
   // A value the owner types. Only an interface that can take typing draws it; the others leave it out.
   | { t: "field"; id: string; name: string; label: string; value: string; kind: "text" | "date" | "time"; multiline: boolean };
 export type SurfaceBlocks = { surfaceId: string; blocks: Block[]; buttons: SurfaceButton[] };
@@ -81,6 +86,7 @@ export function checkSurface(msg: unknown): string[] {
       if (typeof ref !== "string" || !byId.has(ref)) problems.push(`${c.id}: refers to a component that does not exist`);
     }
     if (c.component === "Text" && typeof c.text !== "string") problems.push(`${c.id}: Text needs text`);
+    if (c.component === "Image" && !(typeof c.ref === "string" && /^ph_[0-9a-f]{32}$/.test(c.ref))) problems.push(`${c.id}: an Image names a photo reference`);
     if (c.component === "TextField") {
       if (typeof c.name !== "string" || !/^[a-zA-Z][A-Za-z0-9]{0,30}$/.test(c.name)) problems.push(`${c.id}: a TextField needs a plain name`);
       if (typeof c.label !== "string" || !c.label) problems.push(`${c.id}: a TextField needs a label`);
@@ -143,6 +149,9 @@ export function blocksOf(msg: A2uiMessage): SurfaceBlocks {
       }
       case "Divider":
         blocks.push({ t: "divider", id: x.id });
+        return;
+      case "Image":
+        if (typeof x.ref === "string" && /^ph_[0-9a-f]{32}$/.test(x.ref)) blocks.push({ t: "image", id: x.id, ref: x.ref, description: typeof x.description === "string" ? x.description : "" });
         return;
       case "TextField":
         if (typeof x.name === "string" && typeof x.label === "string") {

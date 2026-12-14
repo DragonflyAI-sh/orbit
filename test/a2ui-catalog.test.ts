@@ -6,7 +6,7 @@ import { cardSurface, type A2uiMessage } from "../src/a2ui.ts";
 import { blocksOf, CATALOG, checkSurface, mdLink, wordsOf } from "../src/a2ui-catalog.ts";
 import { channelCard } from "../src/channel-cards.ts";
 import { surfaceText } from "../src/discord-a2ui.ts";
-import { calendarSurface, draftFormSurface, draftSavedSurface, emailSurface, labelsAddedSurface, messageSurface, planPreviewSurface } from "../src/result-surfaces.ts";
+import { calendarSurface, draftFormSurface, draftSavedSurface, emailSurface, gallerySurface, labelsAddedSurface, messageSurface, planPreviewSurface } from "../src/result-surfaces.ts";
 import type { CalendarResult } from "../src/calendar-results.ts";
 import type { EmailResult, LabelsAdded } from "../src/email-results.ts";
 import type { Card } from "../src/threads.ts";
@@ -68,6 +68,11 @@ const SURFACES: Record<string, A2uiMessage> = {
   "email:draft-form": draftFormSurface({ conversation: "assistant", message: "m1", result: "call-a", account: "k", id: "1" }, { id: "1", from: "Ana <ana@example.org>", subject: "Invoice **overdue**" }),
   "email:drafted": draftSavedSurface("1", { to: "ana@example.org", subject: "Re: Invoice" }),
   "calendar:preview": planPreviewSurface("call-p", { title: "Dentist", when: "Thu, Dec 10, 11:30 AM – 12:30 PM", zone: "America/Los_Angeles", handoff: { kind: "handoff", url: "https://calendar.google.com/calendar/render?action=TEMPLATE&text=Dentist", label: "Review in Google Calendar", hint: "" } }),
+  "photos:gallery": gallerySurface({ callId: "show1", at: "2026-12-08T10:00:00Z", items: [
+    { position: 1, ref: `ph_${"a".repeat(32)}`, status: "ok", src: "/assistant/photos/x", caption: "Garden **bed** [x](https://evil.example)", source: { conversation: { id: "assistant", kind: "assistant" as never, title: "Assistant" }, message: null, sentAt: "2026-12-01T10:00:00Z", sentLocal: "Dec 1, 2:00 AM" } },
+    { position: 2, ref: `ph_${"b".repeat(32)}`, status: "ok", src: "/assistant/photos/y" },
+    { position: 3, ref: `ph_${"c".repeat(32)}`, status: "not-found", note: "This photo is no longer available to this conversation (its source is gone or not visible here)." },
+  ] }),
   "calendar:agenda": calendarSurface(AGENDA),
   "calendar:free": calendarSurface(FREE),
   "calendar:plan": calendarSurface(PLAN),
@@ -86,6 +91,8 @@ class El {
   name = "";
   value = "";
   type = "text";
+  src = "";
+  alt = "";
   href?: string;
   own = "";
   constructor(tag: string) { this.tag = tag; }
@@ -97,7 +104,7 @@ class El {
   removeAttribute() {}
   querySelectorAll(tag: string): El[] { return this.kids.flatMap((k) => (typeof k === "string" ? [] : [...(k.tag === tag ? [k] : []), ...k.querySelectorAll(tag)])); }
 }
-const windowLike: { A2UI?: { render(msg: unknown, onAction?: (m: unknown) => void): El | null } } = {};
+const windowLike: { A2UI?: { render(msg: unknown, onAction?: (m: unknown) => void, options?: { imageSrc?: (ref: string) => string }): El | null } } = {};
 vm.runInNewContext(readFileSync(new URL("../src/web/a2ui.js", import.meta.url), "utf8"), { window: windowLike, document: { createElement: (t: string) => new El(t), createTextNode: (t: string) => t }, Object, Map, Set, Array, Date, String, Math });
 // Leaf text nodes of the page's drawing, in order, with its buttons and links apart.
 function pageView(surface: A2uiMessage) {
@@ -125,7 +132,7 @@ const linksIn = (md: string) => [...md.matchAll(LINK)].map((m) => m[2]!);
 
 test("every surface the server builds is inside the catalog", () => {
   for (const [name, s] of Object.entries(SURFACES)) assert.deepEqual(checkSurface(s), [], name);
-  assert.deepEqual(Object.keys(CATALOG).sort(), ["Button", "Card", "Column", "Divider", "List", "Row", "Text", "TextField"]);
+  assert.deepEqual(Object.keys(CATALOG).sort(), ["Button", "Card", "Column", "Divider", "Image", "List", "Row", "Text", "TextField"]);
 });
 
 test("a surface outside the catalog is refused, and no renderer half-draws it", () => {
@@ -146,7 +153,7 @@ test("conformance: the page and the channel show the same words in the same orde
     const page = pageView(surface);
     // The page: every block's text, in the block list's order (a detail row is its label, then its value).
     // A field is its label (the page draws the label next to the box; what is typed is not text of the surface).
-    const expected = blocks.flatMap((b) => (b.t === "divider" ? [] : b.t === "detail" ? [seen(b.label), seen(b.value)] : b.t === "field" ? [b.label] : [seen(b.text)]));
+    const expected = blocks.flatMap((b) => (b.t === "divider" ? [] : b.t === "detail" ? [seen(b.label), seen(b.value)] : b.t === "field" ? [b.label] : b.t === "image" ? [b.description || "Photo"] : [seen(b.text)]));
     assert.deepEqual(page.fields, blocks.flatMap((b) => (b.t === "field" ? [[b.name, b.value, b.kind, b.multiline]] : [])), `${name}: page fields`);
     assert.deepEqual(page.texts, expected, `${name}: page text`);
     assert.deepEqual(page.buttons, buttons.map((b) => b.label), `${name}: page buttons`);
@@ -157,7 +164,7 @@ test("conformance: the page and the channel show the same words in the same orde
     const text = card?.state === "open" ? drawn!.text : surfaceText(surface)!;
     let at = 0;
     for (const b of blocks) {
-      if (b.t === "divider" || b.t === "field" || (b.t === "detail" && card?.state !== "open")) continue;
+      if (b.t === "divider" || b.t === "field" || b.t === "image" || (b.t === "detail" && card?.state !== "open")) continue;
       for (const piece of b.t === "detail" ? [b.label, ...b.value.split("\n")] : b.text.split("\n")) {
         const found = text.indexOf(piece, at);
         assert.ok(found >= 0, `${name}: the channel shows "${piece.slice(0, 40)}" in order`);
@@ -271,4 +278,20 @@ test("what the page's own renderers showed is in the surfaces: an event's descri
   assert.ok(!surfaceText(SURFACES["calendar:agenda"]!)!.includes("Second line."), "the channel leaves folded details out");
   assert.ok(surfaceText(SURFACES["email:list"]!)!.includes("Gmail search: rfc822msgid:y@mail.example"));
   assert.equal(blocksOf(calendarSurface({ ...AGENDA, key: "nd", capabilities: { ...AGENDA.capabilities, details: false } })).blocks.filter((b) => b.t === "detail").length, 0);
+});
+
+test("a picture is only ever a reference to a stored photo; the page draws it through the route its host names, and a channel lists it for upload", async () => {
+  const { imagesOf } = await import("../src/discord-a2ui.ts");
+  const gallery = SURFACES["photos:gallery"]!;
+  assert.deepEqual(imagesOf(gallery), [{ ref: `ph_${"a".repeat(32)}`, description: "Garden **bed** [x](https://evil.example)" }, { ref: `ph_${"b".repeat(32)}`, description: "" }]);
+  assert.match(surfaceText(gallery)!, /^\*\*2 photos\*\*\n-# 1\. Garden \\\*\\\*bed\\\*\\\* /, "the text names how many can be shown; the caption is literal");
+  assert.match(surfaceText(gallery)!, /-# 3\. This photo is no longer available to this conversation/);
+  const bad = (c: object) => checkSurface({ ...gallery, createSurface: { ...gallery.createSurface, components: [...gallery.createSurface.components, { id: "zz", component: "Image", ...c } as never] } }).join();
+  assert.match(bad({ url: "https://evil.example/x.png" }), /Image has no property url/);
+  assert.match(bad({ ref: "https://evil.example/x.png" }), /an Image names a photo reference/);
+  // The page: an <img> only when its host says where a reference is fetched, and only on a path of the page's own origin.
+  const withRoute = windowLike.A2UI!.render(gallery, undefined, { imageSrc: (ref: string) => `/assistant/photos/${ref}` })!;
+  assert.deepEqual(withRoute.querySelectorAll("img").map((i: any) => i.src), [`/assistant/photos/ph_${"a".repeat(32)}`, `/assistant/photos/ph_${"b".repeat(32)}`]);
+  assert.equal(windowLike.A2UI!.render(gallery)!.querySelectorAll("img").length, 0);
+  assert.equal(windowLike.A2UI!.render(gallery, undefined, { imageSrc: () => "https://evil.example/x.png" })!.querySelectorAll("img").length, 0);
 });

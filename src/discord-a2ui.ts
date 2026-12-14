@@ -26,6 +26,11 @@ const line = (b: Block): string | undefined => {
 // A card as the channel has always shown it: every block, details included (the owner confirms what he can read in full).
 export const cardText = (blocks: readonly Block[]): string => blocks.map(line).filter((l): l is string => l !== undefined).join("\n");
 
+// The pictures of a surface, in order: photo references and their descriptions. A channel uploads them itself (src/discord.ts),
+// through the server's re-authorizing photo read, and only when the instance allows photos in the channel.
+export const imagesOf = (surface: A2uiMessage): { ref: string; description: string }[] =>
+  checkSurface(surface).length ? [] : blocksOf(surface).blocks.flatMap((b) => (b.t === "image" ? [{ ref: b.ref, description: b.description }] : []));
+
 export const SURFACE_TEXT_MAX = 1900;
 // A surface that only informs (a settled card, email or calendar results), as one channel message. Detail rows are left out, as the
 // page keeps them folded away on anything that is not waiting for an answer. A surface longer than one message is cut at a block
