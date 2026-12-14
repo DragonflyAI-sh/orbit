@@ -106,7 +106,7 @@ function wordsOf(c: Card): Words {
 }
 
 // Text props are Markdown in v1.0: values that come from records are shown literally, never as markup.
-const plain = (s: string) => s.replace(/([\\`*_{}\[\]<>#|~])/g, "\\$1");
+export const plain = (s: string) => s.replace(/([\\`*_{}\[\]<>#|~])/g, "\\$1");
 const label = (k: string) => {
   const s = k.replace(/[_-]+/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2").trim();
   return s ? s[0]!.toUpperCase() + s.slice(1) : k;

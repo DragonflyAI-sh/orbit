@@ -377,6 +377,8 @@ test("page: the agenda is outside Details, grouped by day, keyboard-usable at ph
     const page = await browser.newPage({ viewport: { width: 375, height: 800 } });
     const errors: string[] = [];
     page.on("pageerror", (e: Error) => errors.push(e.message));
+    // These checks are of the page's own result renderers; results are drawn from A2UI surfaces by default (docs/a2ui.md).
+    await page.addInitScript(() => { try { localStorage.setItem("orbit.results", "classic"); } catch { /* none */ } });
     await page.goto(`${base}/sessions/${s.t.id}`);
     await page.waitForSelector(".calres", { timeout: 10000 });
     assert.equal(await page.$eval(".calres", (e: Element) => Boolean(e.closest("details"))), false, "never inside Details");
@@ -414,6 +416,8 @@ test("page: a proposed event is a preview, editable before the Google Calendar r
     const page = await browser.newPage({ viewport: { width: 375, height: 800 } });
     const errors: string[] = [];
     page.on("pageerror", (e: Error) => errors.push(e.message));
+    // These checks are of the page's own result renderers; results are drawn from A2UI surfaces by default (docs/a2ui.md).
+    await page.addInitScript(() => { try { localStorage.setItem("orbit.results", "classic"); } catch { /* none */ } });
     await page.goto(`${base}/sessions/${s.t.id}`);
     await page.waitForSelector(".calres.plan", { timeout: 10000 });
     const card = page.locator(".calres.plan");
@@ -487,6 +491,8 @@ test("page: one reply with a Gmail labels-added summary and a calendar agenda sh
     const page = await browser.newPage({ viewport: { width: 375, height: 900 }, locale: "en-US" });
     const errors: string[] = [];
     page.on("pageerror", (e: Error) => errors.push(e.message));
+    // These checks are of the page's own result renderers; results are drawn from A2UI surfaces by default (docs/a2ui.md).
+    await page.addInitScript(() => { try { localStorage.setItem("orbit.results", "classic"); } catch { /* none */ } });
     await page.goto(`http://127.0.0.1:${(srv.address() as { port: number }).port}/#chat/${ID}`);
     await page.waitForSelector("#log .calres", { timeout: 10000 });
     await page.waitForSelector("#log .emlabels", { timeout: 10000 });

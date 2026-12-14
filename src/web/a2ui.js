@@ -1,9 +1,10 @@
 // A small A2UI v1.0 renderer for the page (docs/confirmations.md, "Cards"). It draws one `createSurface` message built by
-// src/a2ui.ts: the basic-catalog components ORBIT's cards use (Card, Column, Row, List, Text, Divider, Button), with literal values
+// src/a2ui.ts: the catalog's components (Card, Column, Row, List, Text, Divider, Button, TextField: src/a2ui-catalog.ts), with literal values
 // only. No data model, no bindings, no function calls: a component or value it does not know is skipped, never evaluated.
 //
-// Text is Markdown in A2UI v1.0. Only what the cards use is understood ("### heading", "**bold**", backslash escapes), and
-// everything is written with textContent, so nothing from a card can become markup.
+// Text is Markdown in A2UI v1.0. Only what the catalog allows is understood ("### heading", "**bold**", backslash escapes and
+// [label](https://…) links: src/a2ui-catalog.ts), and everything is written with textContent, so nothing from a surface can
+// become markup. A link is always https, opens in a new tab, and its label is literal text.
 //
 // window.A2UI.render(message, onAction) returns an element, or null when the message is not a surface this renderer can draw.
 // onAction receives an A2UI v1.0 `action` message ({version, action: {name, surfaceId, sourceComponentId, timestamp, context}}) and
@@ -12,6 +13,7 @@
   "use strict";
   const VERSION = "1.0";
   const MAX_DEPTH = 12;
+  const LINK = /^\[((?:\\.|[^\]\\])*)\]\((https:\/\/[^\s()<>"'`\\]+)\)/;
 
   const mk = (tag, props, ...kids) => {
     const e = Object.assign(document.createElement(tag), props || {});
@@ -32,6 +34,17 @@
     for (let i = 0; i < text.length; i++) {
       const ch = text[i];
       if (ch === "\\" && i + 1 < text.length) { buf += text[++i]; continue; }
+      // [label](https://…): the only link form, and only https. The label is literal text; anything else stays as written.
+      if (ch === "[") {
+        const m = LINK.exec(text.slice(i));
+        if (m) {
+          flush();
+          const link = mk("a", { href: m[2], target: "_blank", rel: "noopener noreferrer", textContent: m[1].replace(/\\(.)/g, "$1") });
+          (bold || out).push(link);
+          i += m[0].length - 1;
+          continue;
+        }
+      }
       if (ch === "*" && text[i + 1] === "*") {
         if (bold) { flush(); out.push(mk("strong", null, ...bold)); bold = null; i++; continue; }
         if (text.indexOf("**", i + 2) !== -1) { flush(); bold = []; i++; continue; }
@@ -62,6 +75,7 @@
     for (const c of surface.components) if (c && typeof c.id === "string" && typeof c.component === "string") byId.set(c.id, c);
     if (!byId.has("root")) return null;
     const buttons = [];
+    const fields = [];
     const seen = new Set();
 
     const kidsOf = (c, depth) => (Array.isArray(c.children) ? c.children : []).map((id) => build(id, depth + 1));
@@ -75,6 +89,15 @@
         case "Column": return mk("div", { className: "a2ui-column" }, ...kidsOf(c, depth));
         case "Row": return mk("div", { className: "pactions a2ui-row" }, ...kidsOf(c, depth));
         case "List": {
+          // A list of detail rows (a label and its value) is folded away as "Details"; any other list (a result's rows) is shown
+          // as it is. The same rule the server's block list uses (src/a2ui-catalog.ts blocksOf).
+          const isDetail = (id) => {
+            const row = byId.get(id);
+            const kids = row && row.component === "Column" && Array.isArray(row.children) ? row.children.map((k) => byId.get(k)) : [];
+            return kids.length === 2 && kids[0] && kids[0].component === "Text" && kids[0].variant === "caption" && kids[1] && kids[1].component === "Text";
+          };
+          const ids = Array.isArray(c.children) ? c.children : [];
+          if (!ids.length || !ids.every(isDetail)) return mk("div", { className: "a2ui-rows", role: "list" }, ...kidsOf(c, depth).filter(Boolean));
           const rows = kidsOf(c, depth).filter(Boolean);
           // Details stay out of the way until asked for, as on the page's own cards.
           const d = mk("details", { className: "pdetails a2ui-list" }, mk("summary", { textContent: rows.length === 1 ? "Details" : `Details (${rows.length})` }), ...rows);
@@ -83,6 +106,17 @@
           return d;
         }
         case "Divider": return mk("hr", { className: "a2ui-divider" });
+        case "TextField": {
+          // One value the owner types (src/a2ui-catalog.ts). The label is literal text; the value is only ever read as text.
+          if (typeof c.name !== "string" || typeof c.label !== "string") return null;
+          const max = Number.isInteger(c.maxLength) && c.maxLength > 0 ? c.maxLength : c.multiline === true ? 50000 : 500;
+          const value = typeof c.value === "string" ? c.value : "";
+          const box = c.multiline === true
+            ? mk("textarea", { className: "a2ui-input", name: c.name, rows: 5, maxLength: max, value })
+            : mk("input", { className: "a2ui-input", name: c.name, type: c.kind === "date" || c.kind === "time" ? c.kind : "text", maxLength: max, value });
+          fields.push(box);
+          return mk("label", { className: "a2ui-field" }, mk("span", { className: "a2ui-text a2ui-caption", textContent: c.label }), box);
+        }
         case "Text": return textNode(c);
         case "Button": {
           const event = c.action && c.action.event;
@@ -93,7 +127,7 @@
             for (const x of buttons) x.disabled = true;
             b.setAttribute("aria-busy", "true");
             try {
-              await onAction?.({ version: VERSION, action: { name: event.name, surfaceId: surface.surfaceId, sourceComponentId: c.id, timestamp: new Date().toISOString(), context: event.context && typeof event.context === "object" ? { ...event.context } : {} } });
+              await onAction?.({ version: VERSION, action: { name: event.name, surfaceId: surface.surfaceId, sourceComponentId: c.id, timestamp: new Date().toISOString(), context: { ...(event.context && typeof event.context === "object" ? event.context : {}), ...(fields.length ? { fields: Object.fromEntries(fields.map((f) => [f.name, String(f.value)])) } : {}) } } });
             } finally {
               b.removeAttribute("aria-busy");
               // Still on the page: the action did not replace the surface, so it can be tried again.

@@ -23,6 +23,7 @@ import type { Card, CardState, StoredCall, Thread, ThreadMessage, Threads } from
 import { calendarResultsOf } from "./calendar-results.ts";
 import type { CalendarEnv, CalendarResult } from "./calendar-results.ts";
 import { emailViewOf } from "./email-results.ts";
+import { calendarSurface, emailSurface, labelsAddedSurface } from "./result-surfaces.ts";
 import type { EmailEnv, EmailResult, LabelsAdded } from "./email-results.ts";
 import { placeSettledCards, taskProvenanceOf, withoutDiagnostics, withoutPrivilegedCards, type TaskProvenance } from "./post-details.ts";
 
@@ -67,7 +68,7 @@ export type Live = { source: "jobs" | "ops-admin" | "ops-sys" | "workspace" | "w
 // `details`: a settled card the page draws only inside its post's Details disclosure (admin role only; src/post-details.ts placeSettledCards).
 export type CardView = Card & { live?: Live; a2ui?: A2uiMessage; details?: true };
 // `galleries`: the message's stored galleries resolved for the page now (docs/photo-recall.md); the stored refs themselves are not sent.
-export type MessageView = Omit<ThreadMessage, "calls" | "gallery" | "memory"> & { calls?: (Omit<StoredCall, "output"> & { outputChars: number })[]; memory?: string[]; galleries?: GalleryView[]; email?: EmailResult[]; labelsAdded?: LabelsAdded; calendar?: CalendarResult[]; redacted?: "task-execution"; task?: TaskProvenance };
+export type MessageView = Omit<ThreadMessage, "calls" | "gallery" | "memory"> & { calls?: (Omit<StoredCall, "output"> & { outputChars: number })[]; memory?: string[]; galleries?: GalleryView[]; surfaces?: A2uiMessage[]; email?: EmailResult[]; labelsAdded?: LabelsAdded; calendar?: CalendarResult[]; redacted?: "task-execution"; task?: TaskProvenance };
 // summaryUnusable: a summary is stored but has no usable text, so it is not used and the full thread is sent instead.
 export type ThreadView = Omit<Thread, "messages" | "cards"> & { messages: MessageView[]; cards: CardView[]; busy: boolean; summaryUnusable?: true; diagnostics: boolean };
 
@@ -200,7 +201,9 @@ export function threadService(d: {
       // links, for everyone who sees the reply (src/email-results.ts emailViewOf).
       const { email, labelsAdded } = env ? emailViewOf(calls, m.cards?.length ? t.cards.filter((c) => m.cards!.includes(c.id)) : [], env) : { email: [], labelsAdded: undefined };
       const calendar = d.calendar && m.role === "assistant" ? calendarResultsOf(calls, d.calendar) : [];
-      const v: MessageView = { ...m, ...(calls ? { calls: calls.map(({ output, ...c }) => ({ ...c, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}), ...(email.length ? { email } : {}), ...(labelsAdded ? { labelsAdded } : {}), ...(calendar.length ? { calendar } : {}), ...(task ? { task } : {}) };
+      // The same results as A2UI surfaces (src/result-surfaces.ts, docs/a2ui.md), for an interface that draws them from surfaces.
+      const surfaces = [...email.map((r) => emailSurface(r, { conversation: `thread:${id}`, message: m.id })), ...(labelsAdded ? [labelsAddedSurface(labelsAdded, m.id)] : []), ...calendar.map(calendarSurface)];
+      const v: MessageView = { ...m, ...(calls ? { calls: calls.map(({ output, ...c }) => ({ ...c, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}), ...(email.length ? { email } : {}), ...(labelsAdded ? { labelsAdded } : {}), ...(surfaces.length ? { surfaces } : {}), ...(calendar.length ? { calendar } : {}), ...(task ? { task } : {}) };
       return d.diagnostics === false ? withoutDiagnostics(v) : v;
     });
     // `a2ui`: the card as an A2UI v1.0 surface (src/a2ui.ts, docs/confirmations.md), built from the stored card at view time.

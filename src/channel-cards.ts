@@ -1,4 +1,6 @@
-import { A2UI_CANCEL, A2UI_CONFIRM, type A2uiComponent, type A2uiMessage } from "./a2ui.ts";
+import { A2UI_CANCEL, A2UI_CONFIRM, type A2uiMessage } from "./a2ui.ts";
+import { blocksOf } from "./a2ui-catalog.ts";
+import { cardText } from "./discord-a2ui.ts";
 import type { Card, CardKind } from "./threads.ts";
 
 // Cards in a chat channel (Discord, docs/discord.md "Confirmations"). The channel shows the same card the page shows, from the same
@@ -38,48 +40,17 @@ function shownWhole(c: Card): boolean {
   return parts.every((p) => p.length <= CHANNEL_FIELD_MAX) && (c.summary ?? "").length <= 300 && Object.keys(c.display ?? {}).length <= 24 && (c.warnings ?? []).length <= 8;
 }
 
-// Flattens a card's A2UI surface into channel text, in the surface's own order. Text is already Markdown with record values escaped
-// (src/a2ui.ts `plain`); a detail row becomes "> **Label:** value"; buttons are collected, never written as text.
+// A card's A2UI surface as channel text and buttons, in the surface's own order, through the shared block list (src/a2ui-catalog.ts
+// blocksOf) and the channel renderer (src/discord-a2ui.ts). Buttons are collected, never written as text.
 export function channelCard(c: Card, surface: A2uiMessage): ChannelCard {
-  const byId = new Map(surface.createSurface.components.map((x) => [x.id, x]));
-  const lines: string[] = [];
+  const drawn = blocksOf(surface);
+  const text = cardText(drawn.blocks);
   const buttons: ChannelButton[] = [];
-  const seen = new Set<string>();
-  const textOf = (id: unknown): string => {
-    const t = typeof id === "string" ? byId.get(id) : undefined;
-    return t?.component === "Text" && typeof t.text === "string" ? t.text : "";
-  };
-  const walk = (id: unknown, depth: number, inList: boolean): void => {
-    const x: A2uiComponent | undefined = typeof id === "string" ? byId.get(id) : undefined;
-    if (!x || depth > 12 || seen.has(x.id)) return;
-    seen.add(x.id);
-    if (x.component === "Card") return walk(x.child, depth + 1, inList);
-    if (x.component === "List") return void (Array.isArray(x.children) ? x.children : []).forEach((k) => walk(k, depth + 1, true));
-    if (x.component === "Column" || x.component === "Row") {
-      const kids = Array.isArray(x.children) ? x.children : [];
-      // A detail row: a Column of a caption (the label) and its value.
-      const [a, b] = kids.map((k) => (typeof k === "string" ? byId.get(k) : undefined));
-      if (inList && kids.length === 2 && a?.component === "Text" && a.variant === "caption" && b?.component === "Text") {
-        lines.push(`> **${textOf(a.id)}:** ${textOf(b.id).replace(/\n/g, "\n> ")}`);
-        return;
-      }
-      return void kids.forEach((k) => walk(k, depth + 1, inList));
-    }
-    if (x.component === "Text") {
-      const t = textOf(x.id);
-      // The expiry caption and the question stay; a heading becomes a bold line (Discord headings are large).
-      if (t) lines.push(/^#{1,5} /.test(t) ? `**${t.replace(/^#{1,5} /, "")}**` : x.variant === "caption" ? `-# ${t}` : t);
-      return;
-    }
-    if (x.component === "Button") {
-      const event = (x.action as { event?: { name?: unknown } } | undefined)?.event;
-      const verb = event?.name === A2UI_CONFIRM ? "confirm" : event?.name === A2UI_CANCEL ? "cancel" : undefined;
-      const label = textOf(x.child).slice(0, 80);
-      if (verb && label && !buttons.some((b) => b.verb === verb)) buttons.push({ label, style: x.variant === "primary" ? "primary" : "secondary", verb });
-    }
-  };
-  walk("root", 0, false);
-  const text = lines.join("\n");
+  for (const b of drawn.buttons) {
+    const verb = b.event.name === A2UI_CONFIRM ? "confirm" : b.event.name === A2UI_CANCEL ? "cancel" : undefined;
+    const label = b.label.slice(0, 80);
+    if (verb && label && !buttons.some((x) => x.verb === verb)) buttons.push({ label, style: b.variant, verb });
+  }
   const waiting = c.state === "open";
   const here = waiting && CHANNEL_CONFIRMABLE.has(c.kind) && shownWhole(c) && text.length <= CHANNEL_TEXT_MAX && buttons.length === 2;
   return { id: c.id, kind: c.kind, text: text.slice(0, CHANNEL_TEXT_MAX), buttons: here ? buttons : [] };

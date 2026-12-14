@@ -250,6 +250,8 @@ async function open(hash: string, o: { cards?: "classic" | "a2ui"; width?: numbe
   if (o.cards) await context.addInitScript((v: string) => { try { localStorage.setItem("orbit.cards", v); } catch { /* none */ } }, o.cards);
   page = await context.newPage();
   page.on("pageerror", (e: Error) => { throw e; });
+  // These checks are of the page's own result renderers; results are drawn from A2UI surfaces by default (docs/a2ui.md).
+  await page.addInitScript(() => { try { localStorage.setItem("orbit.results", "classic"); } catch { /* none */ } });
   await page.goto(`${base}${hash}`);
   const sel = hash.startsWith("#chat") ? "#log" : "#alog";
   await page.waitForFunction((s: string) => document.querySelectorAll(`${s} .msg`).length >= 2, sel);

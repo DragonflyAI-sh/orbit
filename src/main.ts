@@ -399,9 +399,10 @@ buildServer({
   channels: {
     describe: "config" in discordSel ? `Web chat at /, and Discord channel ${discordSel.config.channelId} for the owner (turns in the Assistant conversation).` : "off" in discordSel ? undefined : `Web chat at /. ${discordSel.invalid}`,
     // Turns typed in the web app or the mobile app are shown in the Discord channel too, unless the instance says no (discord.mirrorWeb).
+    cardChanged: (cardId: string) => discord?.cardChanged(cardId),
     ...(discordPrefs.mirrorWeb ? { mirror: (start: Parameters<DiscordChannel["mirror"]>[0]) => discord?.mirror(start) } : {}),
     onTurn: (turn, decide) => {
-      if ("config" in discordSel) discord = discordChannel(discordSel.config, turn, { webUrl: discordUrl, name: PERSONA.name, decide, notifications: () => notify.current().map((n) => ({ text: personaModelText(n.text), urgent: n.urgent, createdAt: n.createdAt })) });
+      if ("config" in discordSel) discord = discordChannel(discordSel.config, turn, { webUrl: discordUrl, name: PERSONA.name, decide, cardStore: jsonStore<Record<string, string>>(stateDir, "discord-cards", {}), notifications: () => notify.current().map((n) => ({ text: personaModelText(n.text), urgent: n.urgent, createdAt: n.createdAt })) });
     },
   },
   model,

@@ -151,6 +151,13 @@ export function gcalDateLink(day: string, view: "day" | "week"): CalendarLink | 
   return { kind: view, url, label, hint: "Opens that date in Google Calendar, in the Google account your browser uses by default. It does not open a specific event." };
 }
 
+// A plan's When line from wall-clock values, in the format the plan itself uses: "Thu, Dec 10, 11:30 AM – 12:30 PM".
+export function planWhen(date: string, startTime: string, endTime: string): string | undefined {
+  if (!isDay(date) || !/^\d{2}:\d{2}$/.test(startTime) || !/^\d{2}:\d{2}$/.test(endTime)) return undefined;
+  const t = (hm: string) => fmt("UTC", { hour: "numeric", minute: "2-digit" }).format(new Date(`1970-01-01T${hm}:00Z`));
+  return `${dayLabel(date)}, ${t(startTime)} – ${t(endTime)}`;
+}
+
 // Google Calendar's new-event form, for the owner to review and save there. Only the title, the wall-clock start and end and the
 // time zone are passed: no guests (no invitation can follow from the link alone), no place, no description.
 export function gcalHandoffLink(o: { title: string; date: string; startTime: string; endTime: string; zone: string }): CalendarLink | undefined {
