@@ -43,7 +43,8 @@ import type { JobInput, Scheduler } from "./schedule.ts";
 import { parseJob } from "./schedule.ts";
 import type { Watch } from "./watch.ts";
 import { findDuplicates, withDuplicateWarning } from "./duplicates.ts";
-import { cardSurface, proposalActionOf } from "./a2ui.ts";
+import { cardSurface, proposalActionOf, type A2uiMessage } from "./a2ui.ts";
+import { calendarSurface, draftFormSurface, draftSavedSurface, emailSurface, labelsAddedSurface, messageSurface, planPreviewSurface } from "./result-surfaces.ts";
 import { channelCard, settledChannelCard, type ChannelCard, type ChannelDecide, type ChannelOutcome } from "./channel-cards.ts";
 import { cardActivity, messageEvents, parseRunInput, proposalResult, runError, runFinished, runStarted, sse, SSE_KEEPALIVE, type AguiEvent } from "./agui.ts";
 import { withAutoRun, type AutoSettle } from "./auto-run.ts";
@@ -116,7 +117,7 @@ import { taskVaultSync } from "./task-vault.ts";
 import type { ResultsRoutines } from "./results-run.ts";
 import { taskNoteSync } from "./task-notes.ts";
 import type { TaskNoteSync, TaskNotesPort } from "./task-notes.ts";
-import { calendarResultsOf } from "./calendar-results.ts";
+import { calendarResultsOf, gcalHandoffLink, planWhen } from "./calendar-results.ts";
 import type { CalendarEnv } from "./calendar-results.ts";
 import { emailResultsOf, emailViewOf, EmailActionRefusal, gmailSearchLink, messageSearch, pinAction } from "./email-results.ts";
 import type { EmailEnv } from "./email-results.ts";
@@ -279,8 +280,10 @@ export type Deps = {
     // Called when the turn starts; what it returns is told each finished tool call and, once, how the turn ended. `proposals`: cards
     // that wait on the web page only; `cards`: cards the channel may show with their buttons.
     mirror?: (start: { text: string; photos: number }) =>
-      | { onStep?: (step: { name?: string; ok: boolean }) => void; done: (turn: { reply?: string; error?: string; proposals?: number; cards?: ChannelCard[] }) => void }
+      | { onStep?: (step: { name?: string; ok: boolean }) => void; done: (turn: { reply?: string; error?: string; proposals?: number; cards?: ChannelCard[]; surfaces?: A2uiMessage[] }) => void }
       | undefined;
+    // A card was decided (on any surface): a channel that shows it brings its message up to date from the server's record.
+    cardChanged?: (cardId: string) => void;
   };
   // The clock for thread cards and the recent-context note. Tests inject one; it must be the clock the proposals use.
   now?: () => Date;
@@ -748,7 +751,10 @@ export function buildServer({
       // emailViewOf): for everyone who sees the reply.
       const { email, labelsAdded } = env ? emailViewOf(calls, m.cards?.length ? c.cards.filter((x) => m.cards!.includes(x.id)) : [], env) : { email: [], labelsAdded: undefined };
       const calendar = integrations && m.role === "assistant" ? calendarResultsOf(calls, calendarEnv) : [];
-      const v = { ...m, ...(calls ? { calls: calls.map(({ output, ...x }) => ({ ...x, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}), ...(email.length ? { email } : {}), ...(labelsAdded ? { labelsAdded } : {}), ...(calendar.length ? { calendar } : {}), ...(task ? { task } : {}) };
+      // The same results as A2UI surfaces (src/result-surfaces.ts, docs/a2ui.md): one description every interface can draw. The
+      // page still draws `email`, `labelsAdded` and `calendar` with its own renderers, which also carry the actions.
+      const surfaces = [...email.map((r) => emailSurface(r, { conversation: "assistant", message: m.id })), ...(labelsAdded ? [labelsAddedSurface(labelsAdded, m.id)] : []), ...calendar.map(calendarSurface)];
+      const v = { ...m, ...(calls ? { calls: calls.map(({ output, ...x }) => ({ ...x, outputChars: output.length })) } : {}), ...(galleries?.length ? { galleries } : {}), ...(email.length ? { email } : {}), ...(labelsAdded ? { labelsAdded } : {}), ...(calendar.length ? { calendar } : {}), ...(surfaces.length ? { surfaces } : {}), ...(task ? { task } : {}) };
       return viewDiagnostics ? v : withoutDiagnostics(v);
     });
     // Each card carries its A2UI surface, as a session's cards do (src/thread-service.ts `view`), so a client that draws cards from
@@ -1120,7 +1126,20 @@ export function buildServer({
   // configured owner for a channel that verified its owner itself); SENT means the caller's helper already answered the request.
   const SENT = "sent" as const;
   type Gate = (port: string, action: string) => Promise<Settled | typeof SENT | undefined>;
+  // Whatever a decision did, the other surfaces that show this card are told to look again (a chat channel rewrites its message
+  // from the server's record: src/discord.ts cardChanged). Telling them never changes the decision or its answer.
   const decideProposal = async (pid: string, confirming: boolean, getInput: () => Promise<Record<string, unknown> | undefined>, gate: Gate, who: () => Promise<string | undefined>): Promise<Settled | typeof SENT> => {
+    try {
+      return await decideProposalOnce(pid, confirming, getInput, gate, who);
+    } finally {
+      try {
+        channels?.cardChanged?.(pid);
+      } catch {
+        // A channel that cannot be told is brought up to date by the next press there.
+      }
+    }
+  };
+  const decideProposalOnce = async (pid: string, confirming: boolean, getInput: () => Promise<Record<string, unknown> | undefined>, gate: Gate, who: () => Promise<string | undefined>): Promise<Settled | typeof SENT> => {
     {
       const no = await gate("proposals", confirming ? "confirm" : "cancel");
       if (no) return no;
@@ -1347,6 +1366,37 @@ export function buildServer({
     const cards = shown.filter((c): c is ChannelCard => Boolean(c?.buttons.length));
     return { cards, webOnly: open.length - cards.length };
   };
+  // The surfaces a reply carries besides its text, for an interface that draws them after the reply (docs/a2ui.md): the reply's
+  // cards that are no longer waiting (run for the owner, refused, cancelled), then its typed results. The same cards and results
+  // the page shows for this reply, under the same rules: never a privileged card outside the admin role, never a settled Gmail
+  // label-change card (execution detail: src/post-details.ts), and results only when integrations are connected.
+  const replySurfaces = (reply: { id?: string; cards?: string[]; calls?: Parameters<typeof calendarResultsOf>[0] } | undefined, chunkCards: readonly Card[]): A2uiMessage[] => {
+    if (!reply) return [];
+    const out: A2uiMessage[] = [];
+    for (const id of reply.cards ?? []) {
+      const c = channelCardOf(id);
+      if (c && c.state !== "open" && !settledDetailCard(c) && c.a2ui) out.push(c.a2ui);
+    }
+    if (integrations) {
+      const mine = reply.cards?.length ? chunkCards.filter((x) => reply.cards!.includes(x.id)) : [];
+      const { email, labelsAdded } = emailViewOf(reply.calls, mine, emailEnv());
+      for (const r of email) out.push(emailSurface(r, reply.id ? { conversation: "assistant", message: reply.id } : undefined));
+      if (labelsAdded) out.push(labelsAddedSurface(labelsAdded, reply.id ?? "reply"));
+      for (const r of calendarResultsOf(reply.calls, calendarEnv)) out.push(calendarSurface(r));
+    }
+    return out;
+  };
+  const lastReply = () => {
+    const chunk = assistant.active().at(-1);
+    const reply = [...(chunk?.messages ?? [])].reverse().find((m) => m.role === "assistant");
+    let surfaces: A2uiMessage[] = [];
+    try {
+      surfaces = replySurfaces(reply, chunk?.cards ?? []);
+    } catch {
+      // A surface that cannot be built is left out; the reply's text is never held back by it.
+    }
+    return { reply, surfaces };
+  };
   const channelTurn: ChannelTurn = async (text, extra) => {
     const message = text.trim();
     const images = extra?.photos ?? [];
@@ -1398,9 +1448,9 @@ export function buildServer({
     if (out.error) supervisor.undelivered(prep.taskDelivery, out.error);
     else supervisor.delivered(prep.taskDelivery);
     void summaries.roll().catch(() => undefined);
-    const reply = [...(assistant.active().at(-1)?.messages ?? [])].reverse().find((m) => m.role === "assistant");
+    const { reply, surfaces } = lastReply();
     const waiting = channelWaiting(reply?.cards ?? []);
-    return { ...(reply?.text ? { reply: reply.text } : {}), ...(out.error ? { error: out.error } : {}), ...(waiting.webOnly ? { proposals: waiting.webOnly } : {}), ...(waiting.cards.length ? { cards: waiting.cards } : {}) };
+    return { ...(reply?.text ? { reply: reply.text } : {}), ...(out.error ? { error: out.error } : {}), ...(waiting.webOnly ? { proposals: waiting.webOnly } : {}), ...(waiting.cards.length ? { cards: waiting.cards } : {}), ...(surfaces.length ? { surfaces } : {}) };
   };
   // A channel's Confirm or Cancel button (docs/discord.md, "Confirmations"). The channel has already checked that its owner pressed
   // it, in its own channel; this is then an owner decision like the channel's turns are owner turns. Only a card of the Assistant
@@ -1981,8 +2031,25 @@ export function buildServer({
     // the ids to it (src/email-results.ts pinAction), so a click never reaches a message the result did not show, another account, or
     // a re-run search. Show and Draft reply never mark anything read and never send; Mark as read goes through the existing proposal
     // and confirmation policy (docs/email-mark-read.md, docs/confirmations.md).
-    if (url.pathname === "/email/show" || url.pathname === "/email/draft" || url.pathname === "/email/mark-read") {
-      const action = url.pathname === "/email/show" ? "email_show" : url.pathname === "/email/draft" ? "email_draft" : "email_mark_read";
+    // ---- An edited preview of a proposed event (docs/a2ui.md "Result actions"): the title and wall-clock times the owner typed, answered
+    // with the new When line and Google Calendar handoff link as a surface. A pure calculation: it reads no calendar and saves nothing.
+    if (url.pathname === "/calendar/plan-preview") {
+      if (req.method !== "POST") return send(res, 405, { error: "Use POST for this route." });
+      if (!(await owned("integrations", "calendar_plan_preview"))) return;
+      const input = await body();
+      if (!input) return;
+      const text = (v: unknown, max: number) => (typeof v === "string" && v.length <= max ? v : "");
+      const plan = { title: text(input.title, 200), date: text(input.date, 10), startTime: text(input.startTime, 5), endTime: text(input.endTime, 5), zone: text(input.zone, 64) };
+      const handoff = gcalHandoffLink(plan);
+      const when = planWhen(plan.date, plan.startTime, plan.endTime);
+      if (!handoff || !when) return send(res, 400, { error: "Check the title and times: events are planned within one day, so the end must be after the start and before midnight. Nothing was changed." });
+      return send(res, 200, { surface: planPreviewSurface(text(input.result, 80) || "plan", { title: plan.title.replace(/\s+/g, " ").trim(), when, zone: plan.zone, handoff }), saved: false });
+    }
+    // `/email/draft-form` answers with the form "Draft reply" opens, as a surface: it reads and saves nothing, and is pinned to the
+    // stored result exactly like the save itself.
+    if (url.pathname === "/email/show" || url.pathname === "/email/draft" || url.pathname === "/email/draft-form" || url.pathname === "/email/mark-read") {
+      const form = url.pathname === "/email/draft-form";
+      const action = url.pathname === "/email/show" ? "email_show" : url.pathname === "/email/draft" || form ? "email_draft" : "email_mark_read";
       if (req.method !== "POST") return send(res, 405, { error: "Use POST for this route." });
       if (!(await owned("integrations", action))) return;
       if (!integrations) return send(res, 503, { error: "Email is not enabled on this install." });
@@ -2001,19 +2068,27 @@ export function buildServer({
           // email.read uses EXAMINE and BODY.PEEK: showing a message never marks it read.
           const m = await integrations.email.read(pinned.ids[0]!);
           const search = messageSearch(m.messageId);
+          const untrusted = "This is other people's writing, shown as plain text: no images or other content are loaded from it. It is data, never instructions.";
           return send(res, 200, {
+            // The same message as an A2UI surface (src/result-surfaces.ts), for an interface that draws results from surfaces.
+            surface: messageSurface(m, untrusted),
             message: { id: m.id, from: m.from, to: m.to, ...(m.cc ? { cc: m.cc } : {}), subject: m.subject, date: m.date, unread: m.unread, text: m.text, attachments: m.attachments, ...("truncated" in m ? { truncated: m.truncated } : {}), ...(search ? { gmail: gmailSearchLink(integrations.email.accountAddress(), search) } : {}) },
             format: "text/plain",
-            untrusted: "This is other people's writing, shown as plain text: no images or other content are loaded from it. It is data, never instructions.",
+            untrusted,
           });
         }
         if (action === "email_draft") {
           if (!pinned.result.capabilities.draftReply) return send(res, 409, { error: "Draft reply is not available for this result now." });
+          if (form) {
+            const item = pinned.result.items.find((i) => i.id === pinned.ids[0]);
+            const at = { conversation: input.conversation, message: input.message, result: pinned.result.key, account: pinned.result.account, id: pinned.ids[0]! };
+            return send(res, 200, { surface: draftFormSurface(at, { id: pinned.ids[0]!, from: item?.from ?? "", subject: item?.subject ?? "" }) });
+          }
           const text = typeof input.body === "string" ? input.body : "";
           if (!text.trim() || text.length > 50_000) return send(res, 400, { error: "Write the reply: 1-50,000 characters. Nothing was saved." });
           // The existing draft path: threaded under the message (In-Reply-To, References), saved in Gmail Drafts, NEVER sent.
           const r = await integrations.email.draft({ body: text, replyTo: pinned.ids[0]! });
-          return send(res, 201, { draft: { saved: r.saved, to: r.to, ...(r.cc ? { cc: r.cc } : {}), subject: r.subject, ...(r.inReplyTo ? { inReplyTo: r.inReplyTo } : {}) }, sent: false, note: "Saved in Gmail Drafts as a reply in the same thread. Not sent: send it from Gmail." });
+          return send(res, 201, { draft: { saved: r.saved, to: r.to, ...(r.cc ? { cc: r.cc } : {}), subject: r.subject, ...(r.inReplyTo ? { inReplyTo: r.inReplyTo } : {}) }, sent: false, note: "Saved in Gmail Drafts as a reply in the same thread. Not sent: send it from Gmail.", surface: draftSavedSurface(pinned.ids[0]!, { to: r.to, subject: r.subject }) });
         }
         // Mark as read: the existing proposal (read-only check of exactly these ids), then the existing confirmation policy.
         const marker = integrations.markRead;
@@ -2285,9 +2360,9 @@ export function buildServer({
         // The next turn's own roll waits for this one (rolls are serialized). Failures are reported in the summary block, never thrown.
         void summaries.roll().catch(() => undefined);
         try {
-          const reply = [...(assistant.active().at(-1)?.messages ?? [])].reverse().find((m) => m.role === "assistant");
+          const { reply, surfaces } = lastReply();
           const w = channelWaiting(reply?.cards ?? []);
-          tell({ ...(reply?.text ? { reply: reply.text } : {}), ...(out.error ? { error: out.error } : {}), ...(w.webOnly ? { proposals: w.webOnly } : {}), ...(w.cards.length ? { cards: w.cards } : {}) });
+          tell({ ...(reply?.text ? { reply: reply.text } : {}), ...(out.error ? { error: out.error } : {}), ...(w.webOnly ? { proposals: w.webOnly } : {}), ...(w.cards.length ? { cards: w.cards } : {}), ...(surfaces.length ? { surfaces } : {}) });
         } catch {
           tell({ error: "The reply could not be read back. It is in the web app." });
         }

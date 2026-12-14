@@ -550,6 +550,8 @@ test("web card: shows the exact labels to create and messages as text (no markup
   const page = await browser.newPage({ viewport: { width: 900, height: 700 } });
   try {
     await page.addInitScript(`localStorage.setItem("orbit.thread", ${JSON.stringify(t.id)})`);
+    // These checks are of the page's own result renderers; results are drawn from A2UI surfaces by default (docs/a2ui.md).
+    await page.addInitScript(() => { try { localStorage.setItem("orbit.results", "classic"); } catch { /* none */ } });
     await page.goto(`${base}sessions`);
     // The card is drawn from its description (the default; docs/confirmations.md): a title, the summary, the note that nothing has
     // happened yet, and every detail row shown while it waits.

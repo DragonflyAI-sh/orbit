@@ -16,6 +16,7 @@ import type { EmailAccount } from "../src/email.ts";
 import { emailSender } from "../src/email-send.ts";
 import { integrationStore } from "../src/integrations.ts";
 import { jsonStore } from "../src/store.ts";
+import { confirmPolicy, parseAutoConfirm } from "../src/confirm-policy.ts";
 import { fakeSmtp } from "./helpers/fake-smtp.ts";
 import type { FakeSmtpOptions } from "./helpers/fake-smtp.ts";
 
@@ -74,7 +75,9 @@ async function mailbox(dir: string, smtpOpts: Partial<FakeSmtpOptions> = {}) {
   return { smtp, store, account, mail };
 }
 
-async function stack(steps: Parameters<typeof scripted>[0], o: { admin?: boolean; email?: Partial<FakeSmtpOptions>; failPatch?: boolean; failCallback?: boolean } = {}) {
+async function stack(steps: Parameters<typeof scripted>[0], o: { admin?: boolean; email?: Partial<FakeSmtpOptions>; failPatch?: boolean; failCallback?: boolean; sync?: boolean; auto?: boolean } = {}) {
+  // Which message shows which card, as main.ts keeps it on disk: it outlives a restart of the channel.
+  const cardIds: { v: Record<string, string> } = { v: {} };
   const hooks: { turn?: ChannelTurn; decide?: ChannelDecide } = {};
   const dir = mkdtempSync(join(tmpdir(), "discord-cards-"));
   const box = o.email ? await mailbox(dir, o.email) : undefined;
@@ -86,7 +89,7 @@ async function stack(steps: Parameters<typeof scripted>[0], o: { admin?: boolean
     extra: ({ proposals }) => {
       if (box) sender = emailSender({ account: box.account, store: box.store, mail: box.mail, proposals, ledger: jsonStore(dir, "email-send", []), instance: "orbit", owner: OWNER, connect: box.smtp.connect, deadlineMs: 1500, log: () => {} });
       const integrations = box ? { integrations: { store: box.store, calendar: { status: () => ({ port: "calendar", state: "mock", impl: "none", detail: "", verifiedAt: "" }), problems: () => new Map() } as never, email: box.mail, send: sender } } : {};
-      return { assistantDir: join(dir, "assistant"), channels: { onTurn: (turn: ChannelTurn, decide: ChannelDecide) => ((hooks.turn = turn), (hooks.decide = decide)) }, ...integrations };
+      return { assistantDir: join(dir, "assistant"), channels: { onTurn: (turn: ChannelTurn, decide: ChannelDecide) => ((hooks.turn = turn), (hooks.decide = decide)), ...(o.sync ? { cardChanged: (id: string) => ch?.cardChanged(id) } : {}) }, ...(o.auto ? { confirmations: confirmPolicy({ config: parseAutoConfirm({}), store: jsonStore(undefined, "auto-dc", { launches: [] as string[] }) }) } : {}), ...integrations };
     },
   });
   if (sender) await sender.enable(MAIL_USER, OWNER);
@@ -131,7 +134,7 @@ async function stack(steps: Parameters<typeof scripted>[0], o: { admin?: boolean
   let ws: any;
   const openChannel = async () => {
     const had = sockets.length;
-    ch = discordChannel({ token: "tok", channelId: CHANNEL, ownerId: OWNER_ID }, hooks.turn!, { fetch: fakeFetch, WebSocket: FakeSocket as any, random: () => 0.5, log: () => undefined, webUrl: "https://orbit.example.test", decide: hooks.decide });
+    ch = discordChannel({ token: "tok", channelId: CHANNEL, ownerId: OWNER_ID }, hooks.turn!, { fetch: fakeFetch, WebSocket: FakeSocket as any, random: () => 0.5, log: () => undefined, webUrl: "https://orbit.example.test", decide: hooks.decide, cardStore: { read: () => cardIds.v, write: (v) => void (cardIds.v = v) } });
     ch.start();
     const opened = ch;
     closers.push(() => opened.stop());
@@ -532,5 +535,61 @@ test("a press naming a card that is not this conversation's is refused privately
   assert.match(refusal.data.content, /That card is not part of this conversation\. Nothing was done\./);
   assert.equal(s.patches().length, 0);
   assert.equal(s.smtp!.transactions.length, 0);
+  s.ch.stop();
+});
+
+// ---- one card on every surface (docs/a2ui.md) -------------------------------------------------------------------------------------------
+
+test("a card answered on the web page is brought up to date in the channel at once, even after a restart, and never decided again", async () => {
+  const s = await stack(LAUNCH, { sync: true });
+  await s.say("launch the exporter build");
+  const cardPost = s.posts()[1]!.body;
+  const [yes] = cardPost.components[0].components;
+  const id = String(yes.custom_id).split(":")[2]!;
+  // The channel restarts (an ORBIT restart): it remembers only which message shows which card.
+  await s.restart();
+  const digest = (s.x.proposals.peek(id) as { digest?: string } | undefined)?.digest;
+  const web = await s.x.api(`/chat/proposals/${id}/confirm`, "POST", { digest });
+  assert.ok(web.status < 300, JSON.stringify(web.data).slice(0, 200));
+  await s.ch.idle();
+  assert.equal(s.x.fired.length, 1, "launched once, from the web page");
+  const patch = s.patches().at(-1)!;
+  assert.match(patch.path, new RegExp(`^/channels/${CHANNEL}/messages/posted-\\d+$`), "the card's own message, by the id Discord gave it");
+  assert.deepEqual(patch.body.components, [], "its buttons are gone without anyone pressing them");
+  assert.match(patch.body.content, /Job started\. You confirmed this/, "it reads as the settled card does on the page");
+  assert.doesNotMatch(patch.body.content, /Already|🔒/);
+  assert.equal(s.callbacks().length, 0, "nothing was pressed here");
+  // A press on a copy of the old buttons is answered privately from memory; nothing runs again.
+  await s.press(yes.custom_id);
+  assert.equal(s.callbacks().at(-1)!.body.data.flags, 64);
+  assert.equal(s.x.fired.length, 1);
+  assert.equal(s.patches().length, 1);
+  s.ch.stop();
+});
+
+test("a card answered in the channel is written once, by the press: the change notice adds no second edit", async () => {
+  const s = await stack(LAUNCH, { sync: true });
+  await s.say("launch the exporter build");
+  const cardPost = s.posts()[1]!.body;
+  await s.press(cardPost.components[0].components[0].custom_id, { components: cardPost.components });
+  await s.ch.idle();
+  assert.equal(s.x.fired.length, 1);
+  assert.equal(s.patches().length, 1, "only the press's own result");
+  assert.match(s.patches()[0]!.body.content, /✅ Done\./);
+  s.ch.stop();
+});
+
+test("an action that ran without a click shows its settled card in the channel after the reply, as the page does, with no buttons", async () => {
+  const s = await stack(LAUNCH, { auto: true });
+  await s.say("launch the exporter build");
+  assert.equal(s.x.fired.length, 1, "the policy started it without a card to press");
+  const posts = s.posts().map((p) => p.body);
+  assert.equal(posts.length, 2, "the reply, then the settled card");
+  assert.equal(posts[0]!.content, "It is waiting for you.");
+  assert.match(posts[1]!.content, /^\*\*Build in orbit\*\*\nRun a build in orbit: Build the garden sensor CSV exporter with tests\.\n/);
+  assert.match(posts[1]!.content, /Job started\. Done for you, no click needed/);
+  assert.equal(posts[1]!.components, undefined, "nothing to press");
+  assert.equal(posts[1]!.flags, 4096, "sent silently: the reply already notified");
+  assert.doesNotMatch(posts[1]!.content, /Brief:/, "details stay folded away, as on the page");
   s.ch.stop();
 });

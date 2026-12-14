@@ -535,3 +535,16 @@ test("server: the channel is told each finished tool call, with the tool's name 
   assert.equal(standard.out.reply, "Found it.");
   assert.deepEqual(standard.steps, [{ ok: true }], "a standard install's owner sees no tool details on the page, so none here either");
 });
+
+test("what a reply carries besides its text is drawn after it, one silent message per surface; a surface outside the catalog is not drawn", async () => {
+  const { labelsAddedSurface } = await import("../src/result-surfaces.ts");
+  const labels = labelsAddedSurface({ labels: [{ name: "Clients", count: 2 }], messages: 2 }, "r1");
+  const alien = { version: "1.0", createSurface: { surfaceId: "x", catalogId: "c", components: [{ id: "root", component: "Card", child: "f" }, { id: "f", component: "WebFrame", url: "https://x.example" }] } } as never;
+  const h = harness(async () => ({ reply: "Labelled.", surfaces: [labels, alien] }));
+  const ws = await h.ready();
+  h.message(ws, {}, 2);
+  await h.until(() => h.ch.handled() === 1);
+  await h.ch.idle();
+  assert.deepEqual(h.posts().map((p) => [p.body.content, p.body.flags]), [["Labelled.", undefined], ["**Labels added**\nAdded to 2 emails.\n**Clients**: 2", 4096]]);
+  h.ch.stop();
+});

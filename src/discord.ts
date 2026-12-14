@@ -18,6 +18,8 @@ import type { ChannelCard, ChannelDecide, ChannelOutcome } from "./channel-cards
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { discordMarkdown, splitDiscord } from "./discord-format.ts";
+import { surfaceText } from "./discord-a2ui.ts";
+import type { A2uiMessage } from "./a2ui.ts";
 import type { PortState, PortStatus } from "./ports.ts";
 import { notificationContent } from "./notify.ts";
 
@@ -47,7 +49,9 @@ const FATAL: Record<number, string> = {
 
 // `proposals`: cards that wait on the web page only. `cards`: cards the owner may answer here, shown with their buttons
 // (src/channel-cards.ts, docs/discord.md "Confirmations").
-export type ChannelTurnResult = { reply?: string; error?: string; busy?: boolean; proposals?: number; cards?: ChannelCard[] };
+// `surfaces`: what the reply carries besides its text (cards that are no longer waiting, typed results), as A2UI surfaces; the
+// channel draws each as one message after the reply (src/discord-a2ui.ts).
+export type ChannelTurnResult = { reply?: string; error?: string; busy?: boolean; proposals?: number; cards?: ChannelCard[]; surfaces?: A2uiMessage[] };
 // One finished tool call of the turn in progress. `name` is present only when the server lets this owner see tool details (the
 // admin role, as on the web page: src/post-details.ts); otherwise the channel shows a count and nothing else.
 export type ChannelStep = { name?: string; ok: boolean };
@@ -58,6 +62,9 @@ export type ChannelTurn = (text: string, extra?: { photos?: Buffer[]; onStep?: (
 export type ChannelNotice = { text: string; urgent: boolean; createdAt: string };
 
 export type DiscordConfig = { token: string; channelId: string; ownerId: string };
+// Which Discord message shows which card (card id -> message id), kept across restarts so a card answered on another surface
+// can still be brought up to date here. Only ids: nothing about the card itself.
+export type CardStore = { read(): Record<string, string>; write(v: Record<string, string>): void };
 // Settings that are not needed to run the channel (docs/discord.md, "Settings"). Unset means the default.
 export type DiscordSettings = { notifications?: "urgent" | "all" | "off"; notificationsChannelId?: string; mirrorWeb: boolean; problems: string[] };
 
@@ -117,7 +124,7 @@ export function discordChannel(
   turn: ChannelTurn,
   // `notifications`: what /notifications lists (absent: the command is not registered). `progressMs`: the shortest time between two
   // edits of the status message. `busyWaitMs` x `busyTries`: how long a message waits for a reply already running elsewhere.
-  o: { webUrl?: string; name?: string; decide?: ChannelDecide; notifications?: () => ChannelNotice[]; progressMs?: number; busyWaitMs?: number; busyTries?: number; mirrorMaxMs?: number } & Deps = {},
+  o: { webUrl?: string; name?: string; decide?: ChannelDecide; notifications?: () => ChannelNotice[]; progressMs?: number; busyWaitMs?: number; busyTries?: number; mirrorMaxMs?: number; cardStore?: CardStore } & Deps = {},
 ) {
   const http = o.fetch ?? fetch;
   const Socket = o.WebSocket ?? (globalThis.WebSocket as unknown as new (url: string) => WS);
@@ -214,6 +221,10 @@ export function discordChannel(
     if (!o.decide || card.buttons.length !== 2) return;
     const components = [{ type: 1, components: card.buttons.map((b) => ({ type: 2, style: b.style === "primary" ? 1 : 2, label: b.label.slice(0, 80), custom_id: `orbit:${b.verb}:${card.id}` })) }];
     const res = await rest("POST", `/channels/${config.channelId}/messages`, { content: `🔒 ${card.text}`.slice(0, MAX_CONTENT), allowed_mentions: { parse: [] }, components }).catch((e) => e as Error);
+    if (!(res instanceof Error) && res.ok) {
+      const id = ((await res.json().catch(() => ({}))) as { id?: unknown }).id;
+      if (typeof id === "string" && id) shows(card.id, id);
+    }
     if (res instanceof Error || !res.ok) {
       log("card_post_failed", { card: card.id, status: res instanceof Error ? res.message.slice(0, 120) : res.status });
       await post(`🔒 A confirmation is waiting, but it could not be shown here. Answer it on ${web}. Nothing has run yet.`);
@@ -227,6 +238,23 @@ export function discordChannel(
   // "already answered") and never reaches the server's decision code. When the decision is made, the message is rewritten with
   // what happened and loses its buttons. A failure to update Discord never runs the decision again: the result is posted as a new
   // message instead. Anyone but the owner, in any channel but this one, changes nothing.
+  // Where each card is shown, newest last, at most 300 (a card older than that is brought up to date by a press on it instead).
+  const shown = new Map<string, string>();
+  try {
+    for (const [k, v] of Object.entries(o.cardStore?.read() ?? {})) if (typeof v === "string" && /^[0-9a-f-]{36}$/.test(k)) shown.set(k, v);
+  } catch {
+    // An unreadable record only means older cards are not updated from elsewhere.
+  }
+  const shows = (cardId: string, messageId: string) => {
+    shown.delete(cardId);
+    shown.set(cardId, messageId);
+    while (shown.size > 300) shown.delete(shown.keys().next().value!);
+    try {
+      o.cardStore?.write(Object.fromEntries(shown));
+    } catch {
+      // Kept in memory for this run.
+    }
+  };
   const inFlight = new Set<string>();
   const answered = new Map<string, string>(); // card id -> the result line shown, for presses after it was answered
   const remember = (cardId: string, line: string) => {
@@ -562,6 +590,13 @@ export function discordChannel(
     const notes = p.notes?.() ?? [];
     if (notes.length) lines.push(`\n\n📎 ${notes.join(" ")}`);
     await post(lines.join(""), { replyTo: replyTo(), ...(p.silent ? { silent: true } : {}), ...rowFor(out) });
+    // What the reply carries besides its text, each as one silent message (the reply already notified): the same surfaces the page
+    // draws under it. A surface outside the catalog is not drawn at all.
+    for (const surface of (out.surfaces ?? []).slice(0, 8)) {
+      const text = surfaceText(surface);
+      if (text) await post(text, { silent: true });
+      else log("surface_not_drawn", { surface: String(surface?.createSurface?.surfaceId ?? "").slice(0, 60) });
+    }
     for (const card of out.cards ?? []) await postCard(card);
   }
 
@@ -850,6 +885,28 @@ export function discordChannel(
         })
         .catch((e) => log("mirror_failed", { detail: e instanceof Error ? e.message.slice(0, 200) : "error" }));
       return { onStep: (step) => (forward ? forward(step) : void early.push(step)), done: (r) => finish(r) };
+    },
+    // A card was decided somewhere (the web page, the app, here). If this channel shows it and did not decide it itself, its
+    // message is rewritten from the server's record: the stored outcome, and no buttons. Reads the record only; never decides.
+    cardChanged(cardId: string) {
+      const messageId = shown.get(cardId);
+      if (!messageId || !o.decide?.status || state === "down") return;
+      queue = queue
+        .then(async () => {
+          // This channel's own press writes its own result (pressed, above).
+          if (inFlight.has(cardId) || answered.has(cardId)) return;
+          const status = o.decide!.status!(cardId);
+          if (status.open || !status.settled) return;
+          const line = `${MARK[status.outcome ?? "failed"]} ${linked(status.text)}`;
+          // The settled card as the page shows it: its own text already says what happened ("You confirmed this", "Cancelled").
+          // A settled Gmail label-change card is one neutral line in a channel, so the stored outcome is added to it.
+          const synced = status.card && status.card.kind !== "email_labels" ? status.card.text : `${status.card ? `${status.card.text}\n\n` : ""}${line}`;
+          const res = await rest("PATCH", `/channels/${config.channelId}/messages/${messageId}`, { content: synced.slice(0, MAX_CONTENT), allowed_mentions: { parse: [] }, components: [] }).catch((e) => e as Error);
+          if (res instanceof Error || !res.ok) return log("card_sync_failed", { card: cardId, status: res instanceof Error ? res.message.slice(0, 120) : res.status });
+          remember(cardId, line);
+          log("card_synced", { card: cardId, outcome: status.outcome });
+        })
+        .catch((e) => log("card_sync_failed", { detail: e instanceof Error ? e.message.slice(0, 200) : "error" }));
     },
     // Tests: wait for queued turns and replies.
     idle: () => queue,

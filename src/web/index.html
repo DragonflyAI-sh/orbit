@@ -972,6 +972,13 @@
   .a2ui-text { line-height: 1.45; overflow-wrap: anywhere; white-space: pre-wrap; }
   .a2ui-caption { font-size: var(--text-sm); color: var(--muted); }
   .a2ui-divider { margin: 0; }
+  /* A result drawn from its A2UI surface (?results=a2ui): rows are plain blocks, each with its small supporting text and buttons. */
+  .a2ui-rows { display: flex; flex-direction: column; gap: var(--space-2); }
+  .a2ui-rows > .a2ui-column { gap: var(--space-1); }
+  .a2ui-field { display: flex; flex-direction: column; gap: var(--space-1); }
+  .a2ui-input { font: inherit; width: 100%; box-sizing: border-box; }
+  .a2ui-shown > .a2ui-card { margin-top: var(--space-2); }
+  .a2ui-result .a2ui-shown:empty, .a2ui-result .cardstate:empty { display: none; }
   .a2ui-list .a2ui-column { gap: 0; margin-top: var(--space-1); }
   .a2ui-button { width: auto; margin: 0; }
   .a2ui-button .a2ui-text { white-space: normal; }
@@ -2100,6 +2107,77 @@
     if (want === "a2ui" || want === "classic") localStorage.setItem("orbit.cards", want);
   } catch {}
   const a2uiCards = () => { if (!window.A2UI) return false; try { return localStorage.getItem("orbit.cards") !== "classic"; } catch { return true; } };
+  // Results (email, labels added, calendar) are drawn from their A2UI surfaces (docs/a2ui.md): the same description a channel
+  // draws, so a result reads the same everywhere. That is the default. Opening the page once with ?results=classic goes back to
+  // the page's own result renderers in this browser (?results=a2ui returns to the default); they also draw a reply that carries
+  // no surfaces, or every result when a2ui.js did not load.
+  try {
+    const want = new URLSearchParams(location.search).get("results");
+    if (want === "a2ui" || want === "classic") localStorage.setItem("orbit.results", want);
+  } catch {}
+  const a2uiResults = () => { if (!window.A2UI) return false; try { return localStorage.getItem("orbit.results") !== "classic"; } catch { return true; } };
+  // One result surface, with its actions (docs/a2ui.md "Result actions"). A button only names the stored result and its messages;
+  // each thing it can ask for goes to an owner-only route, where the server pins the ids to the stored result again. A surface
+  // opened by a button (a message, the reply form, an edited preview) is drawn under the result by the same code, with the same
+  // handler, so its own buttons work the same way.
+  const RESULT_ROUTES = { email_show: "/email/show", email_draft_form: "/email/draft-form", email_draft: "/email/draft", email_mark_read: "/email/mark-read", calendar_plan_preview: "/calendar/plan-preview" };
+  function renderA2uiResult(surface, conv) {
+    const status = el("div", { className: "cardstate", role: "status" });
+    const say = (text, bad) => { status.textContent = text || ""; status.classList.toggle("bad", Boolean(bad)); };
+    const shown = el("div", { className: "a2ui-shown" });
+    const post = async (path, body) => {
+      try {
+        const res = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+        let data = {};
+        try { data = await res.json(); } catch { /* not JSON */ }
+        return { ok: res.ok, status: res.status, data };
+      } catch { return { ok: false, status: 0, data: { error: "ORBIT could not be reached. Nothing was changed." } }; }
+    };
+    const open = (s) => { const drawn = s ? window.A2UI.render(s, act) : null; if (drawn) shown.replaceChildren(drawn); return Boolean(drawn); };
+    async function act(msg) {
+      const a = msg.action;
+      const c = a.context || {};
+      const fields = c.fields && typeof c.fields === "object" ? c.fields : {};
+      if (a.name === "surface_close") { shown.replaceChildren(); return say(""); }
+      const path = Object.prototype.hasOwnProperty.call(RESULT_ROUTES, a.name) ? RESULT_ROUTES[a.name] : "";
+      if (!path) return;
+      if (a.name === "calendar_plan_preview") {
+        const out = await post(path, { result: c.result, zone: c.zone, title: fields.title, date: fields.date, startTime: fields.startTime, endTime: fields.endTime });
+        if (!out.ok || !open(out.data.surface)) return say(out.data.error || "The preview could not be updated.", true);
+        return say("Preview updated. Nothing is saved.");
+      }
+      // Every email action names a result of this conversation.
+      if (c.conversation !== conv.id) return;
+      const ref = { conversation: c.conversation, message: c.message, result: c.result, account: c.account };
+      if (a.name === "email_show" || a.name === "email_draft_form") {
+        say(a.name === "email_show" ? "Reading the message (it stays unread)…" : "");
+        const out = await post(path, { ...ref, id: c.id });
+        if (!out.ok || !open(out.data.surface)) return say(out.data.error || "It could not be opened.", true);
+        if (a.name === "email_draft_form") { const box = shown.querySelector("textarea"); if (box) box.focus(); }
+        return say("");
+      }
+      if (a.name === "email_draft") {
+        const text = typeof fields.body === "string" ? fields.body : "";
+        if (!text.trim()) return say("Write the reply first. Nothing was saved.", true);
+        say("Saving the draft (it is never sent)…");
+        const out = await post(path, { ...ref, id: c.id, body: text });
+        if (!out.ok) return say(out.data.error || "The draft was not saved.", true);
+        open(out.data.surface);
+        return say("Draft saved. Not sent.");
+      }
+      say("Marking as read…");
+      const out = await post(path, { ...ref, ids: c.ids, scope: c.scope });
+      const d = out.data || {};
+      if (out.status === 202 && d.status === "pending-confirmation") say("Nothing has been marked yet: a confirmation card is waiting in this conversation.");
+      else if (d.status === "already-read") say(d.note || "Already read. Nothing was changed.");
+      else if (d.status === "done" || d.status === "failed") say((d.outcome && (d.outcome.note || d.outcome.error)) || (out.ok ? "Done." : "It did not complete."), !out.ok);
+      else return say(d.error || `It did not complete (HTTP ${out.status}). Nothing was changed.`, true);
+      conv.refresh();
+    }
+    const node = window.A2UI.render(surface, act);
+    if (!node) return null;
+    return el("section", { className: "a2ui-result" }, node, shown, status);
+  }
   function renderA2uiCard(card, after) {
     const problem = el("div", { className: "cardstate bad", role: "status" });
     const node = window.A2UI.render(card.a2ui, async (msg) => {
@@ -5084,12 +5162,20 @@
     parts.push({ key: "body", sig: JSON.stringify([markdown, markdown ? m.text : text]), build: () => (markdown ? renderMarkdown(m.text, mk) : mk("span", { className: "body" }, ...linkify(text, mk))) });
     parts.push(...photoParts(m, mk, photoUrl));
     parts.push(...galleryParts(m, mk, galleryBase));
+    // Results drawn from their A2UI surfaces (the default, docs/a2ui.md) take the place of the page's own result renderers below.
+    const fromSurfaces = typeof a2uiResults === "function" && a2uiResults() && conv && Array.isArray(m.surfaces) && m.surfaces.length;
+    if (fromSurfaces) {
+      for (const s of m.surfaces) {
+        const id = s && s.createSurface && typeof s.createSurface.surfaceId === "string" ? s.createSurface.surfaceId : "";
+        if (id) parts.push({ key: `surface:${id}`, sig: JSON.stringify(s), build: () => renderA2uiResult(s, conv) || mk("span") });
+      }
+    }
     // Typed email results (src/web/email.js): data from the reply's email tool calls, with their actions. Never inside Details.
     const emailUi = typeof globalThis !== "undefined" ? globalThis.orbitEmail : undefined;
-    if (emailUi && conv && ((Array.isArray(m.email) && m.email.length) || m.labelsAdded)) parts.push(...emailUi.parts(m, mk, conv));
+    if (!fromSurfaces && emailUi && conv && ((Array.isArray(m.email) && m.email.length) || m.labelsAdded)) parts.push(...emailUi.parts(m, mk, conv));
     // Typed calendar results (src/web/calendar.js): agenda, search, open times and proposed events. Read-only; never inside Details.
     const calendarUi = typeof globalThis !== "undefined" ? globalThis.orbitCalendar : undefined;
-    if (calendarUi && Array.isArray(m.calendar) && m.calendar.length) parts.push(...calendarUi.parts(m, mk));
+    if (!fromSurfaces && calendarUi && Array.isArray(m.calendar) && m.calendar.length) parts.push(...calendarUi.parts(m, mk));
     const mem = m.memory && m.memory.length ? ` · memory: ${m.memory.join(", ")}` : "";
     const failed = m.status === "error" || m.status === "interrupted";
     const tag = failed ? `${m.status}: ${m.error || ""}` : m.role === "assistant" && m.provenance ? `${m.provenance} · ${m.source}${mem}` : "";

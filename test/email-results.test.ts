@@ -322,6 +322,8 @@ test("page: the result card is outside Details, keyboard-usable at phone width; 
     const page = await browser.newPage({ viewport: { width: 375, height: 800 } });
     const errors: string[] = [];
     page.on("pageerror", (e: Error) => errors.push(e.message));
+    // These checks are of the page's own result renderers; results are drawn from A2UI surfaces by default (docs/a2ui.md).
+    await page.addInitScript(() => { try { localStorage.setItem("orbit.results", "classic"); } catch { /* none */ } });
     await page.goto(`${base}/sessions/${s.t.id}`);
     await page.waitForSelector(".emailres", { timeout: 10000 });
     // Not inside a Details disclosure; the tool calls and the task instructions are, closed.
@@ -362,4 +364,80 @@ test("page: the result card is outside Details, keyboard-usable at phone width; 
   } finally {
     await browser.close();
   }
+});
+
+// ---- the same result as an A2UI surface (docs/a2ui.md "Result actions") -------------------------------------------------------------
+
+test("server: the reply also carries the result as an A2UI surface whose buttons name exactly what the page's own renderer sends", async () => {
+  const { blocksOf, checkSurface } = await import("../src/a2ui-catalog.ts");
+  const s = await server();
+  const surface = s.reply.surfaces?.[0];
+  assert.ok(surface, "the reply carries surfaces next to the typed result");
+  assert.deepEqual(checkSurface(surface), []);
+  const { buttons } = blocksOf(surface);
+  // One Show per message, one Mark as read per unread message, and the group's own button: nothing else.
+  const show = buttons.filter((b) => b.event.name === "email_show");
+  const one = buttons.filter((b) => b.event.name === "email_mark_read" && b.event.context.scope === "one");
+  const all = buttons.filter((b) => b.event.name === "email_mark_read" && b.event.context.scope === "unread");
+  assert.equal(show.length, s.r.items.length);
+  assert.deepEqual(one.map((b) => (b.event.context.ids as string[])[0]).sort(), [...s.r.unreadIds].sort());
+  assert.equal(all.length, 1);
+  assert.deepEqual([...(all[0]!.event.context.ids as string[])].sort(), [...s.r.unreadIds].sort());
+  const draft = buttons.filter((b) => b.event.name === "email_draft_form");
+  assert.equal(draft.length, s.r.items.length, "one Draft reply per message");
+  assert.equal(buttons.length, show.length + draft.length + one.length + 1);
+  for (const b of buttons) assert.deepEqual({ conversation: b.event.context.conversation, message: b.event.context.message, result: b.event.context.result, account: b.event.context.account }, s.ref, "every button names this stored result");
+
+  // A Show button's context, sent as it is to the existing route: the same pinned, read-only answer, now with the message as a surface.
+  const press = show.find((b) => b.event.context.id === `${V}.102`)!;
+  const shown = await s.x.api("/email/show", "POST", press.event.context);
+  assert.equal(shown.status, 200, JSON.stringify(shown.data).slice(0, 300));
+  assert.deepEqual(checkSurface(shown.data.surface), []);
+  const text = blocksOf(shown.data.surface).blocks.map((b) => (b.t === "heading" || b.t === "text" || b.t === "caption" ? b.text : "")).join("\n");
+  assert.match(text, /Body 102\./);
+  assert.match(text, /Still unread: showing it did not mark it read/);
+  assert.equal(blocksOf(shown.data.surface).buttons.length, 0, "an opened message offers nothing to press");
+  assert.deepEqual(s.flags(102), [], "Show never marks read");
+  // A button's context cannot be bent to another message: the server pins ids to the stored result, as for the page's own buttons.
+  assert.equal((await s.x.api("/email/show", "POST", { ...press.event.context, id: `${V}.999` })).status, 409);
+});
+
+test("server: Draft reply through surfaces: the form is pinned to the stored result, and Save writes one Gmail draft that is never sent", async () => {
+  const { blocksOf, checkSurface } = await import("../src/a2ui-catalog.ts");
+  const s = await server();
+  const open = blocksOf(s.reply.surfaces[0]).buttons.find((b) => b.event.name === "email_draft_form" && b.event.context.id === `${V}.102`)!;
+  const form = await s.x.api("/email/draft-form", "POST", open.event.context);
+  assert.equal(form.status, 200, JSON.stringify(form.data).slice(0, 300));
+  assert.deepEqual(checkSurface(form.data.surface), []);
+  assert.deepEqual(s.imap.appends, [], "opening the form saves nothing");
+  const drawn = blocksOf(form.data.surface);
+  assert.deepEqual(drawn.blocks.flatMap((b) => (b.t === "field" ? [[b.name, b.multiline]] : [])), [["body", true]]);
+  const save = drawn.buttons.find((b) => b.event.name === "email_draft")!;
+  assert.deepEqual(save.event.context, { ...s.ref, id: `${V}.102` }, "the save names the same stored result and message the form was opened for");
+  // What the page sends when Save is pressed: the button's context, with the typed text.
+  const saved = await s.x.api("/email/draft", "POST", { ...save.event.context, body: "Thanks, see you then." });
+  assert.equal(saved.status, 201, JSON.stringify(saved.data).slice(0, 300));
+  assert.equal(saved.data.sent, false);
+  assert.deepEqual(checkSurface(saved.data.surface), []);
+  assert.match(blocksOf(saved.data.surface).blocks.map((b) => (b.t === "text" ? b.text : "")).join(""), /Saved in Gmail Drafts.*Not sent/);
+  assert.equal(s.imap.appends.length, 1, "one draft, appended to Drafts");
+  assert.equal((await s.x.api("/email/draft-form", "POST", { ...open.event.context, id: `${V}.999` })).status, 409, "a form for a message the result did not show is refused");
+  assert.equal((await s.x.api("/email/draft-form", "GET")).status, 405);
+});
+
+test("server: an edited event preview is a pure calculation: a new When line and handoff link, nothing saved, bad times refused", async () => {
+  const { blocksOf, checkSurface } = await import("../src/a2ui-catalog.ts");
+  const s = await server();
+  const good = { zone: "America/Los_Angeles", title: "Dentist", date: "2026-12-10", startTime: "11:30", endTime: "12:30" };
+  const ok = await s.x.api("/calendar/plan-preview", "POST", { ...good, result: "call-p", title: "  Dentist   visit " });
+  assert.equal(ok.status, 200, JSON.stringify(ok.data).slice(0, 300));
+  assert.equal(ok.data.saved, false);
+  assert.deepEqual(checkSurface(ok.data.surface), []);
+  const text = blocksOf(ok.data.surface).blocks.map((b) => (b.t === "heading" || b.t === "text" || b.t === "caption" ? b.text : "")).join("\n");
+  assert.ok(text.includes("**Dentist visit**"), text);
+  assert.ok(text.includes("Thu, Dec 10, 11:30 AM – 12:30 PM"), text);
+  assert.ok(text.includes("[Review in Google Calendar](https://calendar.google.com/calendar/render?action=TEMPLATE&text=Dentist+visit&dates=20261210T113000%2F20261210T123000&ctz=America%2FLos_Angeles)"), text);
+  for (const bad of [{ endTime: "11:00" }, { date: "tomorrow" }, { title: " " }, { zone: "Mars/Olympus" }]) assert.equal((await s.x.api("/calendar/plan-preview", "POST", { ...good, ...bad })).status, 400, JSON.stringify(bad));
+  s.x.caller.who = "someone-else@example.test";
+  assert.equal((await s.x.api("/calendar/plan-preview", "POST", good)).status, 403);
 });
