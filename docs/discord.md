@@ -27,7 +27,7 @@ An instance can take a Discord channel as a second front door to its **Assistant
 - **Web and app to Discord, as it happens.** When a turn starts on the web page or in the app, the channel shows your message at once, then "typing…", the same status message as for a Discord turn, and the reply when it is done, with its cards and buttons. All of it is sent silently: you are reading it where you typed it.
 - **Your message under your name.** A bot cannot post as a person, so your message goes through a webhook the bot keeps in the channel (named "<instance> conversation"), with your Discord display name and picture. It reads as your own message; Discord marks it "APP". The name and picture come from your last message in the channel, or from Discord's user lookup. This needs the **Manage Webhooks** permission for the bot in that channel. Without it the bot posts your text itself, as a quote, and logs `mirror_webhook_unavailable` once.
 - **A mirrored message never runs a turn.** Anything a webhook posts (`webhook_id` on the message), like anything a bot posts, is ignored by the bot whatever its author field says, so showing your message in the channel cannot start a second turn.
-- **Photos** sent on the web or in the app are counted under your message ("📷 2 photos"), not re-uploaded to Discord.
+- **Photos you send on the web or in the app.** By default they are counted under your message ("📷 2 photos") and not uploaded. With `discord.photos` set to `true` they are attached to your message in Discord, up to ten, under your name like the text. They are read from the instance's photo store only then, named by position (`photo-1.jpg`), and sent silently. A photo that cannot be attached is counted ("1 photo more in the web app"). Without the webhook the bot attaches them to its quote of your message; if Discord refuses the upload, the count is shown instead.
 - **Where a message was typed** is kept on the stored message as `origin` (`web` for the page and the app, which use the same route; `discord` for the channel). It is a record only; no surface displays it. Messages from before this change have none.
 - **Nothing starts a fresh conversation.** The Assistant conversation has no "new thread": older turns are rolled into summaries (docs/assistant.md), so context is kept without you managing it. There is no reset command in Discord.
 - **What is not shared.** Chat threads and task sessions of the web app are separate conversations and are never shown in Discord. Turns ORBIT starts itself (a supervisor wake) are not shown in the channel. A Discord thread under the channel, or a DM to the bot, is ignored.
@@ -59,7 +59,7 @@ Optional, in `persona.json` under `discord`, or by environment variable (which w
 | `notifications` / `ORBIT_DISCORD_NOTIFICATIONS` | `urgent`, `all`, `off` | `urgent` in the chat channel, `all` in a channel of their own |
 | `notificationsChannelId` / `ORBIT_DISCORD_NOTIFICATIONS_CHANNEL` | a channel id (string) the bot can post in | none: the chat channel |
 | `mirrorWeb` / `ORBIT_DISCORD_MIRROR_WEB` | `true` / `false` (`on` / `off` in the environment) | `true` |
-| `photos` / `ORBIT_DISCORD_PHOTOS` | `true` / `false` (`on` / `off` in the environment) | `false`: photos the assistant shows are not uploaded to Discord |
+| `photos` / `ORBIT_DISCORD_PHOTOS` | `true` / `false` (`on` / `off` in the environment) | `false`: neither photos the assistant shows nor photos you send on the web or app are uploaded to Discord |
 
 A bad value in `persona.json` stops startup with the reason, like the other persona settings; a bad environment value is logged (`discord_settings`) and ignored. The notify port's status line says which mode is in force and where notifications are posted.
 
@@ -73,6 +73,7 @@ Everything structured comes from one A2UI description per card or result, the sa
   - Each photo is read through the server at that moment, which checks again that the conversation may see it. One that is gone or no longer visible is left out and counted ("1 more in the web app.").
   - Files are named by position (`photo-1.jpg`); the caption is the alt text. No photo reference, title or path is in a name or in the text.
   - The message is silent and pings no one. If Discord refuses the upload (the bot needs Attach Files), the line is posted instead and `gallery_upload_failed` is logged.
+  - The same setting covers photos you send from the web or the app (see "One conversation on every surface").
   - Turning this on sends your stored photos to Discord, where they stay under Discord's terms and are visible to anyone who can read the channel. Deleting a photo in ORBIT does not delete a copy already posted there.
 - At most eight such messages follow one reply.
 

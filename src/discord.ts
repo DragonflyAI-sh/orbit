@@ -209,6 +209,22 @@ export function discordChannel(
     return true;
   }
 
+  // One message with JPEG files (multipart/form-data: the JSON as `payload_json`, each file as `files[n]`, named by position only).
+  const upload = async (path: string, payload: Record<string, unknown>, jpegs: Buffer[], attempt = 0): Promise<Response> => {
+    const form = new FormData();
+    form.set("payload_json", JSON.stringify(payload));
+    jpegs.forEach((bytes, i) => form.set(`files[${i}]`, new Blob([new Uint8Array(bytes)], { type: "image/jpeg" }), `photo-${i + 1}.jpg`));
+    const res = await http(`${API}${path}`, { method: "POST", headers: auth, body: form, signal: AbortSignal.timeout(60_000) });
+    if (res.status === 429 && attempt < 2) {
+      const after = Number((await res.json().catch(() => ({})))?.retry_after);
+      await new Promise((r) => later(r, Math.min(10_000, Math.max(250, Number.isFinite(after) ? after * 1000 : 1000))));
+      return upload(path, payload, jpegs, attempt + 1);
+    }
+    return res;
+  };
+  // Only what is really a JPEG of a sane size is ever sent on.
+  const isJpeg = (bytes: Buffer | undefined): bytes is Buffer => Boolean(bytes && bytes.length <= 8 * 1024 * 1024 && bytes[0] === 0xff && bytes[1] === 0xd8);
+
   // A gallery (docs/discord.md "Photos"): its text and, when this instance allows photos in the channel (discord.photos), the
   // photos themselves, uploaded with the message. Each photo is read through the server's hook, which re-authorizes its reference
   // under the conversation's own reach at that moment; one that cannot be read is left out and counted. Files are named by
@@ -225,24 +241,13 @@ export function discordChannel(
       } catch {
         bytes = undefined;
       }
-      // Only what is really a JPEG of a sane size is sent on.
-      if (bytes && bytes.length <= 8 * 1024 * 1024 && bytes[0] === 0xff && bytes[1] === 0xd8) files.push({ bytes, description: p.description });
+      if (isJpeg(bytes)) files.push({ bytes, description: p.description });
     }
     if (!files.length) return void (await elsewhere("The photos could not be read here; they are in the web app."));
     const missing = pictures.length - files.length;
     const content = `${text}${missing ? `\n-# ${missing} more in the web app.` : ""}`.slice(0, MAX_CONTENT);
-    const send = async (attempt = 0): Promise<Response> => {
-      const form = new FormData();
-      form.set("payload_json", JSON.stringify({ content, allowed_mentions: { parse: [] }, flags: SILENT, attachments: files.map((f, i) => ({ id: i, filename: `photo-${i + 1}.jpg`, ...(f.description ? { description: f.description.slice(0, 1024) } : {}) })) }));
-      files.forEach((f, i) => form.set(`files[${i}]`, new Blob([new Uint8Array(f.bytes)], { type: "image/jpeg" }), `photo-${i + 1}.jpg`));
-      const res = await http(`${API}/channels/${config.channelId}/messages`, { method: "POST", headers: auth, body: form, signal: AbortSignal.timeout(60_000) });
-      if (res.status === 429 && attempt < 2) {
-        const after = Number((await res.json().catch(() => ({})))?.retry_after);
-        await new Promise((r) => later(r, Math.min(10_000, Math.max(250, Number.isFinite(after) ? after * 1000 : 1000))));
-        return send(attempt + 1);
-      }
-      return res;
-    };
+    const attachments = files.map((f, i) => ({ id: i, filename: `photo-${i + 1}.jpg`, ...(f.description ? { description: f.description.slice(0, 1024) } : {}) }));
+    const send = () => upload(`/channels/${config.channelId}/messages`, { content, allowed_mentions: { parse: [] }, flags: SILENT, attachments }, files.map((f) => f.bytes));
     const res = await send().catch((e) => e as Error);
     if (res instanceof Error || !res.ok) {
       log("gallery_upload_failed", { photos: files.length, status: res instanceof Error ? res.message.slice(0, 120) : res.status });
@@ -827,19 +832,35 @@ export function discordChannel(
       return null;
     }
   }
-  async function postOwner(text: string, photos: number): Promise<void> {
-    const body = [text.trim(), photos ? `-# 📷 ${photos === 1 ? "1 photo" : `${photos} photos`}` : ""].filter(Boolean).join("\n") || "(empty message)";
+  // `images`: the photos the owner sent with the message on the other surface. They are read and uploaded with the message only
+  // when this instance allows photos in the channel (discord.photos); otherwise the message says how many there were, as before.
+  async function postOwner(text: string, photos: number, images?: () => Buffer[]): Promise<void> {
+    let jpegs: Buffer[] = [];
+    if (photos && o.photos && images) {
+      try {
+        jpegs = images().filter(isJpeg).slice(0, 10);
+      } catch {
+        jpegs = [];
+      }
+    }
+    // Photos that are not attached here are still counted, so the message never reads as if nothing was sent with it.
+    const unsent = photos - jpegs.length;
+    const body = [text.trim(), unsent > 0 ? `-# 📷 ${unsent === 1 ? "1 photo" : `${unsent} photos`}${jpegs.length ? " more" : ""}${o.photos && images ? " in the web app" : ""}` : ""].filter(Boolean).join("\n");
+    const attachments = jpegs.map((_b, i) => ({ id: i, filename: `photo-${i + 1}.jpg` }));
     const h = await ownerHook();
     if (h) {
       const who = await ownerProfile();
-      const parts = splitDiscord(body, MAX_CONTENT);
+      const parts = splitDiscord(body || (jpegs.length ? "" : "(empty message)"), MAX_CONTENT);
       let sent = 0;
-      for (const content of parts) {
-        const res = await rest("POST", `/webhooks/${h.id}/${h.token}?wait=true`, { content, ...who, allowed_mentions: { parse: [] }, flags: SILENT }).catch((e) => e as Error);
+      for (const [i, content] of parts.entries()) {
+        // The photos go with the first part, so they sit with the start of the message.
+        const withFiles = i === 0 && jpegs.length > 0;
+        const payload = { ...(content ? { content } : {}), ...who, allowed_mentions: { parse: [] }, flags: SILENT };
+        const res = await (withFiles ? upload(`/webhooks/${h.id}/${h.token}?wait=true`, { ...payload, attachments }, jpegs) : rest("POST", `/webhooks/${h.id}/${h.token}?wait=true`, payload)).catch((e) => e as Error);
         if (res instanceof Error || !res.ok) {
           // A webhook that is gone is looked up again next time; this message falls back to the bot's own post.
           if (!(res instanceof Error) && res.status === 404) hook = undefined;
-          log("mirror_webhook_failed", { status: res instanceof Error ? res.message.slice(0, 120) : res.status });
+          log("mirror_webhook_failed", { status: res instanceof Error ? res.message.slice(0, 120) : res.status, photos: withFiles ? jpegs.length : 0 });
           break;
         }
         sent++;
@@ -847,7 +868,15 @@ export function discordChannel(
       if (sent === parts.length) return;
       if (sent > 0) return void log("mirror_incomplete", { sent, of: parts.length });
     }
-    await post(body.split("\n").map((l) => `> ${l}`).join("\n"), { silent: true });
+    // The bot's own post: the text as a quote, with the photos when it may attach them, otherwise their count.
+    const quoted = (t: string) => t.split("\n").map((l) => `> ${l}`).join("\n");
+    if (jpegs.length) {
+      const res = await upload(`/channels/${config.channelId}/messages`, { ...(body ? { content: quoted(body).slice(0, MAX_CONTENT) } : {}), allowed_mentions: { parse: [] }, flags: SILENT, attachments }, jpegs).catch((e) => e as Error);
+      if (!(res instanceof Error) && res.ok) return;
+      log("mirror_upload_failed", { photos: jpegs.length, status: res instanceof Error ? res.message.slice(0, 120) : res.status });
+    }
+    const counted = [text.trim(), photos ? `-# 📷 ${photos === 1 ? "1 photo" : `${photos} photos`}` : ""].filter(Boolean).join("\n") || "(empty message)";
+    await post(quoted(counted), { silent: true });
   }
 
   function dispatch(t: string, d: any) {
@@ -1021,7 +1050,7 @@ export function discordChannel(
     // typing and the status message while the turn runs, then the reply, all sent silently (the owner is reading it elsewhere).
     // Queued behind Discord turns, so the channel keeps the conversation's order; skipped while the bot is not connected. `done`
     // must be called once; if it never is, the channel stops waiting after `mirrorMaxMs`.
-    mirror(start: { text: string; photos: number }): { onStep: (step: ChannelStep) => void; done: (result: ChannelTurnResult) => void } | undefined {
+    mirror(start: { text: string; photos: number; images?: () => Buffer[] }): { onStep: (step: ChannelStep) => void; done: (result: ChannelTurnResult) => void } | undefined {
       if (state === "down") return undefined;
       const early: ChannelStep[] = [];
       let forward: ((step: ChannelStep) => void) | undefined;
@@ -1029,7 +1058,7 @@ export function discordChannel(
       const result = new Promise<ChannelTurnResult>((r) => (finish = r));
       queue = queue
         .then(async () => {
-          await postOwner(start.text, start.photos);
+          await postOwner(start.text, start.photos, start.images);
           await present(
             (onStep) => {
               forward = onStep;
