@@ -1,7 +1,11 @@
-// How a reply is written for Discord (docs/discord.md, "Replies"). Discord renders Markdown, but not all of it: there are no
-// tables and only three heading levels, and a message holds at most 2,000 characters. So a reply is adapted, never cut:
-// - a Markdown table becomes an aligned code block (Discord would show the pipes and dashes raw);
+// How a reply is written for Discord (docs/discord.md, "Replies"). Discord renders most Markdown (bold, italics, headings to three
+// levels, lists, quotes, code blocks, links, small text) but not all of it, and a message holds at most 2,000 characters. So a
+// reply is adapted, never cut:
+// - a table becomes a list a phone can read: one row per line, the first cell bold, the other cells after it with their column
+//   names. Bold and links inside cells keep working. Only a wide table (five or more columns) stays a table, as an aligned code
+//   block, because a list would lose the comparison across columns;
 // - a heading deeper than ### becomes a bold line (Discord would show the #### raw);
+// - a horizontal rule becomes an empty line, an image becomes a link to it, a task list item gets a box, and <br> a line break;
 // - a long reply is split into ordered messages, and a code block that crosses a split is closed in one message and reopened, with
 //   its language, in the next, so every message renders by itself.
 // Text inside code blocks is never changed.
@@ -9,20 +13,49 @@
 const FENCE = /^\s{0,3}(```+|~~~+)\s*([A-Za-z0-9_+.#-]*)\s*$/;
 const isRow = (line: string) => /^\s*\|.*\|\s*$/.test(line);
 const isDivider = (line: string) => /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line) && line.includes("-") && line.includes("|");
+// A row's cells as written (inline Markdown kept), and as plain words (for an aligned code block).
 const cells = (line: string) =>
   line
     .trim()
     .replace(/^\||\|$/g, "")
     .split(/(?<!\\)\|/)
-    .map((c) => c.trim().replace(/\\\|/g, "|").replace(/\*\*|__|`/g, ""));
+    .map((c) => c.trim().replace(/\\\|/g, "|").replace(/<br\s*\/?>/gi, " "));
+const bare = (cell: string) => cell.replace(/\*\*|__|`/g, "").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1");
+const WIDE_TABLE = 5;
 
-function table(rows: string[][]): string[] {
-  const cols = Math.max(...rows.map((r) => r.length));
-  const width = Array.from({ length: cols }, (_, i) => Math.max(...rows.map((r) => (r[i] ?? "").length)));
+function grid(rows: string[][]): string[] {
+  const plain = rows.map((r) => r.map(bare));
+  const cols = Math.max(...plain.map((r) => r.length));
+  const width = Array.from({ length: cols }, (_, i) => Math.max(...plain.map((r) => (r[i] ?? "").length)));
   const line = (r: string[]) => r.map((c, i) => (c ?? "").padEnd(width[i]!)).join("  ").trimEnd();
-  const [head, ...body] = rows;
+  const [head, ...body] = plain;
   return ["```", line(head!), width.map((w) => "-".repeat(w)).join("  "), ...body.map(line), "```"];
 }
+
+// A table of up to four columns as lines. Two columns read as "**key** — value"; with more, each further cell carries its column's
+// name ("**alpha** · Count: 2 · Owner: Sam"), so no header row is needed and nothing depends on alignment. Empty cells are left out.
+function rowsAsList(rows: string[][]): string[] {
+  const [head, ...body] = rows;
+  const strong = (c: string) => (/^\*\*.*\*\*$/.test(c) || !c ? c : `**${c}**`);
+  if (!body.length) return [head!.filter(Boolean).map(strong).join(" · ")];
+  const list = body.map((r) => {
+    const first = strong(r[0] ?? "");
+    const rest = r.slice(1).map((c, i) => (c ? (head!.length === 2 ? c : `${bare(head![i + 1] ?? "") ? `${bare(head![i + 1]!)}: ` : ""}${c}`) : "")).filter(Boolean);
+    if (!rest.length) return `- ${first}`;
+    return head!.length === 2 ? `- ${first} — ${rest[0]}` : `- ${[first, ...rest].filter(Boolean).join(" · ")}`;
+  });
+  // Two columns have no room for names on each line, so the column names go once, small, above the rows.
+  const names = head!.map(bare);
+  return head!.length === 2 && names.every(Boolean) ? [`-# ${names.join(" — ")}`, ...list] : list;
+}
+
+// Inline things Discord shows raw, outside code: an image is a link to it, a task box is a box, <br> is a line break.
+const inline = (line: string) =>
+  line
+    .replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g, (_m, alt: string, url: string) => `[${alt || "image"}](${url})`)
+    .replace(/^(\s*[-*+] )\[ \] /, "$1☐ ")
+    .replace(/^(\s*[-*+] )\[[xX]\] /, "$1☑ ")
+    .replace(/<br\s*\/?>/gi, "\n");
 
 export function discordMarkdown(text: string): string {
   const lines = text.split("\n");
@@ -45,12 +78,19 @@ export function discordMarkdown(text: string): string {
       const rows = [cells(line)];
       let j = i + 2;
       while (j < lines.length && isRow(lines[j]!)) rows.push(cells(lines[j++]!));
-      out.push(...table(rows));
+      out.push(...(Math.max(...rows.map((r) => r.length)) >= WIDE_TABLE ? grid(rows) : rowsAsList(rows)));
       i = j - 1;
       continue;
     }
+    // A rule between sections: Discord has none, so the gap is an empty line (never a row of dashes).
+    if (/^\s{0,3}([-*_])(\s*\1){2,}\s*$/.test(line)) {
+      if (out.length && out.at(-1) !== "") out.push("");
+      // One empty line in all: the one usually written after the rule is not added to it.
+      if (lines[i + 1]?.trim() === "") i++;
+      continue;
+    }
     const deep = /^(\s{0,3})#{4,6}\s+(.+?)\s*#*\s*$/.exec(line);
-    out.push(deep ? `${deep[1]}**${deep[2]!.replace(/\*\*/g, "")}**` : line);
+    out.push(deep ? `${deep[1]}**${deep[2]!.replace(/\*\*/g, "")}**` : inline(line));
   }
   return out.join("\n");
 }
