@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { withSurfaces } from "./helpers/surface-page.ts";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -11,6 +12,7 @@ import { privilegedCard, taskProvenanceOf, withoutPrivilegedCards } from "../src
 import type { Card } from "../src/threads.ts";
 import { serveWebAsset } from "./helpers/web-assets.ts";
 import { rig } from "./threads-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // Task cards in task and task-run transcripts (docs/email-results.md, "Task cards") and the Gmail link of one message ("Gmail
 // links"): explicit provenance and privileged-card isolation on the server; on the page, a task post's cards inside its closed
@@ -158,14 +160,14 @@ test("gmail: a multi-message thread gets one exact search per message (message, 
 
 let playwright: any;
 try {
-  playwright = createRequire(import.meta.url)("playwright");
+  playwright = playwrightReady(createRequire(import.meta.url));
 } catch {
   /* skipped below */
 }
 const skip = playwright ? false : "Playwright is not installed here; browser checks skipped";
 
 const html = readFileSync(new URL("../src/web/index.html", import.meta.url), "utf8");
-const scripts: Record<string, string> = Object.fromEntries(["a2ui.js", "email.js"].map((f) => [`/${f}`, readFileSync(new URL(`../src/web/${f}`, import.meta.url), "utf8")]));
+const scripts: Record<string, string> = Object.fromEntries(["a2ui.js"].map((f) => [`/${f}`, readFileSync(new URL(`../src/web/${f}`, import.meta.url), "utf8")]));
 const TASK = "22222222-2222-4222-8222-222222222222";
 const PLAIN = "33333333-3333-4333-8333-333333333333";
 const FUTURE = "2999-01-01T00:00:00Z";
@@ -230,8 +232,9 @@ const server = createServer((req, res) => {
   if (url.pathname === "/jobs") return json(200, { jobs: [] });
   if (url.pathname === "/threads") return json(200, { threads: Object.values(threads).map((t) => ({ id: t.id, title: t.title, archived: false, rev: t.rev, busy: t.busy, openCards: 1, messageCount: t.messages.length })), notice: null });
   const t = url.pathname.match(/^\/threads\/([\w-]+)$/);
-  if (t && threads[t[1]!]) return json(200, { thread: threads[t[1]!] });
-  if (url.pathname === "/assistant") return json(200, { assistant });
+  // Each reply carries its results as A2UI surfaces, as the server's views do (the page draws results from them).
+  if (t && threads[t[1]!]) return json(200, { thread: withSurfaces(threads[t[1]!]) });
+  if (url.pathname === "/assistant") return json(200, { assistant: withSurfaces(assistant) });
   json(404, { error: "not found" });
 });
 
@@ -250,8 +253,6 @@ async function open(hash: string, o: { cards?: "classic" | "a2ui"; width?: numbe
   if (o.cards) await context.addInitScript((v: string) => { try { localStorage.setItem("orbit.cards", v); } catch { /* none */ } }, o.cards);
   page = await context.newPage();
   page.on("pageerror", (e: Error) => { throw e; });
-  // These checks are of the page's own result renderers; results are drawn from A2UI surfaces by default (docs/a2ui.md).
-  await page.addInitScript(() => { try { localStorage.setItem("orbit.results", "classic"); } catch { /* none */ } });
   await page.goto(`${base}${hash}`);
   const sel = hash.startsWith("#chat") ? "#log" : "#alog";
   await page.waitForFunction((s: string) => document.querySelectorAll(`${s} .msg`).length >= 2, sel);
@@ -283,9 +284,8 @@ for (const mode of ["a2ui", "classic"] as const) {
     assert.equal(await cue.locator(".taskcuetext").textContent(), "A task decision is waiting for you.");
     assert.doesNotMatch(await cue.textContent(), /SYNTH|orbit|routine/i, "the cue carries no card or admin detail");
     // The email result is not a task card: it stays inline and visible.
-    assert.equal(await page.$eval(`${row(sel, 1)} .emailres`, (e: Element) => e.closest("details") === null && (e as HTMLElement).offsetParent !== null), true);
-    assert.equal(await page.$eval(`${row(sel, 1)} .emailres a`, (a: Element) => a.textContent), "Open in Gmail", "every Gmail navigation link is labelled Open in Gmail");
-    assert.match(await page.$eval(`${row(sel, 1)} .emailres a`, (a: Element) => a.getAttribute("title") ?? ""), /search/, "its supporting text says it opens a search");
+    assert.equal(await page.$eval(`${row(sel, 1)} .a2ui-result`, (e: Element) => e.closest("details") === null && (e as HTMLElement).offsetParent !== null), true);
+    assert.equal(await page.$eval(`${row(sel, 1)} .a2ui-result .a2ui-rows a`, (a: Element) => a.textContent), "Open in Gmail", "every Gmail navigation link is labelled Open in Gmail");
     // Phone width: the cue does not widen the page.
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true);
     // The approver opens it from the cue with the keyboard: Details opens at the waiting card, focus on it, and Confirm works.
@@ -342,7 +342,7 @@ test("browser: an ordinary post's card stays in the normal flow, with no cue", {
   await page.waitForSelector(`${sel} .cardwrap`);
   assert.equal(await page.$eval(`${sel} .cardwrap`, (e: Element) => e.closest("details") === null && (e as HTMLElement).offsetParent !== null), true);
   assert.equal(await page.$$eval(`${sel} .taskcue`, (x: Element[]) => x.length), 0);
-  assert.equal(await page.$eval(`${sel} .emailres`, (e: Element) => e.closest("details") === null), true);
+  assert.equal(await page.$eval(`${sel} .a2ui-result`, (e: Element) => e.closest("details") === null), true);
 });
 
 test("browser (Assistant): a supervisor-wake turn's card is in its closed Details with the cue; Rai's own turn's card is inline", { skip }, async () => {

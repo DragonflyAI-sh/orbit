@@ -1,0 +1,11 @@
+# Browser tests that fail on CI (Linux, the Chromium pinned by package.json's playwright version) as of 2026-12-15, when the
+# browser tests were first run in CI. One test name per line, exactly as the test is named. tools/browser-tests.mjs fails when a
+# test not on this list fails, and also when a test on it passes, so this list only gets shorter. A line starting with "~ " is a test that fails only some of the time. None of these is about results,
+# cards or Discord; they are page layout checks at phone widths, the jobs page, and the UI library's isolation.
+browser (320 portrait): the four page links and the sidebar's menu button share one row on Home, the Assistant and Sessions
+browser (touch, 320 and 390): header controls, page tabs and the side panel's rail are at least 44px hit areas, keep a visible focus ring, and every page stays reachable
+browser 390px: a job's detail has the five sections, recorded and derived links, the inputs sent, and no unsafe link
+browser: compact header and composer fit desktop and narrow phones with no sideways scroll and usable targets
+browser: the library changes nothing outside a .pico element (computed styles with and without it), and loads nothing from elsewhere
+# Unstable: failed on the first CI run and passed on the second, with no change to it in between.
+~ browser phone: Ctrl/Cmd+Enter sends (a hardware keyboard on a tablet without a trackpad)

@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { shellServer } from "./helpers/shell-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The app shell (docs/web-shell.md): a header, a conversation that scrolls by itself, and a composer, filling exactly the
 // visible area at every width, with no page scrolling, no sideways overflow, Send never covered, the newest message readable
@@ -36,7 +37,7 @@ test("markup: design tokens exist and the shell, composer and header use them", 
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; browser app-shell checks skipped";
 
 let chromium: any;

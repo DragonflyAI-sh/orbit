@@ -10,6 +10,7 @@ import { memoryReport, runner } from "../src/runs.ts";
 import type { Run } from "../src/runs.ts";
 import { jsonStore } from "../src/store.ts";
 import { OWNER, rig } from "./threads-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // Notifications against the REAL ORBIT server (buildServer, the real notifier and runner on JSON stores in a temp state
 // directory, the real index.html), not a fake of its routes. Nothing is re-queued by the test: what a reload, another
@@ -23,7 +24,7 @@ import { OWNER, rig } from "./threads-fixture.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; real-server notification browser tests skipped";
 
 const LISTED = "Listed in the open notifications panel of the ORBIT web page";

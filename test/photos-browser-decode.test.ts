@@ -11,6 +11,7 @@ import { metadataSegments, normalizeJpeg } from "../src/jpeg.ts";
 import type { Message } from "../src/model.ts";
 import { encodeJpeg, layoutOf, pattern, relayout, withMetadata } from "./jpeg-fixture.ts";
 import { rig, say, scripted } from "./threads-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The photo pipeline in a real browser (Playwright's Chromium) against the real ORBIT server, for the decode regression
 // ("a quantization table is missing", docs/photos.md "JPEG layouts"). Chromium's canvas encoder (libjpeg-turbo) writes DQT before
@@ -20,7 +21,7 @@ import { rig, say, scripted } from "./threads-fixture.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; browser photo tests skipped";
 let browser: any;
 before(async () => { if (!skip) browser = await playwright.chromium.launch(); });

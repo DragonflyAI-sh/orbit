@@ -18,6 +18,7 @@ import { fakeFlagImap } from "./helpers/fake-imap-flags.ts";
 import type { FlagMessage } from "./helpers/fake-imap-flags.ts";
 import { call, OWNER, rig, say, scripted } from "./threads-fixture.ts";
 import type { ChannelAct } from "../src/channel-cards.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // Typed email results, their actions and per-post Details (docs/email-results.md), against a fake Gmail on a real socket.
 // Synthetic mail only; no live mailbox, no sending (there is no SMTP here at all).
@@ -311,7 +312,7 @@ test("server, admin install: the same post keeps its calls and the task instruct
 
 let playwright: any;
 try {
-  playwright = createRequire(import.meta.url)("playwright");
+  playwright = playwrightReady(createRequire(import.meta.url));
 } catch {
   /* skipped below */
 }
@@ -327,17 +328,15 @@ test("page: the result card is outside Details, keyboard-usable at phone width; 
     const page = await browser.newPage({ viewport: { width: 375, height: 800 } });
     const errors: string[] = [];
     page.on("pageerror", (e: Error) => errors.push(e.message));
-    // These checks are of the page's own result renderers; results are drawn from A2UI surfaces by default (docs/a2ui.md).
-    await page.addInitScript(() => { try { localStorage.setItem("orbit.results", "classic"); } catch { /* none */ } });
     await page.goto(`${base}/sessions/${s.t.id}`);
-    await page.waitForSelector(".emailres", { timeout: 10000 });
+    await page.waitForSelector(".a2ui-result", { timeout: 10000 });
     // Not inside a Details disclosure; the tool calls and the task instructions are, closed.
-    assert.equal(await page.$eval(".emailres", (e: Element) => Boolean(e.closest("details"))), false);
+    assert.equal(await page.$eval(".a2ui-result", (e: Element) => Boolean(e.closest("details"))), false);
     assert.equal(await page.$$eval("details.mfoot", (ds: HTMLDetailsElement[]) => ds.length > 0 && ds.every((d) => !d.open)), true);
     assert.equal(await page.$eval(".msg .taskexec", (e: Element) => e.textContent), "ORBIT started a task turn here.");
     assert.equal(await page.isVisible("text=SYNTHETIC-SUPERVISOR-INSTRUCTIONS"), false, "collapsed by default");
     // Links only to Gmail, in a new tab, without a referrer.
-    const hrefs = await page.$$eval(".emailres a", (as: HTMLAnchorElement[]) => as.map((a) => [a.href, a.rel, a.target]));
+    const hrefs = await page.$$eval(".a2ui-result a", (as: HTMLAnchorElement[]) => as.map((a) => [a.href, a.rel, a.target]));
     assert.ok(hrefs.length >= 1);
     for (const [h, rel, target] of hrefs) {
       assert.ok(h.startsWith("https://mail.google.com/mail/?authuser="), h);
@@ -345,25 +344,40 @@ test("page: the result card is outside Details, keyboard-usable at phone width; 
       assert.equal(target, "_blank");
     }
     // Phone width: no horizontal scroll from the card.
-    assert.equal(await page.$eval(".emailres", (e: Element) => e.scrollWidth <= e.clientWidth + 1), true);
-    // Keyboard: focus Show on the Lunch row, press Enter: the message opens as plain text, still unread.
-    const row = page.locator(".emrow", { hasText: "Lunch" });
+    assert.equal(await page.$eval(".a2ui-result", (e: Element) => e.scrollWidth <= e.clientWidth + 1), true);
+    // Keyboard: focus Show on the Lunch row, press Enter: the message opens under the result as plain text, still unread.
+    const row = page.locator(".a2ui-rows > .a2ui-column", { hasText: "Lunch" });
+    const shown = page.locator(".a2ui-result .a2ui-shown");
     await row.getByRole("button", { name: "Show" }).focus();
     await page.keyboard.press("Enter");
-    await row.locator("pre.emtext").waitFor();
-    assert.match(await row.locator("pre.emtext").textContent(), /Body 102\./);
-    assert.equal(await page.$$eval(".emailres img", (x: Element[]) => x.length), 0, "nothing from the message is loaded as markup");
+    await shown.locator(".a2ui-card").waitFor();
+    assert.match(await shown.textContent(), /Body 102\./);
+    assert.match(await shown.textContent(), /Still unread: showing it did not mark it read/);
+    assert.equal(await page.$$eval(".a2ui-result img", (x: Element[]) => x.length), 0, "nothing from the message is loaded as markup");
     assert.deepEqual(s.flags(102), []);
-    // Draft reply: the editor opens focused; Escape closes it and returns focus; nothing saved.
+    // Draft reply: the form opens with its text box focused; Escape puts it away and returns focus; nothing saved.
     await row.getByRole("button", { name: "Draft reply" }).click();
-    assert.equal(await page.evaluate(() => document.activeElement?.className), "emreply");
+    await shown.locator("textarea").waitFor();
+    assert.equal(await page.evaluate(() => document.activeElement?.tagName), "TEXTAREA");
     await page.keyboard.press("Escape");
+    assert.equal(await shown.locator("textarea").count(), 0);
     assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Draft reply");
     assert.deepEqual(s.imap.appends, []);
+    // Saving with nothing typed is refused on the page; with text it becomes one Gmail draft, never sent.
+    await row.getByRole("button", { name: "Draft reply" }).click();
+    await shown.locator("textarea").waitFor();
+    await shown.getByRole("button", { name: "Save draft" }).click();
+    await page.locator(".a2ui-result .cardstate", { hasText: "Write the reply first. Nothing was saved." }).waitFor();
+    assert.deepEqual(s.imap.appends, []);
+    await shown.locator("textarea").fill("See you at noon.");
+    await shown.getByRole("button", { name: "Save draft" }).click();
+    await page.locator(".a2ui-result .cardstate", { hasText: "Draft saved. Not sent." }).waitFor();
+    assert.match(await shown.textContent(), /Saved in Gmail Drafts as a reply in the same thread/);
+    assert.equal(s.imap.appends.length, 1);
     // Group mark: the button names the count; clicking makes the card (policy asks here) and writes nothing yet.
     const mark = page.getByRole("button", { name: "Mark 4 shown unread as read" });
     await mark.click();
-    await page.locator(".emstatus", { hasText: "confirmation card is waiting" }).waitFor();
+    await page.locator(".a2ui-result .cardstate", { hasText: "confirmation card is waiting" }).waitFor();
     assert.deepEqual(s.imap.stores, []);
     assert.deepEqual(errors, []);
   } finally {

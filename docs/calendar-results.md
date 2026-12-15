@@ -1,5 +1,7 @@
 # Calendar & Scheduling results (v1)
 
+> **December 2026:** the page no longer has its own renderer for these results (`src/web/email.js` and `src/web/calendar.js` were removed). It draws each result from the A2UI surface the server builds from the typed result described here (`src/result-surfaces.ts`, docs/a2ui.md). Where this document describes the page's own markup, buttons or scripts, read it as history; the typed results, the action routes and their rules are unchanged.
+
 Status: **built (v1), read-only**. Code: `src/calendar.ts` (feed parsing: free/busy, provider event links, multi-day all-day;
 calendar identity keys), `src/calendar-tools.ts` (the four chat tools), `src/calendar-results.ts` (typed results and Google
 Calendar links), `src/server.ts` / `src/thread-service.ts` (views, `/calendar.js`), `src/web/calendar.js` (the page's cards),

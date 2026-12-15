@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { A2UI_JS, drawSurfaces, surfacesOf } from "./helpers/surface-page.ts";
+import { mkdtempSync } from "node:fs";
 import { createRequire } from "node:module";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -18,6 +19,7 @@ import type { Card } from "../src/threads.ts";
 import { fakeImap } from "./helpers/fake-imap.ts";
 import type { FakeMessage } from "./helpers/fake-imap.ts";
 import { call, rig, say, scripted } from "./threads-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // Large email results grouped by label (docs/email-results.md, "Large results"): 15 or fewer distinct messages keep their rows; 16 or
 // more are label groups only (name and count, an "Untagged" count when labels were read and none applies, a note when they were not
@@ -238,26 +240,21 @@ test("server: an organization in two overlapping batches records message ids, co
 
 let playwright: any;
 try {
-  playwright = createRequire(import.meta.url)("playwright");
+  playwright = playwrightReady(createRequire(import.meta.url));
 } catch {
   /* skipped below */
 }
 const skip = playwright ? false : "Playwright is not installed here; browser checks skipped";
-const emailJs = readFileSync(new URL("../src/web/email.js", import.meta.url), "utf8");
 
 test("page: a grouped result and a grouped summary draw label rows with counts, never email rows; 15 still draw rows", { skip }, async () => {
   const browser = await playwright.chromium.launch();
   try {
     const page = await browser.newPage({ viewport: { width: 390, height: 800 } });
     await page.setContent("<!doctype html><meta charset=utf-8><body><main id=out></main></body>");
-    await page.addScriptTag({ content: emailJs });
-    const draw = async (message: unknown) =>
-      page.evaluate((m: any) => {
-        const mk = (tag: string, props: any, ...kids: any[]) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
-        const out = document.getElementById("out")!;
-        out.replaceChildren(...(globalThis as any).orbitEmail.parts(m, mk, { id: "assistant", refresh() {} }).map((p: any) => p.build()));
-        return out.innerHTML.length;
-      }, message);
+    await page.addScriptTag({ content: A2UI_JS });
+    const draw = (message: Parameters<typeof surfacesOf>[0]) => drawSurfaces(page, surfacesOf(message));
+    // A result's rows: each row's line, then its small supporting text.
+    const rows = (nth: number) => page.locator(".a2ui-result").nth(nth).locator(".a2ui-rows > .a2ui-column").evaluateAll((els: HTMLElement[]) => els.map((e) => [...e.querySelectorAll(":scope > .a2ui-text")].map((t) => t.textContent)));
 
     const uids = range(101, 120);
     const calls = [
@@ -268,29 +265,32 @@ test("page: a grouped result and a grouped summary draw label rows with counts, 
     await draw({ id: "m1", ...big });
     const text = await page.textContent("#out");
     assert.doesNotMatch(text, /SYNTH-/, "no sender or subject drawn");
-    assert.equal(await page.locator(".emgrouped .emsubj, .emgrouped .emfrom, .emgrouped .emmeta").count(), 0, "no email rows");
-    assert.deepEqual(await page.locator(".emgrouped .emlabelgroup").allTextContents(), ["Receipts · 14 emails — Open in Gmail", "Clients · 4 emails — Open in Gmail", "Untagged · 2 emails"]);
-    assert.match(await page.textContent(".emgrouped .emtitle"), /20 emails, grouped by label · 10 unread/);
-    assert.equal(await page.locator(".emgrouped button", { hasText: "Mark 10 unread as read" }).count(), 1);
-    const link = page.locator(".emgrouped .emlabelgroup a").first();
+    // The grouped result: one row per label with its count and Gmail link, then the untagged count; never an email row.
+    assert.deepEqual(await rows(0), [["Receipts: 14", "Open in Gmail"], ["Clients: 4", "Open in Gmail"]]);
+    assert.match(await page.locator(".a2ui-result").nth(0).textContent(), /^20 emails/);
+    assert.match(await page.locator(".a2ui-result").nth(0).textContent(), /2 emails without one of your labels\./);
+    assert.equal(await page.locator(".a2ui-result").nth(0).locator("button", { hasText: "Mark 10 unread as read" }).count(), 1);
+    assert.equal(await page.locator(".a2ui-result").nth(0).locator("button", { hasText: /^(Show|Draft reply|Mark as read)$/ }).count(), 0, "no per-message actions without message rows");
+    const link = page.locator(".a2ui-result").nth(0).locator(".a2ui-rows a").first();
     assert.equal(new URL((await link.getAttribute("href"))!).hash, "#label/Receipts");
-    assert.deepEqual(await page.locator(".emlabels .emlabel").allTextContents(), ["Receipts · 14 emails — Open in Gmail · Mark as Read", "Clients · 4 emails — Open in Gmail · Mark as Read"]);
-    assert.deepEqual(await page.locator(".emlabels .emlabel a.emmarkread").evaluateAll((as: HTMLAnchorElement[]) => as.map((a) => a.href)), ["https://mail.google.com/mail/u/0/#search/label%3AReceipts", "https://mail.google.com/mail/u/0/#search/label%3AClients"], "one Mark as Read search per label group");
-    assert.equal(await page.textContent(".emlabels .emtitle"), "Added 2 labels to 18 emails.");
+    // The labels-added summary: each label with how many emails it is on, its Gmail link and the "Mark as Read" review link.
+    assert.deepEqual(await rows(1), [["Receipts: 14", "Open in Gmail · Mark as Read"], ["Clients: 4", "Open in Gmail · Mark as Read"]]);
+    assert.deepEqual(await page.locator(".a2ui-result").nth(1).locator("a", { hasText: "Mark as Read" }).evaluateAll((as: HTMLAnchorElement[]) => as.map((a) => a.href)), ["https://mail.google.com/mail/u/0/#search/label%3AReceipts", "https://mail.google.com/mail/u/0/#search/label%3AClients"]);
+    assert.match(await page.locator(".a2ui-result").nth(1).textContent(), /^Labels addedAdded to 18 emails\./);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, "no sideways scroll on a phone");
 
     // Labels never read: a plain note, no invented label and no "Untagged".
     await draw({ id: "m2", email: [compactEmailResult(listed(uids), new Map(), env)] });
-    assert.equal(await page.locator(".emlabelgroup").count(), 0);
-    assert.match(await page.textContent(".emgrouped .emnote"), /Labels were not checked for these 20 emails/);
+    assert.equal(await page.locator(".a2ui-rows").count(), 0, "no label rows");
+    assert.match(await page.textContent("#out"), /20 emails whose labels were not read\./);
 
     // 15: the individual rows, exactly as before.
     const small = emailViewOf([{ callId: "c_list", name: "email_list", ok: true, output: listOut(range(101, 115)) }], [added("a", ["Receipts"], range(101, 115))], env);
     await draw({ id: "m3", ...small });
-    assert.equal(await page.locator(".emgrouped").count(), 0);
-    assert.equal(await page.locator(".emailres:not(.emlabels) .emrow").count(), 15);
-    assert.deepEqual(await page.locator(".emlabels .emlabel").allTextContents(), ["Receipts — Open in Gmail · Mark as Read"]);
-    assert.equal(await page.textContent(".emlabels .emtitle"), 'Added the label "Receipts" to 15 emails.');
+    assert.equal(await page.locator(".a2ui-result").nth(0).locator(".a2ui-rows > .a2ui-column").count(), 15);
+    assert.equal(await page.locator(".a2ui-result").nth(0).locator("button", { hasText: /^Show$/ }).count(), 15);
+    assert.deepEqual(await rows(1), [["Receipts", "Open in Gmail · Mark as Read"]]);
+    assert.match(await page.locator(".a2ui-result").nth(1).textContent(), /Added to 15 emails\./);
   } finally {
     await browser.close();
   }

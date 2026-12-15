@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { createRequire } from "node:module";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -18,6 +18,8 @@ import { jsonStore } from "../src/store.ts";
 import { fakeImap } from "./helpers/fake-imap.ts";
 import type { FakeMessage } from "./helpers/fake-imap.ts";
 import { call, rig, say, scripted } from "./threads-fixture.ts";
+import { A2UI_JS, drawSurfaces, surfacesOf } from "./helpers/surface-page.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // Organizing every unread message (docs/email-labels.md, "Organizing: every unread message"): email_list shows at most 25 per call,
 // so the organize flow pages through all of them, proposes labels for every batch of up to 25, and reports the full total. The display
@@ -220,29 +222,26 @@ test("server: organizing 30 unread collects both pages, proposes both batches, l
 
 let playwright: any;
 try {
-  playwright = createRequire(import.meta.url)("playwright");
+  playwright = playwrightReady(createRequire(import.meta.url));
 } catch {
   /* skipped below */
 }
 const skip = playwright ? false : "Playwright is not installed here; browser checks skipped";
-const emailJs = readFileSync(new URL("../src/web/email.js", import.meta.url), "utf8");
 
 test("page: the summary says 'N of M' when fewer were labelled than collected, and the plain count otherwise", { skip }, async () => {
   const browser = await playwright.chromium.launch();
   try {
     const page = await browser.newPage();
     await page.setContent("<!doctype html><meta charset=utf-8><body><main id=out></main></body>");
-    await page.addScriptTag({ content: emailJs });
-    const title = async (message: unknown) =>
-      page.evaluate((mm: any) => {
-        const mk = (tag: string, props: any, ...kids: any[]) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
-        const out = document.getElementById("out")!;
-        out.replaceChildren(...(globalThis as any).orbitEmail.parts(mm, mk, { id: "assistant", refresh() {} }).map((p: any) => p.build()));
-        return out.querySelector(".emlabels .emtitle")?.textContent;
-      }, message);
+    await page.addScriptTag({ content: A2UI_JS });
+    // The labels-added summary is the last surface of the reply; the line under its heading says how many emails were labelled.
+    const title = async (message: Parameters<typeof surfacesOf>[0]) => {
+      await drawSurfaces(page, surfacesOf(message));
+      return page.locator(".a2ui-result").last().locator(".a2ui-text").first().textContent();
+    };
     const calls = [{ callId: "c_c", name: "email_organize_collect", ok: true, output: collectOut(40) }];
-    assert.equal(await title({ id: "m1", ...emailViewOf(calls, [added(["Receipts"], range(1, 25))], env) }), 'Added the label "Receipts" to 25 of 40 emails.');
-    assert.equal(await title({ id: "m2", ...emailViewOf(calls, [added(["Receipts"], range(1, 25)), added(["Receipts"], range(26, 40))], env) }), 'Added the label "Receipts" to 40 emails.');
+    assert.equal(await title({ id: "m1", ...emailViewOf(calls, [added(["Receipts"], range(1, 25))], env) }), 'Added to 25 of 40 emails.');
+    assert.equal(await title({ id: "m2", ...emailViewOf(calls, [added(["Receipts"], range(1, 25)), added(["Receipts"], range(26, 40))], env) }), 'Added to 40 emails.');
   } finally {
     await browser.close();
   }

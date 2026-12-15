@@ -1,5 +1,7 @@
 # Email results and per-post Details (v1)
 
+> **December 2026:** the page no longer has its own renderer for these results (`src/web/email.js` and `src/web/calendar.js` were removed). It draws each result from the A2UI surface the server builds from the typed result described here (`src/result-surfaces.ts`, docs/a2ui.md). Where this document describes the page's own markup, buttons or scripts, read it as history; the typed results, the action routes and their rules are unchanged.
+
 Status: **built (v1)**. Code: `src/email-results.ts` (typed results, Gmail links, pinning), `src/post-details.ts` (who gets
 diagnostics, task provenance, privileged cards), `src/server.ts` (`/email/show`, `/email/draft`, `/email/mark-read`, view options), `src/thread-service.ts` (`view`),
 `src/web/email.js` (the page's result cards), `src/web/index.html` (`rawMessageParts`). Tests: `test/email-results.test.ts`, `test/task-cards.test.ts`.

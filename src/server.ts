@@ -144,10 +144,6 @@ const filesJs = personaText(readFileSync(new URL("./web/files.js", import.meta.u
 // The page's A2UI renderer for proposal cards (src/web/a2ui.js, docs/confirmations.md). No persona text in it.
 const a2uiJs = readFileSync(new URL("./web/a2ui.js", import.meta.url), "utf8");
 const galleryJs = personaText(readFileSync(new URL("./web/gallery.js", import.meta.url), "utf8"));
-// The page's typed email results and their actions (src/web/email.js, docs/email-results.md). No persona text in it.
-const emailJs = readFileSync(new URL("./web/email.js", import.meta.url), "utf8");
-// The page's typed calendar results (src/web/calendar.js, docs/calendar-results.md). Read-only; no persona text in it.
-const calendarJs = readFileSync(new URL("./web/calendar.js", import.meta.url), "utf8");
 const appearanceJs = personaText(readFileSync(new URL("./web/appearance.js", import.meta.url), "utf8"));
 // The page's component library: ORBIT's scoped build of Pico CSS, vendored (src/web/vendor/pico/README.md). Served from
 // here, never from a CDN, so the page makes no third-party request.
@@ -1729,14 +1725,6 @@ export function buildServer({
     if (req.method === "GET" && url.pathname === "/a2ui.js") {
       res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" });
       return res.end(a2uiJs);
-    }
-    if (req.method === "GET" && url.pathname === "/email.js") {
-      res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" });
-      return res.end(emailJs);
-    }
-    if (req.method === "GET" && url.pathname === "/calendar.js") {
-      res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" });
-      return res.end(calendarJs);
     }
     if (req.method === "GET" && url.pathname === "/files.js") {
       res.writeHead(200, { "content-type": "text/javascript; charset=utf-8", "cache-control": "no-cache", "x-content-type-options": "nosniff" });

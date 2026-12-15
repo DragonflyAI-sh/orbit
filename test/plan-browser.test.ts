@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { shellServer } from "./helpers/shell-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The Plan views (docs/plan.md) in Chromium, over the real planOverview and projectDetail on synthetic vault notes read on a
 // fixed day (test/helpers/shell-fixture.ts, Thu 2026-11-26 in Los Angeles):
@@ -16,7 +17,7 @@ import { shellServer } from "./helpers/shell-fixture.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; Plan browser checks skipped";
 
 let chromium: any;

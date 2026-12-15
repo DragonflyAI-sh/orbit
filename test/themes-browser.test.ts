@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { shellServer } from "./helpers/shell-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // Light, Dark and System themes (docs/design-system.md): the header's theme menu, the stored choice applied before the
 // first paint, System following the device live, other tabs following a change, keyboard and dismissal behaviour, and
@@ -29,7 +30,7 @@ test("markup: a pre-paint theme script in <head>, the theme menu is native radio
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; theme browser checks skipped";
 
 let chromium: any;

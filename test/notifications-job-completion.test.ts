@@ -12,6 +12,7 @@ import { notifier } from "../src/notify.ts";
 import type { Notification, Sink } from "../src/notify.ts";
 import { jsonStore } from "../src/store.ts";
 import { OWNER, rig } from "./threads-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // A job's completion, end to end on the REAL code: the runner's summary event through the job ingress (src/ingress.ts, with
 // the job's own token), the real job registry and notifier on JSON stores in a temp state directory, the real server's
@@ -26,7 +27,7 @@ import { OWNER, rig } from "./threads-fixture.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; job-completion notification browser tests skipped";
 
 const QUIET = new Date("2026-11-17T07:48:00Z").getTime(); // 23:48 Pacific

@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { pickSession, sessionAction, isPagePath } from "./helpers/sessions-ui.ts";
 import { serveWebAsset } from "./helpers/web-assets.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // Session addresses, /sessions/<session id>, and the legacy Chat addresses /#chat and /#chat/<id> that now lead there
 // (docs/threads.md, "Addresses"). The pure parsers are loaded from the page and always run. The rest drives the real page in
@@ -17,7 +18,7 @@ import { serveWebAsset } from "./helpers/web-assets.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; browser-level address checks skipped";
 
 const html = readFileSync(new URL("../src/web/index.html", import.meta.url), "utf8");

@@ -11,6 +11,7 @@ import { SIDEBAR_NOTES, PLAN_NOW } from "./helpers/shell-fixture.ts";
 import { isPagePath } from "./helpers/sessions-ui.ts";
 import { serveWebAsset } from "./helpers/web-assets.ts";
 import { smallJpeg } from "./jpeg-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // Home (docs/home.md): the landing view, a simplified presentation of the Assistant's one persistent conversation. The pure
 // helpers (routing, which message Home shows, the Conversation state region) are loaded from the page and always run; the page
@@ -186,7 +187,7 @@ test("homeWelcomeShown: only when loaded, with no message in any chunk, no archi
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; browser-level Home checks skipped";
 
 const avatar = readFileSync(new URL("../src/web/avatar.png", import.meta.url));

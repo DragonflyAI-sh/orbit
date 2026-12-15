@@ -9,6 +9,7 @@ import { crc32, deflateSync } from "node:zlib";
 import { attachmentStore } from "../src/attachments.ts";
 import type { Message } from "../src/model.ts";
 import { rig, say, scripted } from "./threads-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The compact header and the message composers (Assistant #aform, Chat #form): a "+" button that adds images (no separate
 // camera button), an icon-only Send with a real accessible name, and a message box that starts one line tall, grows upward
@@ -45,7 +46,7 @@ test("markup: each composer has one image picker behind a labelled + button, no 
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; browser composer tests skipped";
 
 let browser: any;

@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { isPagePath } from "./helpers/sessions-ui.ts";
 import { serveWebAsset } from "./helpers/web-assets.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The Assistant page (docs/assistant.md). The pure helpers (status aggregation, routing) are loaded from the page and always run;
 // the page itself runs in a real browser (Playwright's Chromium) against a scripted fake of ORBIT's routes, and is skipped, saying
@@ -145,7 +146,7 @@ test("the page markup: Home first in the nav, then Assistant, Jobs, Sessions (no
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; browser-level Assistant checks skipped";
 
 const T1 = "11111111-1111-4111-8111-111111111111";

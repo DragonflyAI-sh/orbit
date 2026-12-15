@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { galleryRig, galleryScene } from "./helpers/gallery-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The photo gallery page (src/web/gallery.js, docs/photo-gallery.md) in a real browser: Playwright's Chromium at a desktop and a
 // phone size, against the REAL server and page, with photos, observations (photos_observe) and a correction (photos_correct) made
@@ -10,7 +11,7 @@ import { galleryRig, galleryScene } from "./helpers/gallery-fixture.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; photo gallery browser checks skipped";
 
 let browser: any;

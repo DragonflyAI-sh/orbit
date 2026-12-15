@@ -10,6 +10,7 @@ import type { Message } from "../src/model.ts";
 import { photoRef } from "../src/photo-access.ts";
 import { smallJpeg } from "./jpeg-fixture.ts";
 import { call, rig, say, scripted } from "./threads-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // Displayed photo galleries (docs/photo-recall.md) in a real browser: Playwright's Chromium at a phone and a desktop size, against the
 // REAL server and page, with a scripted model that calls photos_show. Every image is synthetic. This is Chromium on Linux: it shows
@@ -17,7 +18,7 @@ import { call, rig, say, scripted } from "./threads-fixture.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; browser gallery tests skipped";
 
 let browser: any;

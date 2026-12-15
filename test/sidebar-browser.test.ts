@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { shellServer, SIDEBAR_REFS } from "./helpers/shell-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The left sidebar (docs/sidebar.md) and the desktop menu (docs/design-system.md, "Desktop menu"):
 // - 1024px and wider: docked on the left under the header, open by default, with Projects (a selector), Plan, Files and
@@ -17,7 +18,7 @@ import { shellServer, SIDEBAR_REFS } from "./helpers/shell-fixture.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; sidebar and desktop menu browser checks skipped";
 
 let chromium: any;

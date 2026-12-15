@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { serveWebAsset } from "./helpers/web-assets.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The "↓ click to latest" control, in the Assistant (#alog) and in Sessions (#log): shown whenever the conversation is
 // scrolled back from its newest message, even with nothing new; floating over the messages just above the composer and
@@ -46,7 +47,7 @@ test("markup: each conversation has one real, initially hidden '↓ click to lat
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; browser jump-to-latest checks skipped";
 
 const T1 = "11111111-1111-4111-8111-111111111111";

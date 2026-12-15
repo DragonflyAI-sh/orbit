@@ -4,6 +4,7 @@ import { after, before, test } from "node:test";
 import type { Step } from "../src/model.ts";
 import { rig, say, scripted } from "./threads-fixture.ts";
 import { pickSession } from "./helpers/sessions-ui.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // Acceptance 2026-11-14 (docs/acceptance-2026-11-14.md, area 5). The chat page in a real browser (Playwright's Chromium) against the
 // REAL ORBIT server (buildServer, the real thread store and thread service, the real index.html), not a scripted fake of its routes.
@@ -13,7 +14,7 @@ import { pickSession } from "./helpers/sessions-ui.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; real-server browser acceptance skipped";
 
 // A model whose answer to a message containing HOLD waits until release() is called. Every other message is answered at once.

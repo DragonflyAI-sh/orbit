@@ -10,12 +10,13 @@ import { emailService } from "../src/email.ts";
 import { connect } from "node:net";
 import { OWNER, rig } from "./threads-fixture.ts";
 import { fakeImap } from "./helpers/fake-imap.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The Integrations page in a real browser (docs/integrations.md): the owner tests, connects and disconnects a calendar from a
 // deep link; anyone else is told the page is the owner's. A fake calendar host; the secret never appears on the page afterwards.
 
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; integrations browser checks skipped";
 
 // Synthetic and built at run time (low-entropy repeat), so the secret scanner never sees a key-shaped literal.
