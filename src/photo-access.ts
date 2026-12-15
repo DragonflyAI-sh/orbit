@@ -30,7 +30,7 @@ import { zonedToUtc } from "./time.ts";
 // Every photo tool, for the policy check (src/server.ts allowAgent). The observation tools are defined in src/photo-observations.ts.
 // photos_search (src/photo-semantic.ts) is offered only when opt-in semantic photo search is configured; it is listed here so the same
 // owner/attachments/sessions policy applies to it.
-export const PHOTO_TOOL_NAMES = ["photos_list", "photos_inspect", "photos_show", "photos_observe", "photos_recall", "photos_correct", "photos_forget", "photos_search"] as const;
+export const PHOTO_TOOL_NAMES = ["photos_list", "photos_inspect", "photos_show", "photos_observe", "photos_recall", "photos_correct", "photos_forget", "photos_search", "photos_label"] as const;
 export const PHOTO_LIST_LIMIT_DEFAULT = 10;
 export const PHOTO_LIST_LIMIT_MAX = 25;
 export const PHOTO_RANGE_DAYS_MAX = 31;
@@ -358,13 +358,16 @@ export function queryTerms(q: unknown): string[] {
   return terms;
 }
 // Which terms matched where, or undefined when some term is in neither field.
-export function matchTerms(terms: string[], fields: { caption: string; title: string }) {
+// `labels`: owner labels Rai gave the photo (photos_label); matched like the caption, and reported apart only when passed.
+export function matchTerms(terms: string[], fields: { caption: string; title: string; labels?: string[] }) {
   const c = fold(fields.caption);
   const t = fold(fields.title);
+  const l = fields.labels ? fields.labels.map(fold) : [];
   const caption = terms.filter((x) => c.includes(x));
   const title = terms.filter((x) => t.includes(x));
-  if (!terms.every((x) => caption.includes(x) || title.includes(x))) return undefined;
-  return { caption, title };
+  const label = terms.filter((x) => l.some((y) => y.includes(x)));
+  if (!terms.every((x) => caption.includes(x) || title.includes(x) || label.includes(x))) return undefined;
+  return fields.labels ? { caption, title, label } : { caption, title };
 }
 
 // photos_list arguments as the tool reads them (docs/photos.md, "Tool contracts per provider"). Every optional argument may be left
@@ -386,7 +389,9 @@ export function listArgs(raw: Record<string, unknown>) {
 }
 
 // ---- tools -----------------------------------------------------------------------------------------------------------------------
-export function photoTools(d: { attachments: Attachments; sources: PhotoSources; caller: string; isOwner: boolean; now?: () => Date; zone?: string }): ChatTool[] {
+// `labels(ref, sha256)`: the owner labels this conversation may read for a photo's current version (src/photo-observations.ts photos_label,
+// re-authorized per record). Present: photos_list's query also matches them and lists them. Absent: labels are not searched.
+export function photoTools(d: { attachments: Attachments; sources: PhotoSources; caller: string; isOwner: boolean; now?: () => Date; zone?: string; labels?: (ref: string, sha256: string) => string[] }): ChatTool[] {
   const now = d.now ?? (() => new Date());
   const policy = photoPolicy(d.caller);
   const owner = () => {
@@ -481,12 +486,14 @@ export function photoTools(d: { attachments: Attachments; sources: PhotoSources;
           }
         }
         const { items, archivedHidden } = visible(a.includeArchived === true, only);
-        const matched = new Map<string, { caption: string[]; title: string[] }>();
+        const matched = new Map<string, { caption: string[]; title: string[]; label?: string[] }>();
+        const labelsOf = (l: Located) => (d.labels ? d.labels(l.ref, l.meta.sha256) : undefined);
         const inWindow = items
           .filter((l) => !window || (l.sentAt >= window.start && l.sentAt < window.end))
           .filter((l) => {
             if (!terms) return true;
-            const m = matchTerms(terms, { caption: l.message?.caption ?? "", title: l.conversation.title });
+            const labels = labelsOf(l);
+            const m = matchTerms(terms, { caption: l.message?.caption ?? "", title: l.conversation.title, ...(labels ? { labels } : {}) });
             if (m) matched.set(l.ref, m);
             return Boolean(m);
           })
@@ -507,10 +514,10 @@ export function photoTools(d: { attachments: Attachments; sources: PhotoSources;
               ? {
                   search: {
                     terms,
-                    fields: ["caption: the text of the message the photo was sent with", "conversationTitle: the current title of its conversation"],
-                    rule: "every term appears in the caption or the conversation title (ignoring case and accents)",
-                    basis: "metadata text match only: NOT visual verification. A match means the words are in the caption or title, not that the photo shows them.",
-                    notAvailable: PHOTO_SEARCH_NOT_AVAILABLE,
+                    fields: ["caption: the text of the message the photo was sent with", "conversationTitle: the current title of its conversation", ...(d.labels ? ["ownerLabel: a name Rai himself gave the photo (photos_label)"] : [])],
+                    rule: d.labels ? "every term appears in the caption, the conversation title or an owner label (ignoring case and accents)" : "every term appears in the caption or the conversation title (ignoring case and accents)",
+                    basis: "metadata text match only: NOT visual verification. A match means the words are in the caption, title or owner label, not that the photo shows them.",
+                    notAvailable: d.labels ? PHOTO_SEARCH_NOT_AVAILABLE.filter((x) => !x.startsWith("user labels")) : PHOTO_SEARCH_NOT_AVAILABLE,
                   },
                   ...(inWindow.length ? {} : { noMatch: NO_MATCH }),
                 }
@@ -531,7 +538,11 @@ export function photoTools(d: { attachments: Attachments; sources: PhotoSources;
               caption: l.message ? (l.message.caption.trim() ? untrustedText(l.message.caption, PHOTO_CAPTION_MAX) : null) : null,
               ...(l.imported ? { imported: { source: l.imported.label, legacyCaption: l.imported.caption.trim() ? untrustedText(l.imported.caption, PHOTO_CAPTION_MAX) : null, importedAt: l.imported.importedAt, note: IMPORTED_NOTE } } : {}),
               image: { type: l.meta.type, width: l.meta.width, height: l.meta.height, bytes: l.meta.bytes },
-              ...(terms ? { match: { caption: matched.get(l.ref)?.caption ?? [], conversationTitle: matched.get(l.ref)?.title ?? [], kind: "text match, not visual verification" } } : {}),
+              ...(() => {
+                const labels = labelsOf(l);
+                return labels?.length ? { ownerLabels: labels.map((x) => untrustedText(x, 60).text) } : {};
+              })(),
+              ...(terms ? { match: { caption: matched.get(l.ref)?.caption ?? [], conversationTitle: matched.get(l.ref)?.title ?? [], ...(d.labels ? { ownerLabel: matched.get(l.ref)?.label ?? [] } : {}), kind: "text match, not visual verification" } } : {}),
             })),
           };
         };

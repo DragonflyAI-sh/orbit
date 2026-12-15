@@ -74,6 +74,7 @@ import type { SidebarPhoto } from "./sidebar.ts";
 import { isPhotoRef, safeGalleries } from "./photo-ref.ts";
 import type { Located, PhotoSources } from "./photo-access.ts";
 import { observationStore, observationTools } from "./photo-observations.ts";
+import { photoFacts, recentPhotoNote, recentPhotoRefs } from "./photo-recent.ts";
 import { aiCounts, GalleryError, photoGallery } from "./photo-gallery.ts";
 import type { ObservationSources, ObservationStore } from "./photo-observations.ts";
 import { importLedger } from "./photo-import-ledger.ts";
@@ -317,8 +318,11 @@ export function withStaleness(status: PortStatus, now: Date): PortStatus {
 // expired token, a refused or failed embeddings request). photo-embeddings is not live until a request has succeeded in this process
 // (src/embeddings.ts); its smoke record (`check`) says how old that evidence is. Every other port keeps the 5-minute rule.
 export const ON_DEMAND_PORTS: ReadonlySet<string> = new Set(["model", "photo-embeddings", "calendar", "email"]);
+// Ports that run on a schedule and judge their own health against it (the results routines: src/results-run.ts resultsHealth). Their
+// verifiedAt is the last run, which is hours old between due times by design, so the 5-minute rule would call every normal gap stale.
+export const SCHEDULED_PORTS: ReadonlySet<string> = new Set(["results"]);
 export function withFreshness(status: PortStatus, now: Date): PortStatus {
-  return ON_DEMAND_PORTS.has(status.port) ? status : withStaleness(status, now);
+  return ON_DEMAND_PORTS.has(status.port) || SCHEDULED_PORTS.has(status.port) ? status : withStaleness(status, now);
 }
 
 // Attaches this process's smoke record to a port status. Marked `superseded` when the port has real-operation evidence (a non-epoch
@@ -507,7 +511,7 @@ export function buildServer({
   // Typed calendar results are bound to the calendars connected now (src/calendar-results.ts), never to an address.
   const calendarEnv = (): CalendarEnv => ({ calendars: integrations?.calendar.identities?.() ?? [], now: now ?? (() => new Date()) });
   const viewOpts = { diagnostics: viewDiagnostics, email: integrations ? emailEnv : undefined, calendar: integrations ? calendarEnv : undefined };
-  const svc = threadService({ threads, model, proposals, jobs, admin: adminOps, sys: sysOps, workspace, workspaceAdmin, recent, emailSend: integrations?.send, now, toolDeadlineMs, abortGraceMs, origin: chatSessionId, photos: (tid, aid) => attachments.read(aid, chatScope(tid)), galleries: (tid, g) => display.galleries(chatSessionId(tid), g), ...viewOpts });
+  const svc = threadService({ threads, model, proposals, jobs, admin: adminOps, sys: sysOps, workspace, workspaceAdmin, recent, emailSend: integrations?.send, now, toolDeadlineMs, abortGraceMs, origin: chatSessionId, photos: (tid, aid) => attachments.read(aid, chatScope(tid)), galleries: (tid, g) => display.galleries(chatSessionId(tid), g), recentPhotos: (tid, t) => recentPhotoNote(recentPhotoDeps(), chatSessionId(tid), t.messages), ...viewOpts });
 
   // The Assistant (docs/assistant.md): one server-owned rolling conversation in its own chunk store, run by the same turn code as
   // chat threads but with a bounded context and no compaction. It does not feed or read the chat threads' rolling note.
@@ -547,6 +551,7 @@ export function buildServer({
     context: { items: () => planItems(planTurn()), messages: () => planMessages(planTurn()) },
     photos: (_tid, aid) => attachments.read(aid, "assistant"),
     galleries: (_tid, g) => display.galleries(assistantSessionId(), g),
+    recentPhotos: (_tid, t) => recentPhotoNote(recentPhotoDeps(), assistantSessionId(), t.messages),
   });
   // Unsent uploads past their time are removed at start (and before every new upload). Bound photos are never removed.
   try {
@@ -572,6 +577,10 @@ export function buildServer({
     ...observationSources,
     discussion: (conversation, messageId) => (conversation === "assistant:assistant" ? assistant.photoDiscussion(messageId) : /^chat:/.test(conversation) ? threads.photoDiscussion(conversation.slice(5), messageId) : undefined),
   };
+  // Recent photos of one conversation (src/photo-recent.ts, docs/photo-recall.md "Recent photos in follow-ups"): read from that
+  // conversation's own messages only, re-authorized under its policy at every turn and every photos_label call.
+  const recentPhotoDeps = () => ({ attachments, sources: observationSources, store: photoObservations, zone: ZONE });
+  const conversationMessages = (conversation: string) => (conversation === assistantSessionId() ? assistant.get(ASSISTANT_ID)?.messages : /^chat:/.test(conversation) ? threads.get(conversation.slice(5))?.messages : undefined) ?? [];
   const semantic = photoSemantic ? semanticSearch({ attachments, sources: semanticSources, store: photoObservations, embedder: photoSemantic.embedder, cacheDir: photoSemantic.cacheDir, zone: ZONE }) : undefined;
   // Galleries photos_show displayed (docs/photo-recall.md): resolved again at every view and every image fetch, under the policy of
   // the conversation that shows them.
@@ -991,7 +1000,7 @@ export function buildServer({
     notes = notes ? `${nowNote(clock())}\n\n${notes}` : nowNote(clock());
     const current = limits(isOwner);
     const offered = isOwner && model.step
-      ? [...refuseLegacyContext(withDuplicateWarning([...withLaneGuard(chatTools({ memory, toolbox: tools, ops, admin: adminOps, sys: sysOps, vault: vaultEdits, config: configView ? () => configView(statuses()) : undefined, jobs, notify, proposals, launchable }), () => researchLane().names, () => [...routines.keys()]), ...textReaderTools({ memory, jobs }), ...laneTools(), ...(results?.tools ?? []), ...(noteSync?.tools ?? [])], proposals, (brief) => (jobs ? findDuplicates(brief, jobs.all(), (j) => jobs.health(j)) : []))), ...(prInspect ?? []), ...(hostInventory ?? []), ...(workspace?.tools ?? []), ...(workspaceAdmin?.tools ?? []), ...(integrations ? [...calendarTools(integrations.calendar, { now: clock, zone: ZONE }), ...emailTools(integrations.email, { zone: ZONE }), ...(emailLabels ? [...organizeTools(integrations.email), ...emailLabels.tools] : []), ...(integrations.markRead?.tools(owner) ?? []), ...(integrations.send?.enabled() ? integrations.send.tools : [])] : []), ...(scope === "assistant" ? sessionTools(sessions, { caller: assistantSessionId(), isOwner }) : []), ...(conversation ? [...photoTools({ attachments, sources: photoSources, caller: conversation, isOwner, now: clock, zone: ZONE }), ...observationTools({ store: photoObservations, attachments, sources: observationSources, caller: conversation, isOwner, now: clock, zone: ZONE, onChange: semantic ? (ref) => semantic.invalidate(ref) : undefined }), ...(semantic ? [photoSearchTool({ semantic, attachments, caller: conversation, isOwner, zone: ZONE })] : [])] : [])]
+      ? [...refuseLegacyContext(withDuplicateWarning([...withLaneGuard(chatTools({ memory, toolbox: tools, ops, admin: adminOps, sys: sysOps, vault: vaultEdits, config: configView ? () => configView(statuses()) : undefined, jobs, notify, proposals, launchable }), () => researchLane().names, () => [...routines.keys()]), ...textReaderTools({ memory, jobs }), ...laneTools(), ...(results?.tools ?? []), ...(noteSync?.tools ?? [])], proposals, (brief) => (jobs ? findDuplicates(brief, jobs.all(), (j) => jobs.health(j)) : []))), ...(prInspect ?? []), ...(hostInventory ?? []), ...(workspace?.tools ?? []), ...(workspaceAdmin?.tools ?? []), ...(integrations ? [...calendarTools(integrations.calendar, { now: clock, zone: ZONE }), ...emailTools(integrations.email, { zone: ZONE }), ...(emailLabels ? [...organizeTools(integrations.email), ...emailLabels.tools] : []), ...(integrations.markRead?.tools(owner) ?? []), ...(integrations.send?.enabled() ? integrations.send.tools : [])] : []), ...(scope === "assistant" ? sessionTools(sessions, { caller: assistantSessionId(), isOwner }) : []), ...(conversation ? [...photoTools({ attachments, sources: photoSources, caller: conversation, isOwner, now: clock, zone: ZONE, labels: (ref, sha256) => photoFacts(recentPhotoDeps(), conversation, ref, sha256).labels }), ...observationTools({ store: photoObservations, attachments, sources: observationSources, caller: conversation, isOwner, now: clock, zone: ZONE, onChange: semantic ? (ref) => semantic.invalidate(ref) : undefined, recent: () => recentPhotoRefs(conversationMessages(conversation)) }), ...(semantic ? [photoSearchTool({ semantic, attachments, caller: conversation, isOwner, zone: ZONE })] : [])] : [])]
       : [];
     if (o.taskSession) offered.splice(0, offered.length, ...taskScopedTools(offered));
     // A standard install is never offered the admin tools (jobs, server operations, workspace, PR inspection, config view); allowAgent

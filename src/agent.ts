@@ -69,7 +69,8 @@ export type ToolContext = { signal: AbortSignal; media?: MediaGate; evidence?: E
 
 // The turn a reply belongs to, from the server's own context (src/thread-service.ts): the conversation (session id), the assistant
 // reply being written, the user message that started it, and the model ORBIT requested for it.
-export type TurnIdentity = { conversation: string; replyMessage: string; userMessage?: string; model: string };
+// `userText`: the text of Rai's message that started the turn, from the service's own records (photos_label checks a label is in it).
+export type TurnIdentity = { conversation: string; replyMessage: string; userMessage?: string; userText?: string; model: string };
 // A photo that really reached the model as image input in this reply: the message's own photos (step 0) or photos admitted from a
 // photos_inspect call in round r (seen first by step r + 1). `sha256` is of the exact bytes that were sent.
 export type DeliveredImage = { ref: string; sha256: string; via: "message" | "photos_inspect"; callId?: string; step: number };

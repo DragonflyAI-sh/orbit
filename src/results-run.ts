@@ -1,10 +1,10 @@
 import type { ChatTool } from "./agent.ts";
 import type { PortStatus } from "./ports.ts";
-import { cycleBlock, cyclesOf, dailyPlan, isoWeek, localDate, PLACE_RULE, projectsOf, weekday, weeklyReview } from "./results.ts";
+import { addDays, cycleBlock, cyclesOf, dailyPlan, isoWeek, localDate, mondayOf, PLACE_RULE, projectsOf, weekday, weeklyReview } from "./results.ts";
 import type { Notes, RoutineResult } from "./results.ts";
 import type { Store } from "./store.ts";
 import { dataBlock } from "./thread-context.ts";
-import { ZONE } from "./time.ts";
+import { nextDaily, zonedToUtc, ZONE } from "./time.ts";
 import { applyEdit, classify, secretFindings, VaultError } from "./vault/edit.ts";
 import type { Applied, VaultEdit, Verdict } from "./vault/edit.ts";
 import type { VaultEdits, VaultSettlement } from "./vault/tools.ts";
@@ -61,10 +61,53 @@ export type ResultsDeps = {
   dailyAt?: string;
 };
 
+const localTime = (at: Date, zone: string) => new Intl.DateTimeFormat("en-GB", { timeZone: zone, hour: "2-digit", minute: "2-digit", hour12: false }).format(at);
+
+// How long after a routine's scheduled time its result may be missing before /status calls it overdue. The tick runs every 30 seconds and
+// a failing write is retried on the next ticks, so a healthy run lands within a minute or two; the grace also covers a restart or a
+// slow vault push around the due time. It is not a TTL on the evidence: between due times a recorded result stays current however old.
+export const RESULTS_GRACE_MS = 30 * 60_000;
+
+// Whether each routine's latest scheduled result is recorded, by the same rules tick() uses to decide it is due (wall-clock time in
+// `zone`, so a daylight-saving change moves the instants and not the local times). `period` is the daily plan's local date or the
+// review's ISO week that should be recorded by now; `dueAt` the instant it became due; `overdue` is true once it is still missing
+// RESULTS_GRACE_MS after that. `nextDaily` is when the next daily plan falls due.
+export type ScheduledResult = { period: string; dueAt: string; recorded: string | undefined; overdue: boolean };
+export type ResultsHealth = { daily: ScheduledResult; weekly: ScheduledResult; nextDaily: string };
+
+// The first instant the zone's clock reads hh:mm or later on `date`. A time inside a spring-forward gap does not exist that day; the
+// scheduler then fires on the first tick after the jump, so the due instant is moved past the gap (an hour later; never earlier).
+function dueInstant(date: string, hhmm: string, zone: string): Date {
+  const [y, m, d] = date.split("-").map(Number);
+  const [hour, minute] = hhmm.split(":").map(Number);
+  const at = zonedToUtc(y!, m!, d!, hour!, minute!, zone);
+  return localDate(at, zone) === date && localTime(at, zone) >= hhmm ? at : new Date(at.getTime() + 60 * 60_000);
+}
+
+export function resultsHealth(s: ResultsState, at: Date, o: { zone: string; weeklyAt: string; dailyAt: string; graceMs?: number }): ResultsHealth {
+  const grace = o.graceMs ?? RESULTS_GRACE_MS;
+  const today = localDate(at, o.zone);
+  const time = localTime(at, o.zone);
+  const check = (period: string, dueAt: Date, recorded: string | undefined): ScheduledResult => ({
+    period,
+    dueAt: dueAt.toISOString(),
+    recorded,
+    overdue: (recorded ?? "") < period && at.getTime() - dueAt.getTime() > grace,
+  });
+  // The plan is due each day from dailyAt; before that time today, the latest one due is yesterday's.
+  const day = time >= o.dailyAt ? today : addDays(today, -1);
+  const daily = check(day, dueInstant(day, o.dailyAt, o.zone), s.daily);
+  // The review is due from Monday at weeklyAt and stays due all week (tick(): weekday > 1 || time >= weeklyAt); before Monday's time,
+  // the latest one due is last week's.
+  const monday = weekday(today) > 1 || time >= o.weeklyAt ? mondayOf(today) : addDays(mondayOf(today), -7);
+  const weekly = check(isoWeek(monday), dueInstant(monday, o.weeklyAt, o.zone), s.weekly);
+  const next = (s.daily ?? "") >= day ? nextDaily(o.dailyAt, at, o.zone) : new Date(daily.dueAt);
+  return { daily, weekly, nextDaily: next.toISOString() };
+}
+
 export type RunOutcome = { routine: RoutineResult["routine"]; state: "written" | "nothing-to-change" | "skipped" | "failed"; detail: string; commit?: string; files?: string[]; decisions: RoutineResult["decisions"]; message: string };
 export type ResultsRoutines = ReturnType<typeof resultsRoutines>;
 
-const localTime = (at: Date, zone: string) => new Intl.DateTimeFormat("en-GB", { timeZone: zone, hour: "2-digit", minute: "2-digit", hour12: false }).format(at);
 const obj = (properties: Record<string, unknown>, required: string[]) => ({ type: "object", properties, required, additionalProperties: false });
 
 export function resultsRoutines(deps: ResultsDeps) {
@@ -243,13 +286,33 @@ export function resultsRoutines(deps: ResultsDeps) {
     tick,
     tools,
     placeNote,
+    // Health follows the schedule (resultsHealth): a result that was due and is still missing past the grace, or a recorded error,
+    // makes the port degraded; a quiet gap between due times does not. `verifiedAt` stays the time of the last run, whatever its
+    // age, and the detail says what is next due. State that cannot be read, or no result recorded yet, is not reported as healthy.
     status(): PortStatus {
-      const s = deps.store.read();
+      const impl = `weekly review Mon ${weeklyAt}, daily plan ${dailyAt} (${zone})`;
+      let s: ResultsState;
+      try {
+        s = deps.store.read();
+      } catch (e) {
+        return { port: "results", state: "degraded", impl, detail: `The results state could not be read, so whether the routines ran is unknown: ${e instanceof Error ? e.message.slice(0, 200) : "error"}`, verifiedAt: new Date(0).toISOString() };
+      }
+      const h = resultsHealth(s, now(), { zone, weeklyAt, dailyAt });
+      const late = (what: string, r: ScheduledResult) => `${what} ${r.period} OVERDUE: due ${r.dueAt}, not recorded ${RESULTS_GRACE_MS / 60_000} minutes later (last recorded: ${r.recorded ?? "none"})`;
+      const overdue = [h.weekly.overdue ? late("weekly review", h.weekly) : "", h.daily.overdue ? late("daily plan", h.daily) : ""].filter(Boolean);
       return {
         port: "results",
-        state: s.lastError ? "degraded" : "live",
-        impl: `weekly review Mon ${weeklyAt}, daily plan ${dailyAt} (${zone})`,
-        detail: [s.weekly ? `last review week ${s.weekly}` : "no review written by this ORBIT yet", s.daily ? `last daily plan ${s.daily}` : "no daily plan yet", s.lastError ? `LAST ERROR (${s.lastError.routine}, ${s.lastError.at}): ${s.lastError.error}` : "", lastFollowUp ? `last decision record: ${lastFollowUp.outcome}` : ""].filter(Boolean).join("; "),
+        state: s.lastError || overdue.length ? "degraded" : "live",
+        impl,
+        detail: [
+          s.weekly ? `last review week ${s.weekly}` : "no review written by this ORBIT yet",
+          s.daily ? `last daily plan ${s.daily}` : "no daily plan yet",
+          ...overdue,
+          s.lastError ? `LAST ERROR (${s.lastError.routine}, ${s.lastError.at}): ${s.lastError.error}` : "",
+          `next daily plan due ${h.nextDaily}`,
+          s.lastRun ? `last run ${s.lastRun.routine} at ${s.lastRun.at} (${s.lastRun.outcome})` : "no run recorded yet",
+          lastFollowUp ? `last decision record: ${lastFollowUp.outcome}` : "",
+        ].filter(Boolean).join("; "),
         verifiedAt: s.lastRun?.at ?? new Date(0).toISOString(),
       };
     },

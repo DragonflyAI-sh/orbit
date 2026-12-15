@@ -4,7 +4,7 @@ Status: implemented and tested in this repository; **not active on any host**. E
 
 The vault's `AGENTS.md` (section 8), `System/priority.md` and `System/conventions.md` describe a results layer: 12-week cycles, at most 3 active projects with a measurable outcome each, a weekly review, a small `now.md`, and one store for tasks. This document is how ORBIT operates it.
 
-Code: `src/results.ts` (the routines, pure), `src/results-run.ts` (scheduling, chat tools, the proposal follow-up), `src/results-dry-run.ts` (dry run), `src/task-notes.ts` (task notes), `src/vault/edit.ts` (`resultsReasons`, the write policy), `src/work-sessions.ts` (`closeStale`), `src/recent-context.ts` (`dailyVaultRecentContext`). Tests: `test/results.test.ts`, `test/results-run.test.ts`.
+Code: `src/results.ts` (the routines, pure), `src/results-run.ts` (scheduling, chat tools, the proposal follow-up), `src/results-dry-run.ts` (dry run), `src/task-notes.ts` (task notes), `src/vault/edit.ts` (`resultsReasons`, the write policy), `src/work-sessions.ts` (`closeStale`), `src/recent-context.ts` (`dailyVaultRecentContext`). Tests: `test/results.test.ts`, `test/results-run.test.ts`, `test/results-status.test.ts`.
 
 ## What ORBIT writes directly, and what it only proposes
 
@@ -86,6 +86,10 @@ node src/results-dry-run.ts --vault ~/orbit-vault --date 2026-12-14 --keep
 ```
 
 Reads a local vault checkout, copies it (without `.git`) to a temporary directory, runs the weekly review and the daily plan on the copy through the same policy as the live pipeline, and runs the vault's `scripts/check.sh` before and after. Nothing is committed, pushed or written back. It exits 0 only when every routine edit was a direct write, every decision's edit came out as a proposal, and `check.sh` passed with no more warnings than before. `--keep` leaves the copy so the review note and `now.md` can be read.
+
+## Status
+
+The `results` port in `/status` (also what the assistant's limits and the watch read) follows the schedule, not the 5-minute freshness rule other ports get (`SCHEDULED_PORTS` in `src/server.ts`; `resultsHealth` in `src/results-run.ts`). For each routine it works out the latest result that should exist by now, by the same rules the tick uses on the zone's wall clock: today's plan once `dailyAt` has passed (otherwise yesterday's), and this week's review from Monday at `weeklyAt` (otherwise last week's). The port is `degraded` when such a result is still not recorded `RESULTS_GRACE_MS` (30 minutes) after it fell due, when a routine's last attempt left an error, when the state cannot be read, or when nothing has been recorded yet; otherwise it is `live`, however long ago the last run was. `verifiedAt` stays the time of the last run, and the detail names any overdue result, the next daily plan's due time, and the last run.
 
 ## Activation (later; nothing below has been done)
 
