@@ -10,6 +10,7 @@ import { after, before, test } from "node:test";
 import { ASSISTANT_ID, assistantStore, REV_STRIDE } from "../src/assistant-store.ts";
 import type { Step } from "../src/model.ts";
 import { rig, say, scripted } from "./threads-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The Assistant across restarts and deploys (docs/assistant.md, "Revisions across restarts"). The page ignores any answer whose `rev`
 // is below the one it shows (slow or out-of-order answers). Before this fix the revision was an in-memory counter that started at 1
@@ -245,7 +246,7 @@ test("a turn interrupted by a restart is shown interrupted to an open tab, and i
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; browser-level restart checks skipped";
 
 // A stable address in front of whichever server process is "running", so a page keeps its URL across a restart. Any answer can be

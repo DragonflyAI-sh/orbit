@@ -76,6 +76,7 @@
     for (const c of surface.components) if (c && typeof c.id === "string" && typeof c.component === "string") byId.set(c.id, c);
     if (!byId.has("root")) return null;
     const buttons = [];
+    let inRows = false;
     const fields = [];
     const seen = new Set();
 
@@ -86,8 +87,20 @@
       if (!c || depth > MAX_DEPTH || seen.has(id)) return null;
       seen.add(id);
       switch (c.component) {
-        case "Card": return mk("div", { className: "proposal a2ui-card" }, build(c.child, depth + 1));
-        case "Column": return mk("div", { className: "a2ui-column" }, ...kidsOf(c, depth));
+        // A confirmation card (its surface id is "card_…", src/a2ui.ts surfaceIdOf) keeps the page's proposal frame, which says
+        // something is waiting for an answer. Anything else (a result, an opened message, a form) gets a plain frame.
+        case "Card": return mk("div", { className: /^card_/.test(surface.surfaceId) ? "proposal a2ui-card" : "a2ui-card a2ui-plain" }, build(c.child, depth + 1));
+        case "Column": {
+          const col = mk("div", { className: "a2ui-column" }, ...kidsOf(c, depth));
+          // In a row of a list, several rows carry the same link words ("Open in Gmail"). Each such link is named with its
+          // row's own line, so a list of links read aloud says which row each one belongs to.
+          const first = Array.isArray(c.children) ? byId.get(c.children[0]) : null;
+          if (inRows && first && first.component === "Text" && first.variant !== "caption" && col.firstElementChild) {
+            const line = col.firstElementChild.textContent || "";
+            for (const a of col.querySelectorAll ? col.querySelectorAll("a") : []) if (line && !a.getAttribute("aria-label")) a.setAttribute("aria-label", `${line} — ${a.textContent}`);
+          }
+          return col;
+        }
         case "Row": return mk("div", { className: "pactions a2ui-row" }, ...kidsOf(c, depth));
         case "List": {
           // A list of detail rows (a label and its value) is folded away as "Details"; any other list (a result's rows) is shown
@@ -98,7 +111,13 @@
             return kids.length === 2 && kids[0] && kids[0].component === "Text" && kids[0].variant === "caption" && kids[1] && kids[1].component === "Text";
           };
           const ids = Array.isArray(c.children) ? c.children : [];
-          if (!ids.length || !ids.every(isDetail)) return mk("div", { className: "a2ui-rows", role: "list" }, ...kidsOf(c, depth).filter(Boolean));
+          if (!ids.length || !ids.every(isDetail)) {
+            const outer = inRows;
+            inRows = true;
+            const rows = kidsOf(c, depth).filter(Boolean);
+            inRows = outer;
+            return mk("div", { className: "a2ui-rows", role: "list" }, ...rows);
+          }
           const rows = kidsOf(c, depth).filter(Boolean);
           // Details stay out of the way until asked for, as on the page's own cards.
           const d = mk("details", { className: "pdetails a2ui-list" }, mk("summary", { textContent: rows.length === 1 ? "Details" : `Details (${rows.length})` }), ...rows);

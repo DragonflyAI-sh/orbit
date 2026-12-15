@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { isPagePath } from "./helpers/sessions-ui.ts";
 import { serveWebAsset } from "./helpers/web-assets.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The page header and the side panel's views: page links and the theme toggle in the bar, and no notifications or status
 // indicator there; those are the side panel's two tabs (docs/design-system.md, "Side panel"): the Notifications tab with the
@@ -156,7 +157,7 @@ test("the markup: page links in the header bar with no Status link and no indica
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; browser-level header checks skipped";
 
 let ports: unknown[] = [];

@@ -8,6 +8,7 @@ import { taskFile, taskStore } from "../src/tasks.ts";
 import { VaultError } from "../src/vault/edit.ts";
 import { lastUser, stack } from "./tasks-fixture.ts";
 import { call } from "./threads-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // Repair 3 acceptance walkthrough (docs/adr/0003-supervised-tasks.md, "Repair 3", acceptance matrix). SIMULATED: the real HTTP server
 // and stores over temporary directories, a scripted model, the fixture's fake routine (no job really launches anywhere), a fake vault
@@ -230,7 +231,7 @@ test("acceptance (simulated): two tasks, sessions, direct and Assistant steering
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
 try {
-  playwright = createRequire(import.meta.url)("playwright");
+  playwright = playwrightReady(createRequire(import.meta.url));
 } catch {
   /* skipped below */
 }

@@ -7,6 +7,7 @@ import { after, before, test } from "node:test";
 import { cardSurface } from "../src/a2ui.ts";
 import type { Card } from "../src/threads.ts";
 import { serveWebAsset } from "./helpers/web-assets.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The page's A2UI card path in a real browser (docs/confirmations.md, "The page"), turned on with ?cards=a2ui: a card drawn from
 // the server's description shows everything it asks about whole, and after a press says the same words as the page's own cards.
@@ -15,7 +16,7 @@ import { serveWebAsset } from "./helpers/web-assets.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; A2UI card browser checks skipped";
 
 const web = (f: string) => readFileSync(new URL(`../src/web/${f}`, import.meta.url));

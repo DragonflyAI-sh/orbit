@@ -5,6 +5,7 @@ import type { AddressInfo } from "node:net";
 import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { serveWebAsset } from "./helpers/web-assets.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The per-message Details footer in a real browser (Playwright's Chromium), for the Assistant and for Chat, against a
 // scripted fake of ORBIT's routes: closed by default, opened with the keyboard (with a visible focus ring), revealing every
@@ -15,7 +16,7 @@ import { serveWebAsset } from "./helpers/web-assets.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; browser-level Details footer checks skipped";
 
 const html = readFileSync(new URL("../src/web/index.html", import.meta.url), "utf8");

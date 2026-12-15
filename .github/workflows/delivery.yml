@@ -25,7 +25,25 @@ jobs:
         run: tools/check-platform.sh
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
+      # Browser tests skip themselves here: no Chromium is installed in this job (see the `browser` job below).
       - run: pnpm test
       - name: Secret scan
         run: docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.30.1 git /repo --redact -v --log-opts=HEAD
 
+  # The page in a real browser (docs/browser-tests.md). Every test file with browser tests is run with Playwright's Chromium
+  # (the version pinned in package.json). It fails on a failure that is not on the known list, and when a listed test passes.
+  # A job of its own, so the merge rule's `checks` status keeps its meaning while the known list is worked off.
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install Chromium
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Browser tests
+        run: node tools/browser-tests.mjs

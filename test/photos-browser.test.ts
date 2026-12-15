@@ -13,6 +13,7 @@ import type { Message } from "../src/model.ts";
 import { encodeJpeg, pattern, withMetadata } from "./jpeg-fixture.ts";
 import { rig, say, scripted } from "./threads-fixture.ts";
 import { pickSession } from "./helpers/sessions-ui.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // Photo attachments in a real browser (Playwright's Chromium, emulating a phone-sized touch screen) against the REAL ORBIT server and
 // the real page (src/web/index.html, src/web/photos.js). Only the model is scripted. Every image is synthetic. This is Chromium on
@@ -21,7 +22,7 @@ import { pickSession } from "./helpers/sessions-ui.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; browser photo tests skipped";
 
 let browser: any;

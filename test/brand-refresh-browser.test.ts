@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { seededJobs } from "./jobs-page-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The header brand (the ORBIT logo and its name) is one link to the current page that reloads it: clicking the logo, clicking
 // the name, tapping it and Enter each reload the same address (path, query and hash), as the browser's own reload does, with
@@ -40,7 +41,7 @@ test("markup: the brand reloads the page as it is: location.reload() on a plain 
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; brand refresh browser tests skipped";
 
 let browser: any;

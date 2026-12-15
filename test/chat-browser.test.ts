@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { pickSession, sessionAction, isPagePath } from "./helpers/sessions-ui.ts";
 import { serveWebAsset } from "./helpers/web-assets.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The chat page in a real browser (Playwright's Chromium), against a scripted fake of ORBIT's thread routes. It checks
 // what the fake-DOM tests cannot: that a text selection, keyboard focus and scroll positions really survive polls,
@@ -15,7 +16,7 @@ import { serveWebAsset } from "./helpers/web-assets.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; browser-level selection checks skipped";
 
 const html = readFileSync(new URL("../src/web/index.html", import.meta.url), "utf8");

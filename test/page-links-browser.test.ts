@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { seededJobs } from "./jobs-page-fixture.ts";
 import { rig } from "./threads-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The page links (Home, Assistant, Jobs, Sessions) in Chromium against the real server: opening them in a new tab, a fresh tab at
 // each address they generate, direct entry, reload, legacy addresses, ordinary in-page navigation with Back/Forward, and a
@@ -16,7 +17,7 @@ import { rig } from "./threads-fixture.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; page link browser tests skipped";
 
 let browser: any;

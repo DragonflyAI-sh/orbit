@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { shellServer } from "./helpers/shell-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The side panel and the desktop menu (docs/design-system.md, "Side panel" and "Desktop menu"):
 // - Notifications and Status live in the side panel only, on every width: the page header has no notifications or status
@@ -22,7 +23,7 @@ import { shellServer } from "./helpers/shell-fixture.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; side panel and desktop menu browser checks skipped";
 
 let chromium: any;

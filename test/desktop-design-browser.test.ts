@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { shellServer } from "./helpers/shell-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The desktop design pass (docs/design-system.md): the laptop header (grouped, page tabs as navigation, labelled toggles,
 // panels hung under their toggles), the centred reading column shared by the conversation and the composer, the button
@@ -32,7 +33,7 @@ test("markup: the design tokens exist once, components use them, and no web font
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; desktop design browser checks skipped";
 
 let chromium: any;

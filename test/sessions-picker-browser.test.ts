@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { rig, say, scripted } from "./threads-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The Sessions page's header session control (docs/threads.md, "The session picker") in a real browser (Playwright's
 // Chromium) against the REAL ORBIT server (buildServer, the real thread store and index.html). Only the model is a fake.
@@ -16,7 +17,7 @@ import { rig, say, scripted } from "./threads-fixture.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; session picker browser checks skipped";
 
 let browser: any;

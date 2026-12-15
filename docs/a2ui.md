@@ -2,7 +2,7 @@
 
 Anything structured that the assistant shows you (a card that waits for your answer, a card that already ran, email results, calendar results) is described once, on the server, as an [A2UI](https://github.com/a2ui-project/a2ui) v1.0 surface. The web page, the mobile and desktop apps and the Discord channel are renderers of that same description. They do not each decide what a card says.
 
-Code: `src/a2ui-catalog.ts` (the catalog, the check, the block list), `src/a2ui.ts` (card surfaces), `src/result-surfaces.ts` (result surfaces), `src/web/a2ui.js` (the page's renderer, used by the apps too), `src/discord-a2ui.ts` and `src/channel-cards.ts` (the channel's renderer). Tests: `test/a2ui-catalog.test.ts`, `test/discord-cards.test.ts`.
+Code: `src/a2ui-catalog.ts` (the catalog, the check, the block list), `src/a2ui.ts` (card surfaces), `src/result-surfaces.ts` (result surfaces), `src/web/a2ui.js` (the page's renderer, used by the apps too), `src/discord-a2ui.ts` and `src/channel-cards.ts` (the channel's renderer). Tests: `test/a2ui-catalog.test.ts`, `test/discord-cards.test.ts`, and in a real browser `test/email-results.test.ts`, `test/calendar-results.test.ts`, `test/label-cards.test.ts`, `test/email-grouped.test.ts` (docs/browser-tests.md).
 
 ## The catalog
 
@@ -37,7 +37,7 @@ A picture is only ever a reference: a surface never carries an address, a file n
 | Card waiting for your answer | The card with its two buttons | The same text, whole, with the same two buttons, for the kinds a channel may confirm (docs/discord.md). Other kinds are counted with a link to the web app |
 | Card that already ran, or was refused or cancelled | The card, details folded away | One message after the reply: title, sentence and what happened; no details, no buttons |
 | Card answered on another surface, or expired | Redrawn at the next refresh | Its message is rewritten at once with the stored outcome, and its buttons are removed |
-| Email results, labels added, calendar results | The surfaces, with their buttons and fields. Opening the page once with `?results=classic` goes back to the page's own result renderers in that browser (`?results=a2ui` returns to the default). The surfaces are in every reply's view as `surfaces` either way | One message per result after the reply, from the surface. An email result has a "Show a message…" menu and a "Mark N unread as read" button |
+| Email results, labels added, calendar results | The surfaces, with their buttons and fields. The page has no other renderer for results | One message per result after the reply, from the surface. An email result has a "Show a message…" menu and a "Mark N unread as read" button |
 | Photo galleries | Drawn by the page's own gallery viewer (the gallery surface is not sent to the page) | One message after the reply: a line per photo, and the photos themselves when the instance allows it (`discord.photos`); otherwise a line saying they are in the web app |
 
 ## Result actions
@@ -59,9 +59,9 @@ An email result's surface carries buttons when the result allows them: **Show** 
   - Both go through the same server code as the page's routes (`emailResultAction`), after the owner policy check: the ids are pinned to the stored result, and only a result of the Assistant conversation is accepted.
   - Draft reply, per-message Mark as read and the event preview are not offered in Discord: fields and long rows of buttons do not fit a chat message.
 
-The page draws results from these surfaces by default. A calendar event's description is folded away under the event as "Details"; a message with no trusted Gmail link shows the exact search to paste into Gmail instead. Both modes were run in a real browser against the real server with a synthetic mailbox and calendar: Show, Draft reply, Mark as read, the event preview, and `?results=classic`.
+The page draws results from these surfaces only; its earlier result renderers (`email.js`, `calendar.js`) and the `?results=classic` switch were removed in December 2026. So a result has one description, built on the server, for every interface.
 
-Small differences from the page's own renderers, which remain available with `?results=classic`: an unread message is marked with a dot rather than a badge, the Gmail search is shown as text rather than a copy button, and a proposed event lists its guests and time zone only when it has them.
+On the page a result has a plain frame (a confirmation card keeps the frame that says something is waiting). A calendar event's description is folded away under the event as "Details"; a message with no trusted Gmail link shows the exact search to paste into Gmail. A link in a row is announced with its row's name ("Big Clients — Open in Gmail"). What a button opens (a message, the reply form, an edited preview) sits under the result, and Escape puts it away and returns the keyboard to that button.
 
 ## Rules that do not change with the renderer
 
@@ -72,7 +72,7 @@ Small differences from the page's own renderers, which remain available with `?r
 
 ## Not done yet
 
-- The page's own result renderers (`src/web/email.js`, `src/web/calendar.js`) are still shipped for `?results=classic` and for a reply without surfaces. Once the surface renderers have been in use for a while they can be removed, and with them the second description of a result.
+- Views still carry the typed results (`email`, `labelsAdded`, `calendar`) next to `surfaces`. The page no longer reads them; they remain for the server's own use (the action routes pin to them) and could be dropped from the views later.
 - On the page, galleries are still drawn by the gallery viewer (`src/web/gallery.js`), not from the gallery surface: the viewer opens a photo large and links to where it was sent, which a surface does not describe.
 - A Discord card posted before a restart is not updated when it later expires (the timer does not survive the restart); a press on it then says it expired, as before.
 - Discord's container layout components are not used; surfaces are drawn as message text and buttons, which is what the confirmation flow has been tested with.

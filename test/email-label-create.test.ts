@@ -16,6 +16,7 @@ import { EMAIL_LABEL_NAMESPACES, labelNamespaceOf, loadPersona } from "../src/pe
 import { fakeImap } from "./helpers/fake-imap.ts";
 import type { FakeLabelOptions, FakeMessage } from "./helpers/fake-imap.ts";
 import { call, OWNER, rig, say, scripted } from "./threads-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // Creating Gmail labels in the instance's own namespace (docs/email-labels.md, "Creating labels"), against a fake Gmail IMAP server on
 // a real socket. ORBIT creates under "ORBIT/", Nova under "Nova/", from trusted configuration only; only the owner's Confirm creates or
@@ -528,7 +529,7 @@ test("server, Nova: creation-only card; cancel creates nothing; an instance with
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
 try {
-  playwright = createRequire(import.meta.url)("playwright");
+  playwright = playwrightReady(createRequire(import.meta.url));
 } catch {
   /* skipped below */
 }
@@ -550,8 +551,6 @@ test("web card: shows the exact labels to create and messages as text (no markup
   const page = await browser.newPage({ viewport: { width: 900, height: 700 } });
   try {
     await page.addInitScript(`localStorage.setItem("orbit.thread", ${JSON.stringify(t.id)})`);
-    // These checks are of the page's own result renderers; results are drawn from A2UI surfaces by default (docs/a2ui.md).
-    await page.addInitScript(() => { try { localStorage.setItem("orbit.results", "classic"); } catch { /* none */ } });
     await page.goto(`${base}sessions`);
     // The card is drawn from its description (the default; docs/confirmations.md): a title, the summary, the note that nothing has
     // happened yet, and every detail row shown while it waits.
@@ -570,13 +569,13 @@ test("web card: shows the exact labels to create and messages as text (no markup
     // The answer replaces the buttons; a thread poll may instead redraw the card from its settled record. Either says what Gmail listed.
     // The answer is a short, friendly line; the refresh then takes the settled card out of this standard install's view and the reply
     // shows what was added, with its Gmail link (docs/email-results.md, "Labels added").
-    await page.waitForFunction(() => /Done\. Your Gmail labels are updated\.|Added the label "ORBIT\/Needs reply"/.test(document.getElementById("log")?.textContent ?? ""));
+    await page.waitForFunction(() => /Done\. Your Gmail labels are updated\.|Labels added/.test(document.getElementById("log")?.textContent ?? ""));
     assert.equal(await page.evaluate(() => (window as any).__pwned), undefined);
     assert.deepEqual(fake.creates, ["ORBIT", "ORBIT/Needs reply"]);
     await page.reload();
-    await page.waitForFunction(() => /Added the label "ORBIT\/Needs reply" to 1 email\./.test(document.getElementById("log")?.textContent ?? ""));
+    await page.waitForFunction(() => /Labels addedAdded to 1 email\.ORBIT\/Needs reply/.test(document.getElementById("log")?.textContent ?? ""));
     assert.equal(await page.evaluate(() => document.querySelectorAll("#log .proposal, #log .cardwrap").length), 0, "no settled card on a standard install");
-    assert.equal(await page.textContent("#log .emlabels a"), "Open in Gmail");
+    assert.equal(await page.locator("#log .a2ui-result a").first().textContent(), "Open in Gmail");
   } finally {
     await page.close();
   }

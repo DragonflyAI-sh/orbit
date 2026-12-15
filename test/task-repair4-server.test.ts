@@ -8,6 +8,7 @@ import type { ResearchLane } from "../src/research.ts";
 import type { SupervisorWake } from "../src/task-wake.ts";
 import { lastUser, stack } from "./tasks-fixture.ts";
 import { call } from "./threads-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // Repair 4 at server level (docs/adr/0003-supervised-tasks.md, "Repair 4"). SIMULATED: the real HTTP server and stores over temporary
 // directories, a scripted model, the fixture's fake routines (nothing really launches anywhere), no vault. Not live validation.
@@ -242,7 +243,7 @@ test("supervisor wake end to end (operator switch on in this test only): off unt
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
 try {
-  playwright = createRequire(import.meta.url)("playwright");
+  playwright = playwrightReady(createRequire(import.meta.url));
 } catch {
   /* skipped below */
 }

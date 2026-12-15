@@ -7,6 +7,7 @@ import { after, before, test } from "node:test";
 import { isPagePath } from "./helpers/sessions-ui.ts";
 import { pageHtml } from "../src/server.ts";
 import { serveWebAsset } from "./helpers/web-assets.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The running release in the expanded status line (the deployinfo block in src/web/index.html): "Deployed" is the time
 // deploy/pull-deploy.sh recorded for the running commit (/status deploy.lastDeployed.at), "Commit" is the commit the process
@@ -117,7 +118,7 @@ test("the markup: the status line leads with the status, then the services, then
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; browser-level deployment info checks skipped";
 
 const page0 = pageHtml(html, LA);

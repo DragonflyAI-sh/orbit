@@ -10,6 +10,7 @@ import { TASK_ASSISTANT_TOOL_NAMES, TASK_TURN_MAX_ROUNDS, TASK_TURN_TOOL_NAMES }
 import { call, say } from "./threads-fixture.ts";
 import { lastUser, stack } from "./tasks-fixture.ts";
 import type { TaskVaultPort } from "../src/task-vault.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // Supervised tasks through the real server (docs/adr/0003-supervised-tasks.md): the Assistant's task tools, a task session in Sessions,
 // one bounded supervised turn, escalation to the Assistant, the owner's confirmation, direct steering, status retrieval and the
@@ -379,7 +380,7 @@ test("restart: tasks, their session links and instructions survive; a turn cut o
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
 try {
-  playwright = createRequire(import.meta.url)("playwright");
+  playwright = playwrightReady(createRequire(import.meta.url));
 } catch {
   /* skipped below */
 }

@@ -3,13 +3,14 @@ import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { fakeSecret, seededJobs } from "./jobs-page-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The Jobs page in Chromium against the real server (docs/jobs-page.md): phone and desktop layout, keyboard access, deep links,
 // untrusted text, and a refresh that never resets what Rai opened, expanded, typed or scrolled. Skipped, saying so, without Playwright.
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; Jobs page browser tests skipped";
 
 let browser: any;

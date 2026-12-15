@@ -216,10 +216,11 @@ export function calendarSurface(r: CalendarResult): A2uiMessage {
     const p = r.plan;
     b.text(`**${plain(p.title)}**`);
     b.rows([
-      { line: plain(p.when) },
+      { line: `When: ${plain(p.when)}` },
       { line: `Calendar: ${plain(p.calendar)}` },
-      ...(p.guests.length ? [{ line: `Guests: ${plain(p.guests.join(", "))}` }] : []),
-      ...(p.location ? [{ line: `Where: ${plain(p.location)}` }] : []),
+      { line: `Time zone: ${plain(p.zone)}` },
+      ...(p.location ? [{ line: `Place: ${plain(p.location)}` }] : []),
+      { line: `Guests: ${p.guests.length ? plain(p.guests.join(", ")) : "None"}` },
     ]);
     for (const c of p.conflicts) b.text(`**Heads up:** ${plain(c)}`);
     b.text(dot("Not saved to the calendar.", plain(p.invitations), cal(p.handoff)), "caption");

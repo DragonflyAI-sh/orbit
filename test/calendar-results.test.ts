@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { withSurfaces } from "./helpers/surface-page.ts";
 import { mkdtempSync } from "node:fs";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -17,6 +18,7 @@ import { integrationStore } from "../src/integrations.ts";
 import { withoutDiagnostics } from "../src/post-details.ts";
 import { serveWebAsset } from "./helpers/web-assets.ts";
 import { call, rig, say, scripted } from "./threads-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // Typed calendar results, open times, plan-first scheduling and Google Calendar links (docs/calendar-results.md), offline: synthetic
 // iCal feeds, a fake fetch and fixed clocks. No real calendar is read and nothing is written anywhere.
@@ -342,9 +344,11 @@ test("server, standard install: the typed agenda stays; tool calls are not sent"
   assert.equal(reply.calendar[0].kind, "agenda");
   assert.equal(reply.calls, undefined);
   assert.doesNotMatch(JSON.stringify(v), /"calls"|calendar_upcoming|private-/, "no tool calls or addresses in a non-admin view");
+  // The page draws the result from its A2UI surface, carried by the same reply; there is no separate calendar script any more.
+  assert.equal(reply.surfaces.length, 1);
+  assert.equal(reply.surfaces[0].createSurface.surfaceId.startsWith("calendar_"), true);
   const js = await fetch(`http://127.0.0.1:${(s.x.server.address() as { port: number }).port}/calendar.js`);
-  assert.equal(js.status, 200);
-  assert.match(js.headers.get("content-type") ?? "", /javascript/);
+  assert.equal(js.status, 404);
 });
 
 test("server, admin install: the same reply keeps its calls for Details; disconnecting a calendar turns its links off", async () => {
@@ -363,7 +367,7 @@ test("server, admin install: the same reply keeps its calls for Details; disconn
 
 let playwright: any;
 try {
-  playwright = createRequire(import.meta.url)("playwright");
+  playwright = playwrightReady(createRequire(import.meta.url));
 } catch {
   /* skipped below */
 }
@@ -377,31 +381,33 @@ test("page: the agenda is outside Details, grouped by day, keyboard-usable at ph
     const page = await browser.newPage({ viewport: { width: 375, height: 800 } });
     const errors: string[] = [];
     page.on("pageerror", (e: Error) => errors.push(e.message));
-    // These checks are of the page's own result renderers; results are drawn from A2UI surfaces by default (docs/a2ui.md).
-    await page.addInitScript(() => { try { localStorage.setItem("orbit.results", "classic"); } catch { /* none */ } });
     await page.goto(`${base}/sessions/${s.t.id}`);
-    await page.waitForSelector(".calres", { timeout: 10000 });
-    assert.equal(await page.$eval(".calres", (e: Element) => Boolean(e.closest("details"))), false, "never inside Details");
+    await page.waitForSelector(".a2ui-result", { timeout: 10000 });
+    const result = page.locator(".a2ui-result").first();
+    assert.equal(await page.$eval(".a2ui-result", (e: Element) => Boolean(e.closest("details.mfoot"))), false, "never inside the post's Details");
     assert.equal(await page.$$eval("details.mfoot", (ds: HTMLDetailsElement[]) => ds.every((d) => !d.open)), true, "diagnostics stay collapsed");
-    assert.equal(await page.$eval(".calres .caldaytitle", (e: Element) => e.textContent), "Today · Mon, Dec 7");
-    const hrefs = await page.$$eval(".calres a", (as: HTMLAnchorElement[]) => as.map((a) => [a.href, a.rel, a.target]));
+    assert.match(await result.textContent(), /Today · Mon, Dec 7/);
+    const hrefs = await page.$$eval(".a2ui-result a", (as: HTMLAnchorElement[]) => as.map((a) => [a.href, a.rel, a.target]));
     assert.ok(hrefs.length >= 1);
     for (const [h, rel, target] of hrefs) {
       assert.ok(h.startsWith("https://calendar.google.com/calendar/"), h);
       assert.match(rel, /noopener/);
       assert.equal(target, "_blank");
     }
-    assert.equal(await page.$eval(".calres", (e: Element) => e.scrollWidth <= e.clientWidth + 1), true, "no sideways scroll at phone width");
-    // Keyboard: Show details on the Dentist row opens the place and the description as plain text.
-    const row = page.locator(".calrow", { hasText: "Dentist" });
-    await row.getByRole("button", { name: "Show details" }).focus();
+    assert.equal(await page.$eval(".a2ui-result", (e: Element) => e.scrollWidth <= e.clientWidth + 1), true, "no sideways scroll at phone width");
+    // The Dentist row shows its place; its description is folded away under "Details" and opens from the keyboard, as plain text.
+    const row = page.locator(".a2ui-rows > .a2ui-column", { hasText: "Dentist" });
+    assert.match(await row.textContent(), /Main St Dental/);
+    const fold = row.locator("details");
+    assert.equal(await fold.evaluate((d: HTMLDetailsElement) => d.open), false);
+    await fold.locator("summary").focus();
     await page.keyboard.press("Enter");
-    await row.locator("pre.caltext").waitFor();
-    assert.match(await row.locator(".calpanel").textContent(), /Place: Main St Dental/);
-    assert.equal(await row.getByRole("button", { name: "Hide details" }).getAttribute("aria-expanded"), "true");
-    assert.equal(await row.getByRole("link", { name: "Open in Google Calendar" }).count(), 1);
-    const soccer = page.locator(".calrow", { hasText: "Soccer" });
-    assert.equal(await soccer.locator("a").count(), 0, "an Outlook event has no Google link");
+    assert.equal(await fold.evaluate((d: HTMLDetailsElement) => d.open), true);
+    assert.match(await fold.textContent(), /Description/);
+    assert.equal(await row.getByRole("link", { name: /Open in Google Calendar/ }).count(), 1);
+    assert.equal(await row.locator("img, script, iframe").count(), 0, "nothing from the event is loaded as markup");
+    const soccer = page.locator(".a2ui-rows > .a2ui-column", { hasText: "Soccer" });
+    assert.equal(await soccer.getByRole("link", { name: /Open in Google Calendar/ }).count(), 0, "an Outlook event has no Google event link");
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();
@@ -416,43 +422,51 @@ test("page: a proposed event is a preview, editable before the Google Calendar r
     const page = await browser.newPage({ viewport: { width: 375, height: 800 } });
     const errors: string[] = [];
     page.on("pageerror", (e: Error) => errors.push(e.message));
-    // These checks are of the page's own result renderers; results are drawn from A2UI surfaces by default (docs/a2ui.md).
-    await page.addInitScript(() => { try { localStorage.setItem("orbit.results", "classic"); } catch { /* none */ } });
     await page.goto(`${base}/sessions/${s.t.id}`);
-    await page.waitForSelector(".calres.plan", { timeout: 10000 });
-    const card = page.locator(".calres.plan");
-    assert.match(await card.textContent(), /Proposed event \(not saved\).*Calendar: Work.*Time zone: America\/Los_Angeles.*Guests: sam@example\.com.*Invitations: None sent/s);
-    const review = card.getByRole("link", { name: "Review in Google Calendar" });
+    await page.waitForSelector(".a2ui-result", { timeout: 10000 });
+    const card = page.locator(".a2ui-result").first();
+    const plan = card.locator(":scope > .a2ui-card");
+    const shown = card.locator(".a2ui-shown");
+    const status = card.locator(":scope > .cardstate");
+    assert.match(await plan.textContent(), /Proposed event \(not saved\).*Calendar: Work.*Time zone: America\/Los_Angeles.*Guests: sam@example\.com.*None sent/s);
+    const review = plan.getByRole("link", { name: "Review in Google Calendar" });
     assert.equal(new URL(await review.getAttribute("href")).searchParams.get("dates"), "20261207T100000/20261207T103000");
-    await card.getByRole("button", { name: "Edit before review" }).click();
-    await card.getByLabel("Start time").fill("11:00");
-    await card.getByLabel("End time").fill("11:45");
-    await card.getByRole("button", { name: "Update preview" }).click();
-    const u = new URL(await review.getAttribute("href"));
+    // The title, date and times are fields with the plan's own values; "Update preview" answers with a new preview under the plan.
+    assert.deepEqual(await plan.locator("input").evaluateAll((is: HTMLInputElement[]) => is.map((i) => [i.name, i.type, i.value])), [["title", "text", "Coffee with Sam"], ["date", "date", "2026-12-07"], ["startTime", "time", "10:00"], ["endTime", "time", "10:30"]]);
+    const start = plan.locator('input[name="startTime"]');
+    const end = plan.locator('input[name="endTime"]');
+    const update = plan.getByRole("button", { name: "Update preview" });
+    const edited = shown.getByRole("link", { name: "Review in Google Calendar" });
+    await start.fill("11:00");
+    await end.fill("11:45");
+    await update.click();
+    await edited.waitFor();
+    const u = new URL(await edited.getAttribute("href"));
     assert.equal(u.searchParams.get("dates"), "20261207T110000/20261207T114500");
     assert.deepEqual([...u.searchParams.keys()].sort(), ["action", "ctz", "dates", "text"]);
-    assert.match(await card.locator(".calstatus").textContent(), /ask ORBIT to plan again to re-check/);
-    // The When line keeps the friendly format after an edit (review finding: it showed raw "2026-12-07, 11:00 – 11:45").
-    assert.match(await card.locator(".calplan").textContent(), /When: Mon, Dec 7, 11:00 AM – 11:45 AM/);
-    // An edit that runs past midnight is refused like an end before the start; the link is left as it was.
-    await card.getByRole("button", { name: "Edit before review" }).click();
-    await card.getByLabel("Start time").fill("23:30");
-    await card.getByLabel("End time").fill("00:30");
-    await card.getByRole("button", { name: "Update preview" }).click();
-    assert.match(await card.locator(".calstatus").textContent(), /same-day events only/);
-    assert.equal(new URL(await review.getAttribute("href")).searchParams.get("dates"), "20261207T110000/20261207T114500");
-    await card.getByLabel("Start time").fill("11:00");
-    await card.getByLabel("End time").fill("11:45");
-    await card.getByRole("button", { name: "Update preview" }).click();
-    assert.match(await card.locator(".calplan").textContent(), /When: Mon, Dec 7, 11:00 AM – 11:45 AM/);
-    // An end before the start is refused on the page, and the link is left as it was.
-    await card.getByRole("button", { name: "Edit before review" }).click();
-    await card.getByLabel("End time").fill("10:00");
-    await card.getByRole("button", { name: "Update preview" }).click();
-    assert.match(await card.locator(".calstatus").textContent(), /end must be after the start/);
-    assert.equal(new URL(await review.getAttribute("href")).searchParams.get("dates"), "20261207T110000/20261207T114500");
+    assert.match(await shown.textContent(), /ask to plan it again to re-check/);
+    // The When line of the preview is in the friendly format.
+    assert.match(await shown.textContent(), /Mon, Dec 7, 11:00 AM – 11:45 AM/);
+    assert.equal(await status.textContent(), "Preview updated. Nothing is saved.");
+    // An edit that runs past midnight is refused like an end before the start; the preview is left as it was.
+    await start.fill("23:30");
+    await end.fill("00:30");
+    await update.click();
+    await card.locator(":scope > .cardstate.bad").waitFor();
+    assert.match(await status.textContent(), /the end must be after the start and before midnight/);
+    assert.equal(new URL(await edited.getAttribute("href")).searchParams.get("dates"), "20261207T110000/20261207T114500");
+    await start.fill("11:00");
+    await end.fill("10:00");
+    await update.click();
+    await page.waitForTimeout(150);
+    assert.match(await status.textContent(), /the end must be after the start/);
+    assert.equal(new URL(await edited.getAttribute("href")).searchParams.get("dates"), "20261207T110000/20261207T114500");
+    assert.equal(new URL(await review.getAttribute("href")).searchParams.get("dates"), "20261207T100000/20261207T103000", "the plan's own link is never changed");
+    // Escape on the preview puts it away and returns the keyboard to the button that opened it.
+    await edited.focus();
     await page.keyboard.press("Escape");
-    assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Edit before review", "Escape closes the form and returns focus");
+    assert.equal(await shown.locator("a").count(), 0);
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent), "Update preview", "Escape closes the preview and returns focus");
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();
@@ -470,7 +484,7 @@ test("page: one reply with a Gmail labels-added summary and a calendar agenda sh
     { id: "a", role: "assistant", at: "2026-12-07T16:00:05Z", text: "Done, and here is today.", status: "done", provenance: "live", source: "model/x", labelsAdded: { labels: [{ name: "Clients", gmail: gmailLabelLink(USER, "Clients") }], messages: 2 }, calendar },
   ] };
   const html = readFileSync(new URL("../src/web/index.html", import.meta.url), "utf8");
-  const scripts: Record<string, string> = Object.fromEntries(["a2ui.js", "email.js", "calendar.js"].map((f) => [`/${f}`, readFileSync(new URL(`../src/web/${f}`, import.meta.url), "utf8")]));
+  const scripts: Record<string, string> = Object.fromEntries(["a2ui.js"].map((f) => [`/${f}`, readFileSync(new URL(`../src/web/${f}`, import.meta.url), "utf8")]));
   const srv = createServer((req, res) => {
     const url = new URL(req.url!, "http://x");
     const json = (code: number, body: unknown) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(body)); };
@@ -482,7 +496,7 @@ test("page: one reply with a Gmail labels-added summary and a calendar agenda sh
     if (url.pathname === "/chat/proposals") return json(200, { proposals: [] });
     if (url.pathname === "/jobs") return json(200, { jobs: [] });
     if (url.pathname === "/threads") return json(200, { threads: [{ id: ID, title: "Both", archived: false, rev: 1, busy: false, openCards: 0, messageCount: 2 }], notice: null });
-    if (url.pathname === `/threads/${ID}`) return json(200, { thread });
+    if (url.pathname === `/threads/${ID}`) return json(200, { thread: withSurfaces(thread) });
     json(404, { error: "not found" });
   });
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
@@ -491,17 +505,15 @@ test("page: one reply with a Gmail labels-added summary and a calendar agenda sh
     const page = await browser.newPage({ viewport: { width: 375, height: 900 }, locale: "en-US" });
     const errors: string[] = [];
     page.on("pageerror", (e: Error) => errors.push(e.message));
-    // These checks are of the page's own result renderers; results are drawn from A2UI surfaces by default (docs/a2ui.md).
-    await page.addInitScript(() => { try { localStorage.setItem("orbit.results", "classic"); } catch { /* none */ } });
     await page.goto(`http://127.0.0.1:${(srv.address() as { port: number }).port}/#chat/${ID}`);
-    await page.waitForSelector("#log .calres", { timeout: 10000 });
-    await page.waitForSelector("#log .emlabels", { timeout: 10000 });
+    await page.waitForFunction(() => document.querySelectorAll("#log .a2ui-result").length === 2, undefined, { timeout: 10000 });
     const row = page.locator("#log .msg", { hasText: "Done, and here is today." }).first();
-    assert.equal(await row.locator(".emlabels").isVisible(), true);
-    assert.equal(await row.locator(".calres").isVisible(), true);
-    assert.equal(await row.locator(".emlabels, .calres").evaluateAll((ns: Element[]) => ns.every((n) => !n.closest("details"))), true);
-    assert.match(await row.locator(".emlabels").textContent(), /Clients/);
-    assert.equal(await row.locator(".calres .caldaytitle").first().textContent(), "Today · Mon, Dec 7");
+    const labels = row.locator(".a2ui-result", { hasText: "Labels added" });
+    const agenda = row.locator(".a2ui-result", { hasText: "Today · Mon, Dec 7" });
+    assert.equal(await labels.isVisible(), true);
+    assert.equal(await agenda.isVisible(), true);
+    assert.equal(await row.locator(".a2ui-result").evaluateAll((ns: Element[]) => ns.every((n) => !n.closest("details.mfoot"))), true);
+    assert.match(await labels.textContent(), /Clients/);
     assert.deepEqual(errors, []);
   } finally {
     await browser.close();

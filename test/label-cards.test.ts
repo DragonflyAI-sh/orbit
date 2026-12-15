@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { withSurfaces } from "./helpers/surface-page.ts";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -21,6 +22,7 @@ import { fakeImap } from "./helpers/fake-imap.ts";
 import type { FakeMessage } from "./helpers/fake-imap.ts";
 import { serveWebAsset } from "./helpers/web-assets.ts";
 import { call, rig, say, scripted } from "./threads-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // Settled Gmail label-change cards (docs/email-results.md, "Settled label changes"), the "Labels added" summary ("Labels added") and
 // the "Open in Gmail" wording ("Gmail links"): on the server for both install roles (thread views, the Assistant, AG-UI, channels),
@@ -277,14 +279,14 @@ test("units: the Gmail search fallback URL is unchanged by the new label", () =>
 
 let playwright: any;
 try {
-  playwright = createRequire(import.meta.url)("playwright");
+  playwright = playwrightReady(createRequire(import.meta.url));
 } catch {
   /* skipped below */
 }
 const skip = playwright ? false : "Playwright is not installed here; browser checks skipped";
 
 const html = readFileSync(new URL("../src/web/index.html", import.meta.url), "utf8");
-const scripts: Record<string, string> = Object.fromEntries(["a2ui.js", "email.js"].map((f) => [`/${f}`, readFileSync(new URL(`../src/web/${f}`, import.meta.url), "utf8")]));
+const scripts: Record<string, string> = Object.fromEntries(["a2ui.js"].map((f) => [`/${f}`, readFileSync(new URL(`../src/web/${f}`, import.meta.url), "utf8")]));
 const PLAIN = "44444444-4444-4444-8444-444444444444";
 const KEY = accountKeyOf(USER);
 const SEARCH_URL = `${GMAIL_ORIGIN}/mail/?authuser=casey%40example.com#search/rfc822msgid%3Ax%40mail.example`;
@@ -368,8 +370,9 @@ const server = createServer((req, res) => {
   }
   if (url.pathname === "/jobs") return json(200, { jobs: [] });
   if (url.pathname === "/threads") return json(200, { threads: [{ id: PLAIN, title: "Plain", archived: false, rev: thread.rev, busy: false, openCards: 1, messageCount: thread.messages.length }], notice: null });
-  if (url.pathname === `/threads/${PLAIN}`) return json(200, { thread });
-  if (url.pathname === "/assistant") return json(200, { assistant });
+  // Each reply carries its results as A2UI surfaces, as the server's views do (the page draws results from them).
+  if (url.pathname === `/threads/${PLAIN}`) return json(200, { thread: withSurfaces(thread) });
+  if (url.pathname === "/assistant") return json(200, { assistant: withSurfaces(assistant) });
   json(404, { error: "not found" });
 });
 
@@ -388,8 +391,6 @@ async function open(hash: string, o: { cards?: "classic" | "a2ui"; width?: numbe
   if (o.cards) await context.addInitScript((v: string) => { try { localStorage.setItem("orbit.cards", v); } catch { /* none */ } }, o.cards);
   page = await context.newPage();
   page.on("pageerror", (e: Error) => { throw e; });
-  // These checks are of the page's own result renderers; results are drawn from A2UI surfaces by default (docs/a2ui.md).
-  await page.addInitScript(() => { try { localStorage.setItem("orbit.results", "classic"); } catch { /* none */ } });
   await page.goto(`${base}${hash}`);
   const sel = hash.startsWith("#chat") ? "#log" : "#alog";
   await page.waitForFunction((s: string) => document.querySelectorAll(`${s} .msg`).length >= 2, sel);
@@ -417,19 +418,19 @@ for (const mode of ["a2ui", "classic"] as const) {
     assert.equal(await pending.first().locator("button", { hasText: /Change labels|Confirm/ }).first().isVisible(), true);
     // The summary: in the normal flow, visible, one link per label.
     const row = replyRow(sel, "I added the labels.");
-    const box = row.locator(".emlabels");
+    const box = row.locator(".a2ui-result", { hasText: "Labels added" });
     assert.equal(await box.isVisible(), true);
     assert.equal(await box.evaluate((e: Element) => e.closest("details") === null), true);
-    assert.equal(await box.locator(".emtitle").textContent(), "Added 2 labels to 3 emails.");
-    const links = await box.locator("a").evaluateAll((as: HTMLAnchorElement[]) => as.map((a) => [a.textContent, a.getAttribute("aria-label"), a.href]));
+    assert.equal(await box.locator(".a2ui-text").first().textContent(), "Added to 3 emails.");
+    // A link in a row is named with its row, so a list of links read aloud says which label each one belongs to.
+    const links = await box.locator("a").evaluateAll((as: HTMLAnchorElement[]) => as.map((a) => [a.textContent, a.getAttribute("aria-label"), a.href, a.target, a.rel]));
     assert.deepEqual(links, [
-      ["Open in Gmail", "Big Clients — Open in Gmail", `${GMAIL_ORIGIN}/mail/?authuser=casey%40example.com#label/Big+Clients`],
-      ["Mark as Read", "Big Clients — Mark as Read", `${GMAIL_ORIGIN}/mail/u/0/#search/label%3A%22Big%20Clients%22`],
-      ["Open in Gmail", "Work/Projects — Open in Gmail", `${GMAIL_ORIGIN}/mail/?authuser=casey%40example.com#label/Work%2FProjects`],
-      ["Mark as Read", "Work/Projects — Mark as Read", `${GMAIL_ORIGIN}/mail/u/0/#search/label%3AWork%2FProjects`],
+      ["Open in Gmail", "Big Clients — Open in Gmail", `${GMAIL_ORIGIN}/mail/?authuser=casey%40example.com#label/Big+Clients`, "_blank", "noopener noreferrer"],
+      ["Mark as Read", "Big Clients — Mark as Read", `${GMAIL_ORIGIN}/mail/u/0/#search/label%3A%22Big%20Clients%22`, "_blank", "noopener noreferrer"],
+      ["Open in Gmail", "Work/Projects — Open in Gmail", `${GMAIL_ORIGIN}/mail/?authuser=casey%40example.com#label/Work%2FProjects`, "_blank", "noopener noreferrer"],
+      ["Mark as Read", "Work/Projects — Mark as Read", `${GMAIL_ORIGIN}/mail/u/0/#search/label%3AWork%2FProjects`, "_blank", "noopener noreferrer"],
     ]);
-    assert.match((await box.locator("a.emmarkread").first().getAttribute("title"))!, /Nothing is marked read from here/);
-    assert.deepEqual(await box.locator(".emlabelname").allTextContents(), ["Big Clients", "Work/Projects"]);
+    assert.deepEqual(await box.locator(".a2ui-rows > .a2ui-column > .a2ui-text:first-child").allTextContents(), ["Big Clients", "Work/Projects"]);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), true, "no sideways scroll on a phone");
     // Opening Details shows the cards there; the summary stays where it is. A poll keeps the reader's choice.
     await row.locator(":scope > details.mfoot > summary").click();
@@ -443,18 +444,18 @@ for (const mode of ["a2ui", "classic"] as const) {
     const again = await open("#assistant", { cards: mode });
     await page.waitForSelector(`${again} [data-card="L2"]`, { state: "attached" });
     assert.deepEqual([await placement(again, "L1"), await placement(again, "L2")], ["details-closed", "details-closed"]);
-    assert.equal(await page.isVisible(`${again} .emlabels`), true);
+    assert.equal(await page.locator(`${again} .a2ui-result`, { hasText: "Labels added" }).isVisible(), true);
   });
 }
 
 test("browser (non-admin): no settled label card, no reference and no Details for it; the summary links are visible", { skip }, async () => {
   reset({ admin: false });
   const sel = await open("#assistant");
-  await page.waitForSelector(`${sel} .emlabels`);
+  await page.waitForSelector(`${sel} .a2ui-result`);
   assert.equal(await page.$$eval(`${sel} [data-card="L1"], ${sel} [data-card="L2"]`, (x: Element[]) => x.length), 0);
   const row = replyRow(sel, "I added the labels.");
   assert.equal(await row.locator("details.mfoot [data-card], details.mfoot .cardwrap").count(), 0, "nothing of the card in Details either");
-  assert.equal(await row.locator(".emlabels a").count(), 4, "Open in Gmail and Mark as Read per label");
+  assert.equal(await row.locator(".a2ui-result", { hasText: "Labels added" }).locator("a").count(), 4, "Open in Gmail and Mark as Read per label");
   assert.doesNotMatch(await row.textContent(), /SYNTH-LABEL-SUMMARY|digest|Add Gmail labels/);
   // The waiting card stays actionable for the owner.
   assert.equal(await page.$$eval(`${sel} .cardwrap`, (ns: Element[]) => ns.filter((n) => !n.closest("details")).length), 1);
@@ -488,7 +489,9 @@ for (const mode of ["a2ui", "classic"] as const) {
     await page.evaluate(`loadThread(${JSON.stringify(PLAIN)}, true)`);
     await page.waitForSelector(`${sel} [data-card="T1"]`, { state: "attached" });
     assert.equal(await placement(sel, "T1"), "details-closed");
-    assert.equal(await page.textContent(`${sel} .emlabels .emtitle`), 'Added the label "Clients" to 1 email.');
+    const added = page.locator(`${sel} .a2ui-result`, { hasText: "Labels added" });
+    assert.equal(await added.locator(".a2ui-text").first().textContent(), "Added to 1 email.");
+    assert.deepEqual(await added.locator(".a2ui-rows > .a2ui-column > .a2ui-text:first-child").allTextContents(), ["Clients"]);
     assert.equal(await page.evaluate(() => (window as any).__inline), 0, "no settled card was drawn inline at any point");
   });
 }
@@ -499,7 +502,7 @@ test("browser: a non-admin's settled card is simply gone after Confirm", { skip 
   await page.waitForSelector(`${sel} .cardwrap`);
   await page.locator(`${sel} .cardwrap button`, { hasText: /Confirm/ }).first().click();
   await page.evaluate(`loadThread(${JSON.stringify(PLAIN)}, true)`);
-  await page.waitForSelector(`${sel} .emlabels`);
+  await page.waitForSelector(`${sel} .a2ui-result`);
   assert.equal(await page.$$eval(`${sel} .cardwrap, ${sel} [data-card]`, (x: Element[]) => x.length), 0);
   assert.equal(await page.$$eval(`${sel} details.mfoot .proposal, ${sel} details.mfoot .a2ui-card`, (x: Element[]) => x.length), 0);
 });
@@ -507,16 +510,17 @@ test("browser: a non-admin's settled card is simply gone after Confirm", { skip 
 test("browser: every Gmail navigation link says Open in Gmail; the search fallback keeps its URL and says it searches", { skip }, async () => {
   reset();
   const sel = await open("#assistant");
-  await page.waitForSelector(`${sel} .emailres a`);
-  const res = page.locator(`${sel} .emailres:not(.emlabels)`).first();
-  const group = res.locator(".emhead a");
-  assert.equal(await group.textContent(), "Open in Gmail", "a group's search link");
-  assert.equal(await group.getAttribute("href"), GROUP_URL);
-  const item = res.locator(".emrow a").first();
+  await page.waitForSelector(`${sel} .a2ui-result a`);
+  const res = page.locator(`${sel} .a2ui-result`).first();
+  const group = res.locator("a", { hasText: "Open this search in Gmail" });
+  assert.equal(await group.getAttribute("href"), GROUP_URL, "a group's search link");
+  const item = res.locator(".a2ui-rows a").first();
   assert.equal(await item.textContent(), "Open in Gmail");
   assert.equal(await item.getAttribute("href"), SEARCH_URL, "the same account-bound search URL as before");
-  assert.match((await item.getAttribute("title"))!, /Opens Gmail's search rfc822msgid:x@mail\.example .*does not open the message directly/);
-  assert.equal(await page.$$eval(`${sel} .emailres a`, (as: Element[]) => as.filter((a) => /Search in Gmail|Open search in Gmail/.test(a.textContent ?? "")).length), 0);
-  // No trusted link: the exact search to copy, as before.
-  assert.equal(await res.locator(".emrow").nth(1).locator("button", { hasText: "Copy Gmail search" }).count(), 1);
+  assert.equal(await item.getAttribute("aria-label"), "Hello — Open in Gmail");
+  assert.equal(await page.$$eval(`${sel} .a2ui-result a`, (as: Element[]) => as.filter((a) => /Search in Gmail|Open search in Gmail/.test(a.textContent ?? "")).length), 0);
+  // No trusted link: the exact search to paste into Gmail, as text, and no link at all for that message.
+  const second = res.locator(".a2ui-rows > .a2ui-column").nth(1);
+  assert.match(await second.textContent(), /Gmail search: rfc822msgid:y@mail\.example/);
+  assert.equal(await second.locator("a").count(), 0);
 });

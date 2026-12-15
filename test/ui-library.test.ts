@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { shellServer } from "./helpers/shell-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The web page's component library (docs/ui-library.md): Pico CSS 2.1.1, ORBIT's scoped build, vendored in
 // src/web/vendor/pico and served by ORBIT. These checks pin the vendored file, how the page loads it (its own cascade layer,
@@ -58,7 +59,7 @@ test("the page imports it first, into its own cascade layer, from ORBIT's own ad
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; component library browser checks skipped";
 
 let chromium: any;

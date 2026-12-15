@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { after, before, test } from "node:test";
 import { shellServer } from "./helpers/shell-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // What Return/Enter does in the message boxes (docs/design-system.md, "Composer keys"): on a touch-first device (coarse
 // primary pointer, no fine pointer anywhere) Return inserts a new line and only Send sends; elsewhere Enter sends and
@@ -43,7 +44,7 @@ test("Enter: sends on keyboard devices; adds a line on touch-first ones; Shift a
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; composer key browser checks skipped";
 
 let chromium: any;

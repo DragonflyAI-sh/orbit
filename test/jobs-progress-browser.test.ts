@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { seededJobs } from "./jobs-page-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The Jobs page in Chromium against the real server: a research job whose tool was served but which has not checked in reads "awaiting
 // first check-in" with no runner activity (dispatch times are not shown as activity), and an overdue job shows its first-callback alert as
@@ -10,7 +11,7 @@ import { seededJobs } from "./jobs-page-fixture.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; Jobs progress browser tests skipped";
 
 let browser: any;

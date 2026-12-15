@@ -6,6 +6,7 @@ import { cloneMemory } from "../src/memory.ts";
 import { vaultEdits } from "../src/vault/tools.ts";
 import { rig } from "./threads-fixture.ts";
 import { git, makeFixture, SEED } from "./vault-fixture.ts";
+import { playwrightReady } from "./helpers/browser.ts";
 
 // The file viewer (docs/file-viewer.md) in Chromium against the REAL server (buildServer, the real index.html and files.js) over a
 // real vault clone: a throwaway bare git repository with a synthetic token (test/vault-fixture.ts). Clicking a file in the sidebar
@@ -16,7 +17,7 @@ import { git, makeFixture, SEED } from "./vault-fixture.ts";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 let playwright: any;
-try { playwright = createRequire(import.meta.url)("playwright"); } catch { /* skipped below */ }
+try { playwright = playwrightReady(createRequire(import.meta.url)); } catch { /* skipped below */ }
 const skip = playwright ? false : "Playwright is not installed here; file viewer browser checks skipped";
 
 let browser: any;
