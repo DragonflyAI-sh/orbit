@@ -130,6 +130,9 @@ export function threadService(d: {
   // Resolves a message's stored galleries for the page, under the policy of the conversation that shows them (src/photo-access.ts
   // photoDisplay). Present: photos_show may display galleries in this store's replies. Absent: display is refused.
   galleries?: (threadId: string, stored: StoredGallery[] | undefined) => GalleryView[] | undefined;
+  // The conversation-local recent-photo block for a turn's reference material (src/photo-recent.ts): the photos this conversation
+  // recently attached, displayed and listed, with positions, refs and saved metadata text. Never image data. Absent: no block.
+  recentPhotos?: (threadId: string, t: Thread) => string | undefined;
   // Per-post diagnostics (src/post-details.ts): whether views carry tool calls, notes read and task-execution prompts. The server
   // passes the admin-role decision; a service built without it (tests) keeps them.
   diagnostics?: boolean;
@@ -321,7 +324,13 @@ export function threadService(d: {
     }
     const mid = threads.beginAssistant(id);
     const t = threads.get(id)!;
-    const notes = [prep.notes, await recent?.note(), d.summaryNote ? d.summaryNote(t) : summaryNote(t), t.cards.length ? dataBlock("proposal-cards", `Proposal cards in this thread, from ORBIT's records:\n${(d.maxCardLines ? cardLines(t).slice(-d.maxCardLines) : cardLines(t)).join("\n")}`) : undefined].filter(Boolean).join("\n\n") || undefined;
+    let photoBlock: string | undefined;
+    try {
+      photoBlock = d.recentPhotos?.(id, t);
+    } catch {
+      // A failure to describe recent photos never blocks the reply; the tools still resolve refs on their own.
+    }
+    const notes = [prep.notes, await recent?.note(), d.summaryNote ? d.summaryNote(t) : summaryNote(t), photoBlock, t.cards.length ? dataBlock("proposal-cards", `Proposal cards in this thread, from ORBIT's records:\n${(d.maxCardLines ? cardLines(t).slice(-d.maxCardLines) : cardLines(t)).join("\n")}`) : undefined].filter(Boolean).join("\n\n") || undefined;
     // Photos (docs/photos.md): load the bounded set this request may carry, and refuse rather than drop photos the model cannot take.
     const photoNotes: string[] = [];
     // Set once photos passed ORBIT's own check and go out with the request: a failure after that is the provider's, not a local block.
@@ -397,7 +406,7 @@ export function threadService(d: {
           },
           ...(d.galleries ? { display: { maxGalleries: GALLERIES_PER_MESSAGE_MAX, maxItems: GALLERY_ITEMS_MAX } } : {}),
           // The turn's identity, from this service's own records (never model text): what photo observations are attributed to.
-          ...(d.origin ? { turn: { conversation: d.origin(id), replyMessage: mid, userMessage, model: model.status().impl }, delivered } : {}),
+          ...(d.origin ? { turn: { conversation: d.origin(id), replyMessage: mid, userMessage, ...(prep.author ? {} : { userText: text }), model: model.status().impl }, delivered } : {}),
           onCall: ({ call_id, name, arguments: args, output, record, display }) => {
             // Only the turn that holds the thread writes to it.
             if (!threads.holds(id, token)) throw new Error("This turn no longer holds the thread.");
