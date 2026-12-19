@@ -268,6 +268,15 @@
      leaves Sessions room for its title from about 640px. */
   @media (min-width: 561px) and (max-width: 699.98px) { .bar nav a { padding-left: 8px; padding-right: 8px; } }
   @media (max-width: 360px) { .bar nav a { padding-left: 5px; padding-right: 5px; font-size: var(--text-sm); } }
+  /* The same row must hold whatever font the device has. The rule above fits the four links at 320px with a typical phone font;
+     with a wider one (a larger text size, or a system font with wide letters) the last link used to drop to a second row, which
+     doubled the header and put it over the first links' touch area. So at these widths the links never wrap: they give up
+     padding first and then narrow, each still a full-height target. A link is clipped sideways only (overflow-x: clip), never
+     up and down: its touch frame (::after, below) reaches above and below it and must not be cut off. */
+  @media (max-width: 360px) {
+    .bar nav { flex-wrap: nowrap; }
+    .bar nav a { flex: 1 1 auto; min-width: 0; padding-left: 3px; padding-right: 3px; overflow-x: clip; }
+  }
   @media (max-width: 400px) { body[data-tab="chat"] .brand .wordmark { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); white-space: nowrap; } }
   /* Touch screens: header controls are at least 36px tall and 44px wide, and an invisible frame around each (::after) makes
      the hit area 44px tall without making the header taller. */
@@ -1150,6 +1159,10 @@
   #jobs pre.ltbody { margin: 0; padding: 8px 10px; white-space: pre-wrap; overflow-wrap: anywhere; font: var(--text-xs)/var(--leading-code) var(--font-mono); border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg); overflow: auto; max-height: calc(var(--app-1) * 70); overscroll-behavior: contain; }
   #jobs pre.ltbody.folded { max-height: 16em; }
   #jobs .steeritem { display: flex; flex-direction: column; gap: 4px; padding: 6px 0; border-top: 1px solid var(--line); }
+  /* A steer's state is a whole sentence ("queued, not yet received by the runner"), unlike the one-word chips elsewhere. In a
+     narrow column it wraps inside its badge instead of pushing the row, and the page, wider than the screen. */
+  #jobs .steeritem .row { flex-wrap: wrap; min-width: 0; }
+  #jobs .steeritem .badge { white-space: normal; overflow-wrap: anywhere; }
   #jobs .warnline { color: var(--warn); }
   #jobs .times { margin: 0; padding-left: 1.1em; font-size: var(--text-sm); }
   #jobs .evs { display: flex; flex-direction: column; }

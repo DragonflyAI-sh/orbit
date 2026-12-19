@@ -110,7 +110,10 @@ test("the scoped build: every rule is under .pico except Pico's own variables an
 
 test("browser: the library changes nothing outside a .pico element (computed styles with and without it), and loads nothing from elsewhere", { skip }, async () => {
   const snap = (page: any) => page.evaluate(() => {
-    const SIZE = new Set(["width", "height", "inline-size", "block-size", "perspective-origin", "transform-origin"]);
+    // Used geometry, not style: the box size, the origins worked out from it, and the resolved offsets of a positioned element
+    // (getComputedStyle reports top/bottom of an absolutely positioned box in pixels, which move by a pixel when a .pico control
+    // above it is a pixel taller).
+    const SIZE = new Set(["width", "height", "inline-size", "block-size", "perspective-origin", "transform-origin", "top", "right", "bottom", "left", "inset-block-start", "inset-block-end", "inset-inline-start", "inset-inline-end"]);
     const out: Record<string, string> = {};
     const path = (e: Element): string => (e.id ? `#${e.id}` : e.parentElement ? `${path(e.parentElement)}>${e.tagName}:${[...e.parentElement.children].indexOf(e)}` : e.tagName);
     for (const e of [document.documentElement, ...document.querySelectorAll("body *")]) {
@@ -129,7 +132,12 @@ test("browser: the library changes nothing outside a .pico element (computed sty
     const keys = Object.keys(without).filter((k) => k in withLib);
     assert.ok(keys.length > 200, `compared enough elements (${keys.length})`);
     const differ = keys.filter((k) => withLib[k] !== without[k]);
-    assert.deepEqual(differ, [], `identical outside .pico in ${colorScheme}`);
+    // Which properties differ, for the first few elements, so a failure says what changed and not only where.
+    const why = differ.slice(0, 3).map((k) => {
+      const [x, y] = [withLib[k]!.split(";"), without[k]!.split(";")];
+      return `${k}: ${x.filter((p: string, i: number) => p !== y[i]).slice(0, 6).join(" | ")} (without: ${y.filter((p: string, i: number) => p !== x[i]).slice(0, 6).join(" | ")})`;
+    });
+    assert.deepEqual(differ, [], `identical outside .pico in ${colorScheme}\n${why.join("\n")}`);
     // The library really did load (inside .pico it does change things).
     assert.notEqual(await a.page.$eval("#navproject", (s: HTMLElement) => getComputedStyle(s).backgroundImage), "none");
     assert.equal(await b.page.$eval("#navproject", (s: HTMLElement) => getComputedStyle(s).backgroundImage), "none");

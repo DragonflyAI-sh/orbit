@@ -29,7 +29,20 @@ async function open(width: number, path: string, opts: { clock?: boolean; filler
   await page.goto(`${base}${path.replace("$ID", s.id).replace("$LEGACY", s.legacy).replace("$DONE", s.done)}`);
   return { s, page, problems, base };
 }
-const noPageScroll = (page: any) => page.evaluate(() => ({ doc: document.documentElement.scrollWidth <= window.innerWidth, jobs: document.getElementById("jobs")!.scrollWidth <= document.getElementById("jobs")!.clientWidth }));
+// `wide`: when something is wider than the Jobs page, what it is (the few widest offenders), so a failure says where to look.
+const noPageScroll = (page: any) => page.evaluate(() => {
+  const jobs = document.getElementById("jobs")!;
+  const out: { doc: boolean; jobs: boolean; wide?: string[] } = { doc: document.documentElement.scrollWidth <= window.innerWidth, jobs: jobs.scrollWidth <= jobs.clientWidth };
+  if (!out.jobs) {
+    out.wide = [`#jobs scrollWidth ${jobs.scrollWidth} > clientWidth ${jobs.clientWidth} (box ${jobs.getBoundingClientRect().width})`];
+    const edge = jobs.getBoundingClientRect().right;
+    out.wide.push(...[...jobs.querySelectorAll("*")].map((e) => ({ e, over: e.getBoundingClientRect().right - edge })).filter((x) => x.over > 0.5).sort((a, b) => b.over - a.over).slice(0, 5)
+      .map((x) => `${x.e.tagName.toLowerCase()}${x.e.id ? `#${x.e.id}` : ""}.${String((x.e as HTMLElement).className).replace(/\s+/g, ".").slice(0, 40)} +${Math.round(x.over)}px "${(x.e.textContent ?? "").trim().slice(0, 40)}"`));
+    // Something that scrolls its own content sideways and is wider inside than out.
+    out.wide.push(...[...jobs.querySelectorAll("*")].filter((e) => e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).overflowX === "visible").slice(0, 5).map((e) => `overflowing: ${e.tagName.toLowerCase()}.${String((e as HTMLElement).className).slice(0, 40)} ${e.scrollWidth}>${e.clientWidth} "${(e.textContent ?? "").trim().slice(0, 40)}"`));
+  }
+  return out;
+});
 
 for (const width of [390, 1280]) {
   test(`browser ${width}px: the list shows title, id, lane, state and health apart, pages, and filters without a page reload`, { skip }, async () => {
