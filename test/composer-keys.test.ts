@@ -95,6 +95,9 @@ test("browser phone: Ctrl/Cmd+Enter sends (a hardware keyboard on a tablet witho
   await page.press("#ainput", "Control+Enter");
   for (let i = 0; !sends.length && i < 100; i++) await page.waitForTimeout(20);
   assert.equal(sends.length, 1);
+  // The first reply is still being written when the request is seen; a second send is ignored until it is done (one reply at a
+  // time). Wait for it, or this test sends into the busy page on a slow machine and fails at random.
+  await page.waitForFunction(() => !/Working…/.test(document.getElementById("alog")!.textContent ?? ""));
   await page.fill("#ainput", "via cmd");
   await page.press("#ainput", "Meta+Enter");
   for (let i = 0; sends.length < 2 && i < 100; i++) await page.waitForTimeout(20);

@@ -242,7 +242,7 @@ test("browser (touch, 320 and 390): header controls, page tabs and the side pane
       }, id);
       assert.equal(m.visible, true, `${size.name} ${id}: visible`);
       assert.ok(m.h >= 35.5, `${size.name} ${id}: at least 36px tall (${m.h})`);
-      assert.ok(m.up && m.down, `${size.name} ${id}: a touch 21px above or below the center still hits it (44px hit area)`);
+      assert.ok(m.up && m.down, `${size.name} ${id}: a touch 21px above or below the center still hits it (44px hit area; ${m.w.toFixed(1)}x${m.h.toFixed(1)}, above ${m.up}, below ${m.down})`);
       if (rail.includes(id)) assert.ok(m.w >= 43.5, `${size.name} ${id}: at least 44px wide (${m.w})`);
     }
     await page.focus("#sidetab-notes");
@@ -323,7 +323,7 @@ test("browser (320 portrait): the four page links and the sidebar's menu button 
       menu: document.getElementById("navbtn")!.getBoundingClientRect().top, vw: window.innerWidth }));
     assert.equal(m.links.length, 4, `${route}: four page links`);
     for (const l of m.links) {
-      assert.ok(Math.abs(l.top - m.links[0]!.top) <= 2, `${route}: the page links share one row`);
+      assert.ok(Math.abs(l.top - m.links[0]!.top) <= 2, `${route}: the page links share one row (tops ${m.links.map((x: { top: number }) => Math.round(x.top)).join(", ")}; rights ${m.links.map((x: { right: number }) => Math.round(x.right)).join(", ")} of ${m.vw})`);
       assert.ok(l.right <= m.vw, `${route}: every page link is on screen`);
     }
     assert.ok(Math.abs(m.menu - m.links[0]!.top) <= 6, `${route}: the menu button starts the links' row (menu ${m.menu}, links ${m.links[0]!.top})`);

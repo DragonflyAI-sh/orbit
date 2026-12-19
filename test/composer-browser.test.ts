@@ -297,7 +297,8 @@ test("browser: compact header and composer fit desktop and narrow phones with no
     assert.ok(wide ? header.top <= 8 && header.left === 24 : header.top <= 6 && header.left <= 12, `${w}px: header padding (${header.top}/${header.left})`);
     assert.ok(header.hbtn.every((x: number) => x <= (wide ? 12 : 8)), `${w}px: header button padding`);
     assert.ok(header.btnH.every((x: number) => x >= 28), `${w}px: header buttons stay at least 28px tall`);
-    assert.ok(await page.evaluate(() => document.querySelector("header")!.getBoundingClientRect().height) <= (wide ? 56 : 100), `${w}px: the header stays compact`);
+    const headerHeight = await page.evaluate(() => document.querySelector("header")!.getBoundingClientRect().height);
+    assert.ok(headerHeight <= (wide ? 56 : 100), `${w}px: the header stays compact (${headerHeight}px)`);
     const form = await page.evaluate(() => { const cs = getComputedStyle(document.getElementById("aform")!); return { top: parseFloat(cs.paddingTop), left: parseFloat(cs.paddingLeft), bottom: parseFloat(cs.paddingBottom) }; });
     if (wide) {
       // The composer's left edge is the conversation's: both use the reading column.
