@@ -1,6 +1,6 @@
 import { MAX_RESET_MS, ProviderError, RATE_PAUSE_MS, USAGE_PAUSE_MS } from "./chatgpt.ts";
 import { replySource } from "./model.ts";
-import type { FallbackInfo, ImageSupport, Item, Message, ModelPort, Reply, ReplyOptions, Step, ToolDef, ToolRounds } from "./model.ts";
+import type { Completion, CompleteRequest, FallbackInfo, ImageSupport, Item, Message, ModelPort, Reply, ReplyOptions, Step, ToolDef, ToolRounds } from "./model.ts";
 import { FALLBACK_NO_PHOTOS, withoutPhotos } from "./photo-context.ts";
 import { BALANCE_EVERY_MS, OpenRouterLimit, openrouterClient, reservationUsd } from "./openrouter.ts";
 import type { LimitEvent, OpenRouterClient, OpenRouterConfig } from "./openrouter.ts";
@@ -299,7 +299,7 @@ export function fallbackModel(o: FallbackOptions): FallbackModel {
   // background one, gets the limit as it is. reply() is the other way round (see ReplyOptions in model.ts).
   const step = async (input: Item[], limits: string[], notes: string | undefined, tools: ToolDef[], opts?: ReplyOptions): Promise<Step> => {
     if (!primary.step) throw new Error("This model cannot call tools.");
-    const pass = { ...(opts?.signal ? { signal: opts.signal } : {}), ...(opts?.rounds ? { rounds: opts.rounds } : {}) };
+    const pass = { ...(opts?.signal ? { signal: opts.signal } : {}), ...(opts?.rounds ? { rounds: opts.rounds } : {}), ...(opts?.effort ? { effort: opts.effort } : {}) };
     return turn(input, limits, notes, tools, () => primary.step!(input, limits, notes, tools, Object.keys(pass).length ? pass : undefined), opts?.fallback === true, opts?.rounds);
   };
 
@@ -396,6 +396,33 @@ export function fallbackModel(o: FallbackOptions): FallbackModel {
 
     step: primary.step ? step : undefined,
 
+    // RE/BA's bare completions (src/reba). The account route is the primary's, refused while its limit is in force (the plan is shared).
+    // The OpenRouter route is a paid call like any other: same admission, hold and latch as the fallback, and the client's own ledger
+    // reservation. It says nothing about whether the fallback answers chat turns, so it records no evidence for status().
+    async complete(req: CompleteRequest): Promise<Completion> {
+      if (req.route === "account") {
+        const l = active();
+        if (l) throw new ProviderError(l.kind, `${why(l)}.`, l.estimated ? undefined : iso(l.until));
+        if (!primary.complete) throw new Error("The connected model has no bare completion call.");
+        return primary.complete(req);
+      }
+      const h = held();
+      const problem = refusal() ?? (h ? holdText(h) : undefined);
+      if (problem) throw new Error(problem);
+      try {
+        if (!client!.complete) throw new Error("This OpenRouter client has no bare completion call.");
+        const done = await client!.complete(req);
+        if (done.accounting?.length) latch("the ledger could not record a paid call");
+        const { accounting: _a, ...rest } = done;
+        return rest;
+      } catch (err) {
+        if (err instanceof SpendError && err.code === "ledger") latch("the spend ledger refused a paid call");
+        if (err instanceof ProviderError && err.accounting?.length) latch("the ledger could not record the outcome of a paid call");
+        if (err instanceof OpenRouterLimit) noteHold(err);
+        throw err;
+      }
+    },
+
     // Photos go to the primary only. While its limit is in force every reply comes from the fallback, which takes none.
     images(): ImageSupport {
       const own = primary.images?.() ?? { ok: false, detail: "the connected model does not take photos" };
@@ -414,7 +441,7 @@ export function fallbackModel(o: FallbackOptions): FallbackModel {
         notes,
         [],
         async () => {
-          primaryReply = await primary.reply(messages, limits, notes, opts?.signal ? { signal: opts.signal } : undefined);
+          primaryReply = await primary.reply(messages, limits, notes, opts?.signal || opts?.effort ? { ...(opts.signal ? { signal: opts.signal } : {}), ...(opts.effort ? { effort: opts.effort } : {}) } : undefined);
           return { text: primaryReply.value, calls: [] };
         },
         opts?.fallback !== false,

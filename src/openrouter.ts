@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { MAX_RESET_MS, ProviderError } from "./chatgpt.ts";
 import { instructions } from "./model.ts";
-import type { Item, Step, ToolCall, ToolDef, ToolRounds } from "./model.ts";
+import type { Completion, CompleteRequest, Item, Step, TokenUsage, ToolCall, ToolDef, ToolRounds } from "./model.ts";
 import { SpendError, toMicro } from "./spend-ledger.ts";
 import type { SpendCaps, SpendLedger } from "./spend-ledger.ts";
 
@@ -375,12 +375,14 @@ export function toMessages(system: string, input: Item[]): ChatMessage[] {
 }
 
 // `reservedMicro`: the spend bound this call reserved (micro-USD), so the caller knows the size of a request that was admitted.
-export type PaidStep = Step & { costUsd: number | undefined; model: string; reservedMicro?: number };
+export type PaidStep = Step & { costUsd: number | undefined; model: string; reservedMicro?: number; length?: boolean; usage?: TokenUsage };
 
 export type OpenRouterClient = {
   readonly model: string;
   // `rounds`: the reply's tool-round position (src/model.ts ToolRounds), only for the instructions.
   step(input: Item[], limits: string[], notes: string | undefined, tools: ToolDef[], rounds?: ToolRounds): Promise<PaidStep>;
+  // One bare completion for RE/BA (src/reba), under the same price ceiling, reservation, caps and retries. Absent on a test client.
+  complete?(req: CompleteRequest): Promise<Completion & { accounting?: string[] }>;
   // The key's own limits and use as OpenRouter reports them. This is the account/key view, NOT the local allowance.
   balance(): Promise<{ limitUsd: number | null; remainingUsd: number | null; usedUsd: number | null }>;
 };
@@ -419,7 +421,8 @@ export function openrouterClient(cfg: Extract<OpenRouterConfig, { state: "ready"
 
   // One request to OpenRouter with its own reservation and deadline. `retried`/`waitedMs` only describe a second 429 in its message,
   // `again` a second transient failure (TRANSIENT_RETRY_MS) in its message.
-  const send = async (body: string, bound: number, retried: boolean, waitedMs?: number, again = false): Promise<PaidStep> => {
+  const send = async (body: string, bound: number, retried: boolean, waitedMs?: number, again = false, caller?: AbortSignal): Promise<PaidStep> => {
+    if (caller?.aborted) throw fail("the request was cancelled before it was sent", "cancelled");
     let reservation: { id: string; micro: number };
     try {
       reservation = ledger.reserve(bound);
@@ -430,7 +433,8 @@ export function openrouterClient(cfg: Extract<OpenRouterConfig, { state: "ready"
     }
 
     // One deadline covers the request and reading the whole body, so a provider that sends headers and then stalls cannot hold the turn.
-    const signal = AbortSignal.timeout(cfg.timeoutMs);
+    // A cancelled call may already have been billed, so it is charged at its bound like one that timed out.
+    const signal = caller ? AbortSignal.any([AbortSignal.timeout(cfg.timeoutMs), caller]) : AbortSignal.timeout(cfg.timeoutMs);
     let res: Response;
     try {
       res = await fetcher(`${OPENROUTER_BASE}/chat/completions`, { method: "POST", headers, body, signal });
@@ -454,7 +458,7 @@ export function openrouterClient(cfg: Extract<OpenRouterConfig, { state: "ready"
         throw fail(bodyProblem, "failed", note);
       }
     }
-    let json: { provider?: unknown; error?: { message?: string; code?: unknown; metadata?: unknown }; choices?: { finish_reason?: string; message?: { content?: unknown; tool_calls?: { id?: string; function?: { name?: string; arguments?: string } }[] } }[]; usage?: { cost?: unknown } } | undefined;
+    let json: { provider?: unknown; error?: { message?: string; code?: unknown; metadata?: unknown }; choices?: { finish_reason?: string; message?: { content?: unknown; tool_calls?: { id?: string; function?: { name?: string; arguments?: string } }[] } }[]; usage?: { cost?: unknown; prompt_tokens?: unknown; completion_tokens?: unknown } } | undefined;
     try {
       json = JSON.parse(text);
     } catch {
@@ -532,81 +536,92 @@ export function openrouterClient(cfg: Extract<OpenRouterConfig, { state: "ready"
     // `cut`: every note above means the response did not arrive whole and normally ended; runChat never recovers calls from such text.
     // `provider`: which upstream provider OpenRouter says answered, as a short plain name only (it goes into a log line).
     const provider = typeof json?.provider === "string" && /^[A-Za-z0-9][A-Za-z0-9 ._\/-]{0,39}$/.test(json.provider) ? json.provider : undefined;
-    return { text: content, calls, costUsd: cost, model: cfg.model, reservedMicro: bound, cut: incomplete.length > 0, ...(provider ? { provider } : {}), ...(settleNote.length ? { accounting: settleNote } : {}), ...(incomplete.length ? { incomplete } : {}) };
+    const u = json?.usage;
+    const usage = typeof u?.prompt_tokens === "number" && typeof u.completion_tokens === "number" ? { inputTokens: u.prompt_tokens, cachedInputTokens: 0, outputTokens: u.completion_tokens, reasoningTokens: 0 } : undefined;
+    return { text: content, calls, costUsd: cost, model: cfg.model, reservedMicro: bound, cut: incomplete.length > 0, ...(finish === "length" ? { length: true } : {}), ...(usage ? { usage } : {}), ...(provider ? { provider } : {}), ...(settleNote.length ? { accounting: settleNote } : {}), ...(incomplete.length ? { incomplete } : {}) };
+  };
+
+  // One request with its reservation, bounds and retries: the only way anything is sent to OpenRouter's completions.
+  const post = async (messages: ChatMessage[], tools: ToolDef[], maxOutputTokens: number, caller?: AbortSignal): Promise<PaidStep> => {
+    const body = JSON.stringify({
+      model: cfg.model,
+      messages,
+      ...(tools.length ? { tools: tools.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } })), tool_choice: "auto" } : {}),
+      // Every billable lever is pinned: output length, reasoning off, the provider's price ceiling, no web search or plugins, no
+      // routing to another model, no provider that keeps or trains on the data. `require_parameters` routes only to providers that
+      // support every parameter sent (max_tokens and reasoning included) instead of ones that would silently ignore them. Usage and
+      // cost are always returned on Chat Completions (`usage: {include: true}` is documented as deprecated with no effect, so it is
+      // not sent). None of this is trusted for the bound: the reservation covers `outputBoundTokens` regardless.
+      max_tokens: maxOutputTokens,
+      reasoning: REASONING,
+      stream: false,
+      temperature: 0.2,
+      // `sort` orders the admitted endpoints and `allow_fallbacks` lets OpenRouter move to the next when one errors
+      // (ORBIT_OPENROUTER_SORT, ORBIT_OPENROUTER_ALLOW_FALLBACKS); neither changes a bound.
+      provider: { max_price: { prompt: cfg.priceIn, completion: cfg.priceOut }, data_collection: "deny", allow_fallbacks: cfg.allowFallbacks, require_parameters: true, ...(cfg.sort ? { sort: cfg.sort } : {}) },
+    });
+    const bytes = Buffer.byteLength(body);
+    if (bytes > MAX_REQUEST_BYTES) throw fail(`the conversation is too long to send (${bytes} bytes; the limit is ${MAX_REQUEST_BYTES})`);
+    // Upper bound on what this call can be billed: see reservationUsd. Out is the output bound, not max_tokens.
+    const bound = toMicro(reservationUsd(bytes, cfg.priceIn, cfg.priceOut, cfg.outputBoundTokens));
+    // A rate limit (HTTP 429) is retried once, with its own reservation and deadline, when the refusal was released and read and the
+    // reset is close (see MAX_RETRY_WAIT_MS). A balance refusal, a far reset and a second 429 are returned as they are.
+    // No answer or a provider error (OpenRouterTransient) is sent once more, TRANSIENT_RETRY_MS later, when the ledger recorded the
+    // first call; at most once per step, whichever attempt it happens on. Each try has its own reservation and deadline.
+    let transientLeft = true;
+    const sendOrRetry = async (retried: boolean, waitedMs?: number): Promise<PaidStep> => {
+      try {
+        return await send(body, bound, retried, waitedMs, false, caller);
+      } catch (err) {
+        if (!(err instanceof OpenRouterTransient) || !transientLeft || caller?.aborted) throw err;
+        transientLeft = false;
+        if (!err.recorded) {
+          log({ model: cfg.model, status: err.status, limit: "transient", resetsAt: null, attempt: 1, action: "no_retry", why: "the failed call could not be recorded in the ledger" });
+          throw err;
+        }
+        log({ model: cfg.model, status: err.status, limit: "transient", resetsAt: null, attempt: 1, action: "retry", waitMs: TRANSIENT_RETRY_MS });
+        await sleep(TRANSIENT_RETRY_MS);
+        try {
+          return await send(body, bound, retried, waitedMs, true, caller);
+        } catch (again) {
+          if (again instanceof OpenRouterTransient) log({ model: cfg.model, status: again.status, limit: "transient", resetsAt: null, attempt: 2, action: "gave_up" });
+          throw again;
+        }
+      }
+    };
+    const event = (e: OpenRouterLimit, attempt: 1 | 2, action: LimitEvent["action"], extra: { waitMs?: number; why?: string } = {}) =>
+      log({ model: cfg.model, status: e.status, limit: e.limit, resetsAt: e.resetsAt ?? null, attempt, action, ...extra });
+    try {
+      return await sendOrRetry(false);
+    } catch (err) {
+      if (!(err instanceof OpenRouterLimit) || caller?.aborted) throw err;
+      const why = err.limit === "balance" ? "no balance: retrying cannot help" : !err.retryable ? "the refusal could not be released or read" : undefined;
+      const waitMs = err.resetsAt ? Math.max(0, Date.parse(err.resetsAt) - now()) : RETRY_DEFAULT_MS;
+      if (why || waitMs > MAX_RETRY_WAIT_MS) {
+        event(err, 1, "no_retry", { why: why ?? `the reset is ${Math.round(waitMs / 1000)} s away, longer than ORBIT waits in a reply` });
+        throw err;
+      }
+      event(err, 1, "retry", { waitMs });
+      await sleep(waitMs);
+      try {
+        return await sendOrRetry(true, waitMs);
+      } catch (again) {
+        if (again instanceof OpenRouterLimit) event(again, 2, "gave_up");
+        throw again;
+      }
+    }
   };
 
   return {
     model: cfg.model,
 
-    async step(input, limits, notes, tools, rounds) {
-      const system = instructions(limits, notes, tools.map((t) => t.name), rounds);
-      const body = JSON.stringify({
-        model: cfg.model,
-        messages: toMessages(system, input),
-        ...(tools.length ? { tools: tools.map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } })), tool_choice: "auto" } : {}),
-        // Every billable lever is pinned: output length, reasoning off, the provider's price ceiling, no web search or plugins, no
-        // routing to another model, no provider that keeps or trains on the data. `require_parameters` routes only to providers that
-        // support every parameter sent (max_tokens and reasoning included) instead of ones that would silently ignore them. Usage and
-        // cost are always returned on Chat Completions (`usage: {include: true}` is documented as deprecated with no effect, so it is
-        // not sent). None of this is trusted for the bound: the reservation covers `outputBoundTokens` regardless.
-        max_tokens: cfg.maxOutputTokens,
-        reasoning: REASONING,
-        stream: false,
-        temperature: 0.2,
-        // `sort` orders the admitted endpoints and `allow_fallbacks` lets OpenRouter move to the next when one errors
-        // (ORBIT_OPENROUTER_SORT, ORBIT_OPENROUTER_ALLOW_FALLBACKS); neither changes a bound.
-        provider: { max_price: { prompt: cfg.priceIn, completion: cfg.priceOut }, data_collection: "deny", allow_fallbacks: cfg.allowFallbacks, require_parameters: true, ...(cfg.sort ? { sort: cfg.sort } : {}) },
-      });
-      const bytes = Buffer.byteLength(body);
-      if (bytes > MAX_REQUEST_BYTES) throw fail(`the conversation is too long to send (${bytes} bytes; the limit is ${MAX_REQUEST_BYTES})`);
-      // Upper bound on what this call can be billed: see reservationUsd. Out is the output bound, not max_tokens.
-      const bound = toMicro(reservationUsd(bytes, cfg.priceIn, cfg.priceOut, cfg.outputBoundTokens));
-      // A rate limit (HTTP 429) is retried once, with its own reservation and deadline, when the refusal was released and read and the
-      // reset is close (see MAX_RETRY_WAIT_MS). A balance refusal, a far reset and a second 429 are returned as they are.
-      // No answer or a provider error (OpenRouterTransient) is sent once more, TRANSIENT_RETRY_MS later, when the ledger recorded the
-      // first call; at most once per step, whichever attempt it happens on. Each try has its own reservation and deadline.
-      let transientLeft = true;
-      const sendOrRetry = async (retried: boolean, waitedMs?: number): Promise<PaidStep> => {
-        try {
-          return await send(body, bound, retried, waitedMs);
-        } catch (err) {
-          if (!(err instanceof OpenRouterTransient) || !transientLeft) throw err;
-          transientLeft = false;
-          if (!err.recorded) {
-            log({ model: cfg.model, status: err.status, limit: "transient", resetsAt: null, attempt: 1, action: "no_retry", why: "the failed call could not be recorded in the ledger" });
-            throw err;
-          }
-          log({ model: cfg.model, status: err.status, limit: "transient", resetsAt: null, attempt: 1, action: "retry", waitMs: TRANSIENT_RETRY_MS });
-          await sleep(TRANSIENT_RETRY_MS);
-          try {
-            return await send(body, bound, retried, waitedMs, true);
-          } catch (again) {
-            if (again instanceof OpenRouterTransient) log({ model: cfg.model, status: again.status, limit: "transient", resetsAt: null, attempt: 2, action: "gave_up" });
-            throw again;
-          }
-        }
-      };
-      const event = (e: OpenRouterLimit, attempt: 1 | 2, action: LimitEvent["action"], extra: { waitMs?: number; why?: string } = {}) =>
-        log({ model: cfg.model, status: e.status, limit: e.limit, resetsAt: e.resetsAt ?? null, attempt, action, ...extra });
-      try {
-        return await sendOrRetry(false);
-      } catch (err) {
-        if (!(err instanceof OpenRouterLimit)) throw err;
-        const why = err.limit === "balance" ? "no balance: retrying cannot help" : !err.retryable ? "the refusal could not be released or read" : undefined;
-        const waitMs = err.resetsAt ? Math.max(0, Date.parse(err.resetsAt) - now()) : RETRY_DEFAULT_MS;
-        if (why || waitMs > MAX_RETRY_WAIT_MS) {
-          event(err, 1, "no_retry", { why: why ?? `the reset is ${Math.round(waitMs / 1000)} s away, longer than ORBIT waits in a reply` });
-          throw err;
-        }
-        event(err, 1, "retry", { waitMs });
-        await sleep(waitMs);
-        try {
-          return await sendOrRetry(true, waitMs);
-        } catch (again) {
-          if (again instanceof OpenRouterLimit) event(again, 2, "gave_up");
-          throw again;
-        }
-      }
+    step: async (input, limits, notes, tools, rounds) => post(toMessages(instructions(limits, notes, tools.map((t) => t.name), rounds), input), tools, cfg.maxOutputTokens),
+
+    // Not streamed, so `onText` sees the text once.
+    async complete(req) {
+      const s = await post([{ role: "system", content: req.system }, { role: "user", content: req.prompt }], [], Math.min(req.maxOutputTokens, cfg.maxOutputTokens), req.signal);
+      const stopReason = req.onText?.(s.text);
+      return { text: s.text, model: s.model, finish: stopReason ? "stopped" : s.length ? "length" : "stop", ...(stopReason ? { stopReason } : {}), ...(s.usage ? { usage: s.usage } : {}), ...(s.costUsd !== undefined ? { costUsd: s.costUsd } : {}), ...(s.accounting ? { accounting: s.accounting } : {}) };
     },
 
     async balance() {

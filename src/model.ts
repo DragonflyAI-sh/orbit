@@ -13,6 +13,8 @@ import { capabilityProbe, PROBE_FILE_INITIAL } from "./capability-probe.ts";
 import type { ProbeFile, ProbeSend } from "./capability-probe.ts";
 import { jsonStore } from "./store.ts";
 import type { Store } from "./store.ts";
+import { effortMemory } from "./reasoning-effort.ts";
+import type { Effort } from "./reasoning-effort.ts";
 
 // `images`: photos attached to a user message (docs/photos.md). Built from stored attachment refs (`id` only); src/photo-context.ts
 // loads the processed bytes (`data`, base64 JPEG) for the bounded set that is actually sent. A provider adapter must turn every image
@@ -101,7 +103,28 @@ export const toolsWithheld = (rounds: ToolRounds | undefined): "budget" | "stall
   !rounds ? undefined : rounds.round >= rounds.max ? "budget" : rounds.stalled ? "stalled" : rounds.stop ? "results" : rounds.protocolStop ? "protocol" : undefined;
 // Whether this step is the forced final one (no tools), for any of those reasons.
 export const finalStep = (rounds: ToolRounds | undefined): boolean => toolsWithheld(rounds) !== undefined;
-export type ReplyOptions = { fallback?: boolean; signal?: AbortSignal; rounds?: ToolRounds };
+// `effort`: how much of the provider's own reasoning to ask for (src/reasoning-effort.ts). Absent: the parameter is not sent, so the
+// provider's default applies, exactly as before it existed. The paid fallback ignores it (its reasoning is pinned off).
+export type ReplyOptions = { fallback?: boolean; signal?: AbortSignal; rounds?: ToolRounds; effort?: Effort };
+
+// One bare completion for RE/BA (src/reba, docs/reba.md): exactly this system text and prompt, none of ORBIT's instructions, tools or
+// history. `route`: the same account the port signs in with (any model id it offers), or the paid OpenRouter client and its ledger.
+// `onText`: called with the whole text so far while it streams; a returned string stops the request early with that reason. An adapter
+// that does not stream calls it once, at the end.
+export type CompleteRequest = {
+  route: "account" | "openrouter";
+  model: string;
+  system: string;
+  prompt: string;
+  effort?: Effort;
+  maxOutputTokens: number;
+  signal?: AbortSignal;
+  onText?: (text: string) => string | undefined;
+};
+export type TokenUsage = { inputTokens: number; cachedInputTokens: number; outputTokens: number; reasoningTokens: number };
+// `finish`: "length" the output limit cut it off, "stopped" `onText` ended it. `usage` is absent when the provider reported none (always
+// after an early stop); the caller then keeps its own conservative estimate. `reasoningTokens` is a part of `outputTokens`.
+export type Completion = { text: string; model: string; finish: "stop" | "length" | "stopped"; stopReason?: string; usage?: TokenUsage; costUsd?: number };
 
 // Whether this model can be sent photos. `ok: false` says why in words the owner can act on.
 // `resolution`: how the answer was reached (source, freshness, conflicts), for diagnostics. Absent for the mock.
@@ -116,6 +139,8 @@ export type ModelPort = {
   reply(messages: Message[], limits: string[], notes?: string, opts?: ReplyOptions): Promise<Reply>;
   // One model turn with tools offered. Absent when the model cannot call tools (the mock).
   step?(input: Item[], limits: string[], notes: string | undefined, tools: ToolDef[], opts?: ReplyOptions): Promise<Step>;
+  // One bare completion (CompleteRequest). Absent when the port has no such call (the mock); RE/BA is then unavailable.
+  complete?(req: CompleteRequest): Promise<Completion>;
 };
 
 // The tools that read ORBIT's own records of what happened (jobs, server operations).
@@ -462,6 +487,14 @@ export function probeMessage(prompt: string, jpeg: Buffer | undefined): Message 
   return { role: "user", content: prompt, ...(jpeg ? { images: [{ id: "capability-probe", data: jpeg.toString("base64") }] } : {}) };
 }
 
+// Token usage as the Responses API reports it, or undefined when it reported none.
+export function usageOf(u: unknown): TokenUsage | undefined {
+  const x = u as { input_tokens?: unknown; output_tokens?: unknown; input_tokens_details?: { cached_tokens?: unknown }; output_tokens_details?: { reasoning_tokens?: unknown } } | undefined;
+  const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
+  if (typeof x?.input_tokens !== "number" || typeof x.output_tokens !== "number") return undefined;
+  return { inputTokens: n(x.input_tokens), cachedInputTokens: n(x.input_tokens_details?.cached_tokens), outputTokens: n(x.output_tokens), reasoningTokens: n(x.output_tokens_details?.reasoning_tokens) };
+}
+
 // Bounds on one OpenAI API request (audit D1; docs/model-request-deadlines.md). It is not streamed, so headers come only once the
 // whole answer is ready: the header wait is the total bound.
 export const OPENAI_BOUNDS: Bounds = { headersMs: 600 * 1000, idleMs: 300 * 1000, totalMs: 600 * 1000 };
@@ -495,8 +528,11 @@ export function openaiModel(model: string, key: string, fetcher: Fetch = fetch, 
   let lastError: { at: string; detail: string } | undefined;
   const impl = `openai/${model}`;
   const bounds: Bounds = { ...OPENAI_BOUNDS, ...opts.bounds };
+  const efforts = effortMemory();
 
-  const request = async (input: Item[], limits: string[], notes: string | undefined, tools: ToolDef[], signal?: AbortSignal, rounds?: ToolRounds, quiet = false): Promise<Step> => {
+  const request = async (input: Item[], limits: string[], notes: string | undefined, tools: ToolDef[], signal?: AbortSignal, rounds?: ToolRounds, quiet = false, want?: Effort): Promise<Step> =>
+    (await efforts.send(model, want, (effort) => requestOnce(input, limits, notes, tools, signal, rounds, quiet, effort))).value;
+  const requestOnce = async (input: Item[], limits: string[], notes: string | undefined, tools: ToolDef[], signal?: AbortSignal, rounds?: ToolRounds, quiet = false, effort?: Effort): Promise<Step> => {
     const at = new Date().toISOString();
     const d = deadline(bounds, { timers: opts.timers, signal });
     try {
@@ -508,6 +544,7 @@ export function openaiModel(model: string, key: string, fetcher: Fetch = fetch, 
           instructions: instructions(limits, notes, tools.map((t) => t.name), rounds),
           input: responsesInput(input),
           ...(tools.length ? { tools: responsesTools(tools) } : {}),
+          ...(effort ? { reasoning: { effort } } : {}),
         }),
       });
       if (!res.ok) {
@@ -533,6 +570,33 @@ export function openaiModel(model: string, key: string, fetcher: Fetch = fetch, 
     }
   };
 
+  // A bare completion (RE/BA). Its outcome is not the chat model's: it never touches lastOk or lastError.
+  const complete = async (r: CompleteRequest): Promise<Completion> => {
+    if (r.route !== "account") throw new Error("This model port has no OpenRouter route.");
+    const { value } = await efforts.send(r.model, r.effort, async (effort): Promise<Completion> => {
+      const d = deadline(bounds, { timers: opts.timers, signal: r.signal });
+      try {
+        const res = await d.fetch(fetcher, "https://api.openai.com/v1/responses", {
+          method: "POST",
+          headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+          body: JSON.stringify({ model: r.model, instructions: r.system, input: [{ role: "user", content: r.prompt }], max_output_tokens: r.maxOutputTokens, store: false, ...(effort ? { reasoning: { effort } } : {}) }),
+        });
+        const raw = await d.read(res);
+        if (!res.ok) throw new Error(openaiProblem(res.status, raw));
+        const body = JSON.parse(raw) as { output?: OutputItem[]; usage?: unknown; incomplete_details?: { reason?: string } | null };
+        const text = parseOutput(body.output ?? []).text;
+        const length = body.incomplete_details?.reason === "max_output_tokens";
+        if (!text && !length) throw new Error("response had no text");
+        const stopReason = r.onText?.(text);
+        const usage = usageOf(body.usage);
+        return { text, model: r.model, finish: stopReason ? "stopped" : length ? "length" : "stop", ...(stopReason ? { stopReason } : {}), ...(usage ? { usage } : {}) };
+      } finally {
+        d.end();
+      }
+    });
+    return value;
+  };
+
   return {
     // Asking is also first use: it starts the background check when one is due (never during this call, never with this photo).
     images: () => {
@@ -540,7 +604,8 @@ export function openaiModel(model: string, key: string, fetcher: Fetch = fetch, 
       return supportFrom(capability.resolve());
     },
     maintain: () => capability.refresh(),
-    step: (input, limits, notes, tools, o) => request(input, limits, notes, tools, o?.signal, o?.rounds),
+    complete,
+    step: (input, limits, notes, tools, o) => request(input, limits, notes, tools, o?.signal, o?.rounds, false, o?.effort),
     status: () => {
       if (lastError && (!lastOk || lastError.at > lastOk)) {
         return { port: "model", state: "down", impl, detail: `Last call failed: ${lastError.detail}`, verifiedAt: lastError.at };
@@ -549,7 +614,7 @@ export function openaiModel(model: string, key: string, fetcher: Fetch = fetch, 
       return { port: "model", state: "degraded", impl, detail: "Configured but not exercised yet.", verifiedAt: new Date(0).toISOString() };
     },
     reply: async (messages, limits, notes, o) => {
-      const step = await request(messages, limits, notes, [], o?.signal);
+      const step = await request(messages, limits, notes, [], o?.signal, undefined, false, o?.effort);
       if (!step.text) throw new Error("response had no text");
       return { value: step.text, provenance: "live", source: `model/${impl}` };
     },

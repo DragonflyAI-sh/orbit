@@ -51,7 +51,8 @@ export type Deadline = {
   // Sends the request; waits for headers no longer than headersMs (and the total bound).
   fetch(fetcher: typeof fetch, url: string, init: RequestInit): Promise<Response>;
   // Reads the whole body as text, no gap longer than idleMs (and the total bound). On any failure the body is cancelled.
-  read(res: Response): Promise<string>;
+  // `onChunk` sees the whole text so far after each chunk; when it returns true the rest is not read and the body is cancelled.
+  read(res: Response, onChunk?: (soFar: string) => boolean): Promise<string>;
   // Releases a body that will not be read (for example a 401 before a retry).
   discard(res: Response): void;
   // Clears every timer and listener. Safe to call more than once.
@@ -119,7 +120,7 @@ export function deadline(bounds: Bounds, opts: { timers?: Timers; signal?: Abort
         clearPhase();
       }
     },
-    async read(res) {
+    async read(res, onChunk) {
       if (!res.body) return "";
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
@@ -130,6 +131,11 @@ export function deadline(bounds: Bounds, opts: { timers?: Timers; signal?: Abort
           const { done, value } = await guard(reader.read());
           if (done) break;
           out += decoder.decode(value, { stream: true });
+          if (onChunk?.(out)) {
+            reader.cancel().catch(() => {});
+            ctl.abort();
+            return out;
+          }
           arm("idle", bounds.idleMs);
         }
         return out + decoder.decode();

@@ -34,6 +34,7 @@ import type { Notifier } from "./notify.ts";
 import { adminPortOfProposal, adminPortOfTool, decide as policyDecide, isAdminProposalKind } from "./policy.ts";
 import type { InstanceRole } from "./policy.ts";
 import type { Port, PortStatus, Result } from "./ports.ts";
+import type { Reba } from "./reba/service.ts";
 import type { Runner } from "./runs.ts";
 import type { AdminOps } from "./ops-admin.ts";
 import type { SysOps } from "./ops-sys.ts";
@@ -250,6 +251,8 @@ export type Deps = {
   // Repair 4: an explicit table from task-turn kind to configured model ports (src/task-routing.ts). Absent (main.ts sets none): every
   // task turn uses `taskModel` (or the model every turn uses), as before. A route to an unknown, paid or tool-less port refuses the turn.
   taskModels?: TaskRouting;
+  // ORBIT's reasoning (src/reba, docs/reba.md), used by every owner turn in a conversation. Absent: the provider's default reasoning.
+  reasoning?: Pick<Reba, "plan">;
   taskTurnsMax?: number;
   // Automatic task follow-ups (src/task-scheduler.ts, docs/adr/0003-supervised-tasks.md "Automatic follow-up"). Absent or
   // enabled: false means the scheduler never starts a turn (the per-task opt-in is then shown as having no effect). `tickMs`: how often
@@ -405,6 +408,7 @@ export function buildServer({
   taskVault,
   taskModel,
   taskModels,
+  reasoning,
   taskTurnsMax = TASK_TURNS_MAX_CONCURRENT,
   taskFollowUps,
   supervisorWake: supervisorWakeArg,
@@ -507,7 +511,7 @@ export function buildServer({
   // Typed calendar results are bound to the calendars connected now (src/calendar-results.ts), never to an address.
   const calendarEnv = (): CalendarEnv => ({ calendars: integrations?.calendar.identities?.() ?? [], now: now ?? (() => new Date()) });
   const viewOpts = { diagnostics: viewDiagnostics, email: integrations ? emailEnv : undefined, calendar: integrations ? calendarEnv : undefined };
-  const svc = threadService({ threads, model, proposals, jobs, admin: adminOps, sys: sysOps, workspace, workspaceAdmin, recent, emailSend: integrations?.send, now, toolDeadlineMs, abortGraceMs, origin: chatSessionId, photos: (tid, aid) => attachments.read(aid, chatScope(tid)), galleries: (tid, g) => display.galleries(chatSessionId(tid), g), recentPhotos: (tid, t) => recentPhotoNote(recentPhotoDeps(), chatSessionId(tid), t.messages), ...viewOpts });
+  const svc = threadService({ threads, model, reasoning, proposals, jobs, admin: adminOps, sys: sysOps, workspace, workspaceAdmin, recent, emailSend: integrations?.send, now, toolDeadlineMs, abortGraceMs, origin: chatSessionId, photos: (tid, aid) => attachments.read(aid, chatScope(tid)), galleries: (tid, g) => display.galleries(chatSessionId(tid), g), recentPhotos: (tid, t) => recentPhotoNote(recentPhotoDeps(), chatSessionId(tid), t.messages), ...viewOpts });
 
   // The Assistant (docs/assistant.md): one server-owned rolling conversation in its own chunk store, run by the same turn code as
   // chat threads but with a bounded context and no compaction. It does not feed or read the chat threads' rolling note.
@@ -527,6 +531,7 @@ export function buildServer({
     ...viewOpts,
     threads: assistant,
     model,
+    reasoning,
     proposals,
     jobs,
     admin: adminOps,
@@ -589,7 +594,7 @@ export function buildServer({
   // ---- Supervised tasks (docs/adr/0003-supervised-tasks.md). A task's session is a chat thread; its turns run through their own thread
   // service over the same thread store (so the thread's single-turn lock serializes them with Rai's own messages), with the task model,
   // and without the rolling recent-context note, so no other conversation's context reaches a task turn.
-  const taskSvcFor = (m: ModelPort) => threadService({ threads, model: m, proposals, jobs, admin: adminOps, sys: sysOps, workspace, workspaceAdmin, emailSend: integrations?.send, now, toolDeadlineMs, abortGraceMs, origin: chatSessionId, photos: (tid, aid) => attachments.read(aid, chatScope(tid)), galleries: (tid, g) => display.galleries(chatSessionId(tid), g), ...viewOpts });
+  const taskSvcFor = (m: ModelPort) => threadService({ threads, model: m, reasoning, proposals, jobs, admin: adminOps, sys: sysOps, workspace, workspaceAdmin, emailSend: integrations?.send, now, toolDeadlineMs, abortGraceMs, origin: chatSessionId, photos: (tid, aid) => attachments.read(aid, chatScope(tid)), galleries: (tid, g) => display.galleries(chatSessionId(tid), g), ...viewOpts });
   const tsvc = taskSvcFor(taskModel ?? model);
   // Task-turn routing (Repair 4): one thread service per routed port, over the same thread store (same lock, same tools and cards).
   const taskRoutes = taskRouter(taskModel ?? model, taskModels);

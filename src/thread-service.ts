@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { ModelProtocolError, runChat, screenReply, TurnInterrupted } from "./agent.ts";
 import { cardSurface, type A2uiMessage } from "./a2ui.ts";
+import type { Reba, ReasoningRecord } from "./reba/service.ts";
 import type { ChatTool, Proposal, Proposals } from "./agent.ts";
 import type { Jobs } from "./jobs.ts";
 import { ProviderError } from "./chatgpt.ts";
@@ -98,6 +99,9 @@ export function threadService(d: {
   // Confirmed email sends (src/email-send.ts): the ledger entry a confirmed email_send card produced.
   emailSend?: { entry(proposalId: string): { opId: string; state: string; detail?: string } | undefined };
   recent?: RecentContextRefresher;
+  // ORBIT's reasoning (src/reba, docs/reba.md): decides per owner turn how much native reasoning to ask for and whether RE/BA runs. Absent:
+  // the provider's default reasoning, as before it existed.
+  reasoning?: Pick<Reba, "plan">;
   now?: () => Date;
   // Characters of live context before compaction starts. Tests lower it; production uses the documented default.
   budget?: number;
@@ -380,16 +384,28 @@ export function threadService(d: {
       let answered: AnsweredBy;
       let accounting: string[] | undefined;
       let incomplete: string[] | undefined;
+      let reasoning: ReasoningRecord | undefined;
       if (prep.tools.length && model.step) {
+        const messages = photoInput(d.context ? d.context.items(t) : buildItems(t));
+        const paid = prep.fallback ?? true;
+        const last = messages.at(-1);
+        // Owner turns only: it spends model calls. A failure in it never costs the reply. A task's session runs under its own fixed tool
+        // list (src/task-supervisor.ts), so its turns get the reasoning but not the tools.
+        const plan = prep.isOwner
+          ? await d.reasoning
+              ?.plan({ text, items: messages, notes, hasTools: true, hasImages: Boolean(last && "role" in last && last.images?.length), paid, interactive: paid && !t.taskSession, ...(opts.signal ? { signal: opts.signal } : {}) })
+              .catch((err: unknown) => void console.error(JSON.stringify({ at: now().toISOString(), event: "reba_plan_failed", error: err instanceof Error ? err.message.slice(0, 200) : "error" })))
+          : undefined;
         const outcome = await runChat({
           model,
-          messages: photoInput(d.context ? d.context.items(t) : buildItems(t)),
+          messages,
           limits: prep.limits,
-          notes,
-          tools: prep.tools,
+          notes: plan?.note ? [notes, plan.note].filter(Boolean).join("\n\n") : notes,
+          tools: plan?.tools.length ? [...prep.tools, ...plan.tools] : prep.tools,
+          ...(plan?.effort ? { effort: plan.effort } : {}),
           allow: prep.allow,
           // The owner's interactive chat is the one place a tool-using turn may use the paid fallback. A supervised task turn says false.
-          fallback: prep.fallback ?? true,
+          fallback: paid,
           ...(prep.maxRounds !== undefined ? { maxRounds: prep.maxRounds } : {}),
           toolDeadlineMs: d.toolDeadlineMs,
           abortGraceMs: d.abortGraceMs,
@@ -410,6 +426,7 @@ export function threadService(d: {
           onCall: ({ call_id, name, arguments: args, output, record, display }) => {
             // Only the turn that holds the thread writes to it.
             if (!threads.holds(id, token)) throw new Error("This turn no longer holds the thread.");
+            plan?.observe({ name, output, ok: record.ok });
             // A tool may keep its arguments and output out of the transcript (photo observations): the stub is what is stored and replayed.
             const kept = prep.tools.find((t) => t.name === name)?.transcript?.({ arguments: args, output, summary: record.summary, ok: record.ok }) ?? { arguments: args, output, summary: record.summary };
             threads.addCall(id, mid, { callId: call_id, name, arguments: kept.arguments, output: kept.output, ok: record.ok, provenance: record.provenance, source: record.source, summary: kept.summary, at: now().toISOString(), ...(record.interrupted ? { interrupted: record.interrupted } : {}), ...(record.abort ? { abort: record.abort } : {}), ...(record.outcomeUnknown ? { outcomeUnknown: true } : {}), ...(record.notRun ? { notRun: record.notRun } : {}), ...(record.budgetCut ? { budgetCut: record.budgetCut } : {}) });
@@ -429,6 +446,7 @@ export function threadService(d: {
           },
         });
         reply = outcome.text || "(the model returned no text)";
+        reasoning = plan?.record();
         provenance = "live";
         fallback = outcome.fallback;
         source = replySource(model.status().impl, fallback, outcome.mixed);
@@ -449,7 +467,7 @@ export function threadService(d: {
         incomplete = r.incomplete;
       }
       if (photoNotes.length) incomplete = [...photoNotes, ...(incomplete ?? [])];
-      threads.patchMessage(id, mid, { text: reply, status: "done", provenance, source, memory: prep.memory, ...(capped ? { capped } : {}), ...(fallback ? { fallback } : {}), answeredBy: answered, ...(accounting?.length ? { accounting } : {}), ...(incomplete?.length ? { incomplete } : {}) });
+      threads.patchMessage(id, mid, { text: reply, status: "done", provenance, source, memory: prep.memory, ...(capped ? { capped } : {}), ...(fallback ? { fallback } : {}), answeredBy: answered, ...(reasoning ? { reasoning } : {}), ...(accounting?.length ? { accounting } : {}), ...(incomplete?.length ? { incomplete } : {}) });
       recent?.consider(id, { isOwner: prep.isOwner });
       return {};
     } catch (err) {

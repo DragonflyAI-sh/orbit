@@ -3,6 +3,7 @@ import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, r
 import { join } from "node:path";
 import { redact } from "./ops/protocol.ts";
 import { maskStoredText, maskVaultText } from "./vault/filter.ts";
+import type { ReasoningRecord } from "./reba/service.ts";
 import type { AnsweredBy, FallbackInfo } from "./model.ts";
 import { modelLabel } from "./model.ts";
 import type { AttachmentRef } from "./attachments.ts";
@@ -153,6 +154,8 @@ export type ThreadMessage = {
   // Which model wrote this reply (src/model.ts, AnsweredBy): set on every finished assistant reply. Absent on replies stored before
   // ORBIT recorded it, on user messages and on failed turns.
   answeredBy?: AnsweredBy;
+  // How this reply was reasoned (src/reba/service.ts, docs/reba.md): the mode chosen and what RE/BA runs came to. Never a draft or an answer.
+  reasoning?: ReasoningRecord;
   // Spend-accounting diagnostics for the owner (a ledger write failed on a billed call). Not part of `text`, so never sent back to the model.
   accounting?: string[];
   // Notes that the reply is cut off or partly dropped (output limit, early finish, malformed tool calls not run). Not part of `text`, so never sent back to the model.
@@ -329,6 +332,11 @@ export function safePatch(patch: MessagePatch): MessagePatch {
     const a = safeAnsweredBy(safe.answeredBy);
     if (a) safe.answeredBy = a;
     else delete safe.answeredBy;
+  }
+  if (safe.reasoning) {
+    const r = safe.reasoning;
+    const line = (s: string, n: number) => maskText(String(s)).replace(/\s+/g, " ").trim().slice(0, n);
+    safe.reasoning = { mode: r.mode, effort: r.effort, by: r.by, reason: line(r.reason, 200), runs: r.runs.slice(0, 5).map((x) => ({ status: x.status, models: x.models.slice(0, 2).map((m) => line(m, 100)), calls: x.calls, ms: x.ms })), ...(r.problem ? { problem: line(r.problem, 200) } : {}) };
   }
   if ("gallery" in safe) {
     const g = safeGalleries(safe.gallery);
