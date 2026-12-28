@@ -1,9 +1,11 @@
 import { createHash, createPublicKey, randomBytes, verify } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { instructions, parseOutput, probeMessage, resolverOptions, responsesInput, responsesTools, supportFrom, WEB_SEARCH_TOOL } from "./model.ts";
+import { instructions, parseOutput, probeMessage, resolverOptions, responsesInput, responsesTools, supportFrom, usageOf, WEB_SEARCH_TOOL } from "./model.ts";
+import { effortMemory } from "./reasoning-effort.ts";
+import type { Effort } from "./reasoning-effort.ts";
 import type { ProbeSend } from "./capability-probe.ts";
-import type { CapabilityOptions, Item, Message, ModelPort, ReplyOptions, Step, ToolDef } from "./model.ts";
+import type { CapabilityOptions, Completion, CompleteRequest, Item, Message, ModelPort, ReplyOptions, Step, TokenUsage, ToolDef } from "./model.ts";
 import { capabilityResolver } from "./model-capability.ts";
 import { deadline, RequestCancelled, RequestTimeout } from "./model-deadline.ts";
 import type { Bounds, Timers } from "./model-deadline.ts";
@@ -208,6 +210,40 @@ export function textFromStream(raw: string): string {
     }
   }
   return final || deltas;
+}
+
+// The text of a stream that is still arriving: call it with the whole stream so far; each complete line is parsed once.
+export function streamedText(): (raw: string) => string {
+  let at = 0;
+  let text = "";
+  return (raw) => {
+    for (let end = raw.indexOf("\n", at); end >= 0; end = raw.indexOf("\n", at)) {
+      const line = raw.slice(at, end);
+      at = end + 1;
+      if (!line.startsWith("data:")) continue;
+      try {
+        const e = JSON.parse(line.slice(5).trim()) as ResponsesEvent;
+        if (e.type === "response.output_text.delta" && e.delta) text += e.delta;
+      } catch {
+        // not JSON
+      }
+    }
+    return text;
+  };
+}
+
+// The token usage the stream's closing event reported, if it got that far.
+export function streamUsage(raw: string): TokenUsage | undefined {
+  for (const line of raw.split("\n").reverse()) {
+    if (!line.startsWith("data:") || !line.includes("usage")) continue;
+    try {
+      const usage = usageOf((JSON.parse(line.slice(5).trim()) as { response?: { usage?: unknown } }).response?.usage);
+      if (usage) return usage;
+    } catch {
+      // not JSON
+    }
+  }
+  return undefined;
 }
 
 // ---- Provider errors ----
@@ -434,6 +470,9 @@ export function chatgptModel(model: string, file: TokenFile, options: ChatGPTOpt
   let lastOk: string | undefined;
   let lastError: { at: string; detail: string; renewal?: boolean } | undefined;
   let refreshing: Promise<Tokens> | undefined;
+  // Native reasoning effort per model (what it refused), and whether this route takes an output limit on bare completions.
+  const efforts = effortMemory();
+  let outputCap = true;
   let stopped = false;
   // Credential renewal, kept apart from inference (lastOk/lastError): renewing a login is not a model answer.
   let renewedAt: string | undefined;
@@ -594,7 +633,9 @@ export function chatgptModel(model: string, file: TokenFile, options: ChatGPTOpt
   // One HTTP request: the stream text on success; a ProviderError for an HTTP error, an error event, or a request that ran out of time
   // (kind "timeout") or was cancelled. Each HTTP call (including the one retry after a 401) has its own bounds; whatever exit is taken,
   // its timers and listeners are cleared and an unfinished body is cancelled. Partial stream text is never returned.
-  const attempt = async (body: string, signal?: AbortSignal): Promise<string> => {
+  // `partial` (RE/BA's bare completions only): `onChunk` may end the read early, and an answer cut off at the output limit is returned.
+  type Partial = { onChunk?: (soFar: string) => boolean };
+  const attempt = async (body: string, signal?: AbortSignal, partial?: Partial): Promise<string> => {
     const used = await fresh();
     let d = deadline(bounds, { timers: options.timers, signal });
     try {
@@ -616,9 +657,9 @@ export function chatgptModel(model: string, file: TokenFile, options: ChatGPTOpt
         if (e.kind === "overloaded") retryable.add(e);
         throw e;
       }
-      const raw = await d.read(res);
+      const raw = await d.read(res, partial?.onChunk);
       const problem = streamProblem(raw, now());
-      if (problem) {
+      if (problem && !(partial && problem.kind === "incomplete" && problem.code === "max_output_tokens")) {
         if (problem.kind === "overloaded" && !OUTPUT_EVENT.test(raw)) retryable.add(problem);
         throw problem;
       }
@@ -637,10 +678,10 @@ export function chatgptModel(model: string, file: TokenFile, options: ChatGPTOpt
     if (limit) throw new ProviderError(limit.error.kind, `${limitWhat(limit)}. No call was made. ${limitWhen(limit)}`, limit.estimated ? undefined : limit.until, PAUSED);
   };
 
-  const request = async (body: string, signal?: AbortSignal): Promise<string> => {
+  const request = async (body: string, signal?: AbortSignal, partial?: Partial): Promise<string> => {
     refuseIfLimited();
     try {
-      return await attempt(body, signal);
+      return await attempt(body, signal, partial);
     } catch (err) {
       if (!(err instanceof ProviderError && retryable.has(err))) throw err;
       const wait = OVERLOAD_RETRY_MS + Math.floor(Math.random() * 1000);
@@ -649,7 +690,7 @@ export function chatgptModel(model: string, file: TokenFile, options: ChatGPTOpt
       // Another call may have hit a limit during the wait: the retry obeys it.
       refuseIfLimited();
       try {
-        return await attempt(body, signal);
+        return await attempt(body, signal, partial);
       } catch (again) {
         if (again instanceof ProviderError && again.kind === "overloaded") {
           throw new ProviderError("overloaded", `${again.message.replace(/\.$/, "")} (asked twice, ${Math.round(wait / 1000)} s apart).`, undefined, again.code);
@@ -817,13 +858,42 @@ export function chatgptModel(model: string, file: TokenFile, options: ChatGPTOpt
       return supportFrom(capability.resolve());
     },
 
+    // One bare completion for RE/BA, on any model id the login offers. It obeys a limit in force (the plan is shared), but its own
+    // outcome is never recorded as the chat model's: another model's failure must not mark this one down or pause it.
+    async complete(r: CompleteRequest): Promise<Completion> {
+      if (r.route !== "account") throw new Error("This model port has no OpenRouter route.");
+      let stopReason: string | undefined;
+      const seen = streamedText();
+      const onChunk = r.onText ? (soFar: string) => Boolean((stopReason = r.onText!(seen(soFar)))) : undefined;
+      const body = (effort: Effort | undefined, cap: boolean) =>
+        JSON.stringify({ model: r.model, instructions: r.system, input: [{ role: "user", content: r.prompt }], stream: true, store: false, ...(cap ? { max_output_tokens: r.maxOutputTokens } : {}), ...(effort ? { reasoning: { effort } } : {}) });
+      const once = async (effort: Effort | undefined) => {
+        try {
+          return await request(body(effort, outputCap), r.signal, { onChunk });
+        } catch (err) {
+          // The sign-in route may not take an output limit: remembered, and ORBIT's own stream monitor still bounds the length.
+          if (!outputCap || !(err instanceof ProviderError) || err.kind !== "failed" || !/max_output_tokens/i.test(err.message)) throw err;
+          outputCap = false;
+          return await request(body(effort, false), r.signal, { onChunk });
+        }
+      };
+      const { value: raw } = await efforts.send(r.model, r.effort, once);
+      const text = textFromStream(raw);
+      const length = !stopReason && streamProblem(raw, now())?.kind === "incomplete";
+      if (!text && !length) throw new Error(`response had no text (stream events: ${streamShape(raw)})`);
+      const usage = streamUsage(raw);
+      return { text, model: r.model, finish: stopReason ? "stopped" : length ? "length" : "stop", ...(stopReason ? { stopReason } : {}), ...(usage ? { usage } : {}) };
+    },
+
     async step(input: Item[], limits: string[], notes: string | undefined, tools: ToolDef[], opts?: ReplyOptions): Promise<Step> {
-      const bodyFor = (search: boolean) =>
+      const send = async (search: boolean) => (await efforts.send(model, opts?.effort, (effort) => request(bodyFor(search, effort), opts?.signal))).value;
+      const bodyFor = (search: boolean, effort: Effort | undefined) =>
         JSON.stringify({
           model,
           instructions: instructions(limits, notes, [...tools.map((t) => t.name), ...(search ? [WEB_SEARCH_TOOL] : [])], opts?.rounds),
           input: responsesInput(input),
           ...(tools.length || search ? { tools: [...responsesTools(tools), ...(search ? [{ type: "web_search" }] : [])] } : {}),
+          ...(effort ? { reasoning: { effort } } : {}),
           stream: true,
           store: false,
         });
@@ -831,12 +901,12 @@ export function chatgptModel(model: string, file: TokenFile, options: ChatGPTOpt
         const search = webSearch.on && tools.length > 0;
         let raw: string;
         try {
-          raw = await request(bodyFor(search), opts?.signal);
+          raw = await send(search);
         } catch (err) {
           if (!search || !(err instanceof ProviderError) || err.kind !== "failed" || !/web_search|tool/i.test(err.message)) throw err;
           webSearch.on = false;
           webSearch.off = `the provider refused its web search tool (${err.base.slice(0, 160)}), so replies go without live web search until ORBIT restarts`;
-          raw = await request(bodyFor(false), opts?.signal);
+          raw = await send(false);
         }
         const step = stepFromStream(raw);
         if (!step.text && !step.calls.length) throw new Error(`response had no text and no tool call (stream events: ${streamShape(raw)})`);
@@ -849,15 +919,17 @@ export function chatgptModel(model: string, file: TokenFile, options: ChatGPTOpt
     },
 
     async reply(messages: Message[], limits: string[], notes?: string, opts?: ReplyOptions) {
-      const body = JSON.stringify({
-        model,
-        instructions: instructions(limits, notes),
-        input: responsesInput(messages),
-        stream: true,
-        store: false,
-      });
+      const bodyFor = (effort: Effort | undefined) =>
+        JSON.stringify({
+          model,
+          instructions: instructions(limits, notes),
+          input: responsesInput(messages),
+          stream: true,
+          store: false,
+          ...(effort ? { reasoning: { effort } } : {}),
+        });
       try {
-        const raw = await request(body, opts?.signal);
+        const { value: raw } = await efforts.send(model, opts?.effort, (effort) => request(bodyFor(effort), opts?.signal));
         const text = textFromStream(raw);
         if (!text) throw new Error(`response had no text (stream events: ${streamShape(raw)})`);
         lastOk = at();

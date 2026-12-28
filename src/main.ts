@@ -21,6 +21,8 @@ import type { ModelHealth } from "./model-health.ts";
 import { probeEnv, selectModel } from "./model.ts";
 import { openrouterConfig, openrouterStartupLog, spendCapsOf } from "./openrouter.ts";
 import { SpendError, spendLedger } from "./spend-ledger.ts";
+import { rebaConfig } from "./reba/config.ts";
+import { rebaService } from "./reba/service.ts";
 import { nodes as devicePresence, tailscaleStatus } from "./nodes.ts";
 import { notificationRoute, notifier, selectDiscord } from "./notify.ts";
 import { adminOps } from "./ops-admin.ts";
@@ -120,6 +122,17 @@ const builtModel = openrouterEffective.state === "disabled" ? primaryModel : fal
 // check and every real call. The watch reads it before sending a "model is live again" notice. <state>/model-health.json.
 const modelHealth = modelHealthTracker(jsonStore<ModelHealth | null>(stateDir, "model-health", null));
 const model = observeModel(builtModel, modelHealth);
+// RE/BA, ORBIT's reasoning engine (docs/reba.md): on unless ORBIT_REBA=off. It uses the port as built, not the observed one: a cheap model's
+// answer says nothing about whether the chat model is healthy.
+const reba = rebaService({
+  model: builtModel,
+  config: rebaConfig(process.env),
+  settings: jsonStore(stateDir, "reba-settings", {}),
+  runs: jsonStore(stateDir, "reba-runs", []),
+  bench: jsonStore(stateDir, "reba-benchmark", {}),
+  ...(openrouterEffective.state === "ready" ? { openrouter: { model: openrouterEffective.model, price: { in: openrouterEffective.priceIn, cached: openrouterEffective.priceIn, out: openrouterEffective.priceOut } } } : {}),
+});
+console.log(JSON.stringify({ at: new Date().toISOString(), event: "reba_config", ...reba.view() }));
 // The writable vault clone needs a state directory and the orbit.github-vault credential (read when used, never cached). Without
 // either, memory reads the read-only server copy and no vault write tool is offered; /status and the tool results say so.
 const vaultRemote = process.env.ORBIT_VAULT_REMOTE || DEFAULT_REMOTE;
@@ -394,7 +407,7 @@ const autoConfirm = parseAutoConfirm(process.env);
 for (const problem of autoConfirm.problems) console.log(JSON.stringify({ at: new Date().toISOString(), event: "auto_confirm_config", problem }));
 const confirmations = confirmPolicy({ config: autoConfirm, store: jsonStore(stateDir, "auto-confirm", { launches: [] as string[] }) });
 buildServer({
-  ports: [...MOCK_PORT_NAMES.map((name) => mockPort(name)), ...discordPort],
+  ports: [...MOCK_PORT_NAMES.map((name) => mockPort(name)), ...discordPort, ...(reba.enabled && builtModel.status().state !== "mock" ? [reba.port] : [])],
   integrations: { store: integrationsStore, calendar, email, markRead, ...(emailSend ? { send: emailSend } : {}) },
   channels: {
     describe: "config" in discordSel ? `Web chat at /, and Discord channel ${discordSel.config.channelId} for the owner (turns in the Assistant conversation).` : "off" in discordSel ? undefined : `Web chat at /. ${discordSel.invalid}`,
@@ -406,6 +419,7 @@ buildServer({
     },
   },
   model,
+  ...(reba.enabled ? { reasoning: reba } : {}),
   memory,
   notify,
   schedule,

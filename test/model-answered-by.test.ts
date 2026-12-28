@@ -137,6 +137,10 @@ const reply = (over: Record<string, unknown> = {}) => ({ id: "r", role: "assista
 
 test("the page labels each reply with its model, and a fallback answer as fallback", () => {
   assert.equal(lib.modelLabelOf(reply({ answeredBy: { model: "gpt-6.2-sol" } }))?.label, "gpt-6.2-sol");
+  // RE/BA (docs/reba.md): named only when it really ran for the reply, with its outcome in the tip.
+  const reba = lib.modelLabelOf(reply({ answeredBy: { model: "gpt-6.2-sol" }, reasoning: { mode: "both", runs: [{ status: "provisional", models: ["gpt-6-luna"], calls: 4, ms: 9200 }] } } as never))!;
+  assert.deepEqual([reba.label, reba.full], ["gpt-6.2-sol · RE/BA", "Answered by gpt-6.2-sol. RE/BA worked on it first with gpt-6-luna: provisional, 4 calls, 9 s"]);
+  assert.equal(lib.modelLabelOf(reply({ answeredBy: { model: "gpt-6.2-sol" }, reasoning: { mode: "native", runs: [] } } as never))?.label, "gpt-6.2-sol");
   const fb = lib.modelLabelOf(reply({ fallback: FB, answeredBy: { model: FB.model, fallback: true, mixed: true } }))!;
   assert.equal(fb.label, "fallback: vendor/cheap-model");
   assert.equal(fb.fallback, true);

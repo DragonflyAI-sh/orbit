@@ -4,6 +4,7 @@ import { ProviderError } from "./chatgpt.ts";
 import { REPEAT_FAILURES_MAX, REPEAT_RECOVERIES_MAX } from "./model.ts";
 import type { FallbackInfo, ImageSupport, Item, Message, ModelPort, ToolDef } from "./model.ts";
 import type { MutatingAction } from "./ops/admin-protocol.ts";
+import type { Effort } from "./reasoning-effort.ts";
 import type { SysMutatingAction } from "./ops/sys-protocol.ts";
 import type { Result } from "./ports.ts";
 import { detectProtocolText, digestOf, PROTOCOL_RECOVERED_NOTE, PROTOCOL_REFUSED, PROTOCOL_REPLACED_NOTE, PROTOCOL_RETRY_NOTE, PROTOCOL_WITHHELD_NOTE, PROTOCOL_WITHHELD_TEXT, readDsmlCalls } from "./tool-protocol.ts";
@@ -269,6 +270,8 @@ export async function runChat(options: {
   resultBudgetBytes?: number;
   // Whether the paid fallback model may answer these rounds. Off unless the caller says so: only the interactive owner chat does.
   fallback?: boolean;
+  // How much of the provider's own reasoning every step of this reply asks for (src/reba/router.ts decides). Absent: the provider's default.
+  effort?: Effort;
   // Called after each tool call has run, with exactly what the model is about to see. A thread stores it here, call by call,
   // so a later failure cannot lose the calls that already happened. A throw ends the turn.
   // `display`: the gallery a call asked for, only when it completed in time and this reply admitted it (see `display` below).
@@ -418,7 +421,7 @@ export async function runChat(options: {
         // `rounds` lets the instructions say how many tool steps are left and, at the cap, that the tools are withheld, not missing.
         const resultStop = spent ? { stop: { reason: "tool-results" as const, budgetBytes: budget, usedBytes: used, notRun: [...notRunNames] } } : {};
         const rounds = { round, max: maxRounds, offered: tools.map((t) => t.name), ...(stalled && !capped ? { stalled: true } : {}), ...resultStop, ...(attempt ? { protocolRetry: true, ...(protocolCut ? { protocolCut: true } : {}) } : {}), ...(protocolStop ? { protocolStop: true } : {}) };
-        step = await model.step(input, limits, notes, stop ? [] : tools.map(def), { fallback: options.fallback === true, ...(options.signal ? { signal: options.signal } : {}), rounds });
+        step = await model.step(input, limits, notes, stop ? [] : tools.map(def), { fallback: options.fallback === true, ...(options.signal ? { signal: options.signal } : {}), rounds, ...(options.effort ? { effort: options.effort } : {}) });
       } catch (err) {
         // Diagnostics from earlier rounds are not lost because a later round failed.
         throw withEarlierAccounting(err, accounting);

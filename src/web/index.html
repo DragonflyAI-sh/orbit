@@ -4979,8 +4979,11 @@
       if (s) model = s[1];
     }
     if (!model) return null;
-    const label = fallback ? `fallback: ${model}` : model;
-    const full = fallback ? `Answered by the paid fallback model ${model}, not the primary model${mixed ? " (earlier rounds of this reply came from the primary)" : ""}` : `Answered by ${model}`;
+    // RE/BA (docs/reba.md): shown when it worked on this reply. "verified" is about its own candidate, not about the words of the reply.
+    const runs = m.reasoning && Array.isArray(m.reasoning.runs) ? m.reasoning.runs : [];
+    const reba = runs.length ? ` · RE/BA` : "";
+    const label = (fallback ? `fallback: ${model}` : model) + reba;
+    const full = (fallback ? `Answered by the paid fallback model ${model}, not the primary model${mixed ? " (earlier rounds of this reply came from the primary)" : ""}` : `Answered by ${model}`) + runs.map((r) => `. RE/BA worked on it first with ${(Array.isArray(r.models) ? r.models : []).join(" and ")}: ${r.status}, ${r.calls} calls, ${Math.round(r.ms / 1000)} s`).join("");
     return { label, full, fallback };
   }
   // The icon and the name line of a stored message, as keyed parts (see messageParts). Neither depends on anything that
